@@ -1,7 +1,7 @@
 # Security
 
 Report suspected vulnerabilities privately to
-[eng@syntropi.ai](mailto:eng@syntropi.ai). Include the affected endpoint or
+[hello@syntropi.ai](mailto:hello@syntropi.ai). Include the affected endpoint or
 configuration, what you observed and safe reproduction steps.
 
 Do not post vulnerabilities, credentials or private Space content in public

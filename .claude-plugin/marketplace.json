@@ -1,0 +1,15 @@
+{
+  "name": "syntropi",
+  "description": "Syntropi's O++ plugin for Claude.",
+  "owner": {
+    "name": "Syntropi",
+    "url": "https://agent.syntropi.ai/"
+  },
+  "plugins": [
+    {
+      "name": "o-plus-plus",
+      "source": "./claude",
+      "description": "Private Spaces, versioned knowledge and reusable skills, Community methods, and optional scoped agents."
+    }
+  ]
+}
