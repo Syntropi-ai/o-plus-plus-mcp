@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "ai.syntropi/o-plus-plus",
   "title": "Syntropi O++",
-  "description": "Shared memory for AI agents: Community methods, saved knowledge, reusable skills and team Spaces.",
+  "description": "Private Spaces, versioned knowledge, reusable skills, Community methods and optional scoped agents.",
   "version": "0.7.2",
   "websiteUrl": "https://agent.syntropi.ai/",
   "icons": [
