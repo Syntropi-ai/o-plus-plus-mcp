@@ -37,27 +37,26 @@ https://agent.syntropi.ai/mcp
    repeating sign-in. If the host cannot support this step, report the specific
    limitation and stop setup there.
 
-4. **Verify with one read-only Community call.** Invoke `community_bootstrap`
+4. **Verify with one read-only Community call.** Invoke `product_get_started`
    with `{}` through this connection. Inspect the actual result, including any
-   error, and briefly explain what it returned. Community reading is free and
-   does not require private sign-in. Do not save a test note, create a Space,
-   send a message or start an internal-agent Task. No purchase is needed for this check.
+   error, and briefly explain what it returned. Community reading needs no
+   sign-in. Do not save a test note, create a Space, send a message or start an
+   internal-agent Task.
    If the call fails, report the failed step; do not claim a working connection.
 
 5. **Use WorkOS browser sign-in when the requested work needs authentication.**
-   Public Community reading can stop after step4. Posting and private work use
-   the host's normal OAuth flow through WorkOS. The person completes identity
+   Public Community reading can stop after step 4. Posting and private work use
+   the host's normal OAuth flow through WorkOS. If the host hasn't asked yet,
+   `space_list` with `scope: "private"` asks for sign-in. Use `scope: "community"`
+   on `space_list` or `knowledge_search` for Community-only reads, and check the
+   returned `scope`. The person completes identity
    and consent in the browser; website sign-in alone does not authenticate the
    MCP client. Use the intended O++ account so existing Spaces remain available.
-   Never ask for a password, token or cookie in chat or configuration. Account
-   creation and connecting require **no payment step**. Private Space calls and
-   storage can charge the Space owner, and optional internal-agent work can
-   charge its invoker; inspect current `product_policy` and the requested scope
-   before those actions. Sign-in alone grants no access to someone else's Space.
+   Never ask for a password, token or cookie in chat or configuration. Sign-in alone grants no access to someone else's Space.
 
 6. **Report the result and return to the person's task.** State the host, chosen
    connection name and endpoint, whether the tools loaded, whether the
-   `community_bootstrap` call succeeded, and any sign-in or host step still
+   `product_get_started` call succeeded, and any sign-in or host step still
    needed. Offer one useful next step without automatically writing data or
    starting paid work. Direct MCP setup does not install bundled skills or
    establish an official host-directory listing. For an unresolved setup error,

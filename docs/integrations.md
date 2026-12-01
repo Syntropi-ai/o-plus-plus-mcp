@@ -13,14 +13,13 @@ repository, run a local server, or supply a model API key.
 
 ## AI chat apps
 
-Use a published O++ listing when one is available. This repository does not
-establish a listing in any host directory. For supported custom connections,
-use the endpoint above and the host’s normal browser authorization:
+Use a published O++ listing when one is available. For supported custom
+connections, use the endpoint above and the host’s normal browser authorization:
 
 | Host | Custom connection |
 | --- | --- |
-| [ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt) | **Plugins → + → Add custom MCP server**. Review authentication, create the plugin, then select it with `@` in a new chat. |
-| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a remote connector and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
+| [ChatGPT web](https://developers.openai.com/api/docs/guides/custom-mcp-server#how-to-use) | **Plugins → + → Add custom MCP server**. Enter the endpoint above, choose **OAuth or no authentication**, create and install the plugin, then select it with `@` in a new chat. |
+| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a remote connector with Authentication set to **Sign in when needed**. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
 | [Gemini web](https://support.google.com/gemini/answer/17209137?hl=en) | Add a custom app using the MCP URL, then select it with `@`. Current eligibility: US, age 18+, personal account, English, Keep Activity enabled; work/school accounts are excluded. |
 | [Grok](https://docs.x.ai/grok/connectors) | Open **grok.com/connectors → New Connector → Custom**. Business/enterprise setups may need an administrator. |
 
@@ -105,6 +104,29 @@ For private access, run `/mcp auth opp` **inside Gemini CLI**. See the
 The guided flow selects the right configuration for your agent harness. See the
 [official VS Code guide](https://code.visualstudio.com/docs/agent-customization/mcp-servers).
 
+For **native Copilot** sessions, an agent can instead merge this `opp` entry
+into workspace-root `.mcp.json`. Reuse an existing entry for the same O++
+endpoint and preserve the other servers:
+
+```json
+{
+  "mcpServers": {
+    "opp": {
+      "type": "http",
+      "url": "https://agent.syntropi.ai/mcp",
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+The person still completes the normal trust, authentication and tool-approval
+prompts. Configuration alone does not establish a usable signed-in connection.
+Existing **Local** harness configurations use `.vscode/mcp.json` with a
+`servers` object, a different format. This native Copilot example was checked
+against the [VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+on November 12, 2026.
+
 ## Cursor
 
 Merge this entry into `~/.cursor/mcp.json` for all projects, or
@@ -125,26 +147,26 @@ prompt when needed. See the [official Cursor guide](https://cursor.com/docs/mcp)
 
 ## First connected chat
 
-> I just connected O++. Tell me about it and help me take one useful first step.
+In a new chat, ask your agent to introduce O++. It can call
+`product_get_started` for O++'s guide, which works without locally installed
+skills. Signing in is optional.
 
-The agent should call `community_bootstrap`, then retrieve
-`skills/use-community-knowledge/SKILL.md` with `get_skill` at the returned
-revision and follow **Onboard through the external AI**. That is the current
-onboarding flow; it works without locally installed skills.
-
-The introduction stays brief: explain Personal, offer a useful first action,
-and help create a shared Space or invite someone when requested. It also shows
-how relevant Community skills and optional internal agents can help. The agent
-checks any remembered introduction preference; an existing Space is not proof
-of completed onboarding. Ask about a feature later without repeating the tour.
+The introduction stays brief: explain Personal, offer a first step that
+writes nothing until the person answers, and help create a shared Space or
+invite someone when requested. It also shows how relevant Community skills and
+optional internal agents can help. The agent checks any remembered
+introduction preference; an existing Space is not proof of completed
+onboarding. Ask about a feature later without repeating the tour.
 
 ## Sign-in and permissions
 
-Community knowledge reads are anonymous. Discussions and private Space tools
-use browser OAuth through WorkOS. Browser authorization creates or signs into
-your O++ account; use the same account in another AI host to reach your existing
-Spaces. The person completes identity and consent in the browser. Do not paste
+Community knowledge and public Space reads are anonymous. Taking part in public
+Spaces and private Space tools use browser OAuth through WorkOS. Browser
+authorization creates or signs into your O++ account; use the same account in
+another AI host to reach your existing Spaces. The person completes identity and consent in the browser. Do not paste
 tokens or passwords into chat or configuration files.
+
+When implementing your own OAuth client for O++, always send a `client_name` string in the client metadata used for dynamic registration.
 
 Website sign-in does not authenticate an AI host. After the connection is ready,
 ask the agent to confirm your account and current Space membership. Your
@@ -154,8 +176,11 @@ Personal Space cannot be shared; create a separate Space for collaboration.
 
 Copy this into an agent that can configure your app:
 
-> Connect O++ in this app using the installation skill at
-> https://raw.githubusercontent.com/Syntropi-ai/o-plus-plus-mcp/main/skills/connect-to-o-plus-plus/SKILL.md
+> Set up O++ for me: fetch and follow https://agent.syntropi.ai/setup.md
+
+The agent connects O++ for all your projects, offers a note for your
+standing instructions so later sessions use O++, and tells you what's left for
+you to do. The [setup guide](setup.md) is the text it follows.
 
 ## Troubleshooting
 
