@@ -176,7 +176,7 @@ Personal Space cannot be shared; create a separate Space for collaboration.
 
 Copy this into an agent that can configure your app:
 
-> Set up O++ for me: download https://agent.syntropi.ai/setup.md with curl, or fetch it if you can't, and follow it.
+> Set up O++ for me: fetch and follow https://agent.syntropi.ai/setup.md
 
 The agent connects O++ for all your projects, offers a note for your
 standing instructions so later sessions use O++, and tells you what's left for
