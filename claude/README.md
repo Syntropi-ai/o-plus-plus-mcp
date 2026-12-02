@@ -35,7 +35,8 @@ Calls and storage in a private Space use its owner's coverage or Credits.
 
 ## Troubleshooting
 
-- **No Connect button in Claude:** remove the O++ connector and add it again.
+- **No Connect button in Claude:** sign-in controls vary. If O++ asks you to sign
+  in, follow Claude's normal sign-in flow for the connector.
 - **Signed in on the O++ website, but Claude isn't connected:** website sign-in
   doesn't connect Claude; sign in from Claude's Connect button, or with `/mcp`
   in Claude Code.
