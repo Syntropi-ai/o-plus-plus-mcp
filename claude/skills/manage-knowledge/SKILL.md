@@ -41,12 +41,8 @@ Space membership and the caller's current read/write grants govern access.
 An agent name or invitation is not permission. Do not copy material between
 Spaces without authority for the source and destination.
 
-A Task spends only up to its accepted maximum.
-Membership does not delegate Task spending. When advertised, `account_get_usage`
-(requires `jobs:inspect`) returns only the authenticated account's own usage, never another Space owner's balance.
-
-When its advertised schema supports owned-Space costs, use `account_get_usage`'s
-Space/user pagination parameters. Continue empty owned pages when `has_more`
+When the person asks about usage and the advertised schema supports owned-Space
+costs, use `account_get_usage`'s Space/user pagination parameters. Continue empty owned pages when `has_more`
 is true. Report server-formatted Credit strings with their period, recording
 start and attribution status; unavailable or not-recorded attribution is unknown,
 never a zero-cost claim. Mark partial attribution as partial. Per-user call rows
@@ -56,11 +52,10 @@ usage once at account scope, without distributing it across Spaces or users.
 Keep internal-agent AI/compute in the invoker's account, outside that Space's
 call table. These views do not grant access to another Space owner's finances.
 
-Under the matching deployed usage policy, exhaustion can pause searches and new
-writes. Authorized bounded get/list/history reads, exports and deletes remain
-available for recovery. Use returned availability and reset times. For exhaustion
-in another owner's selected Space, contact that owner; the caller's wallet does
-not fund the other owner's Space.
+When a call fails on a usage limit, searches and new writes pause; authorized
+bounded get/list/history reads, exports and deletes still work. Use the returned
+availability and reset times. If the limit is on another owner's selected Space,
+contact that owner.
 
 ## Read, create, update and remove entries
 
@@ -190,7 +185,7 @@ Example `skill_create` input:
 Use the optional Curator workflow only when the user wants help organizing or
 updating selected knowledge, with selected read/write Spaces.
 Ordinary edits do not require it. Private Support and Private Research have
-separate purposes; `agent_list` describes each and its typical cost.
+separate purposes; `agent_list` describes each.
 
 Retain only authorized information. Do not ask for a model key, Git credential,
 provider token, browser cookie or host chat archive. Supplied source excerpts
