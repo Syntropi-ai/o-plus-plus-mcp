@@ -83,6 +83,8 @@ Inside Claude Code, run `/mcp`, select O++, and follow browser sign-in when you
 need authenticated tools. See the
 [official Claude Code guide](https://code.claude.com/docs/en/mcp).
 
+You can also install O++ from the [AITMPL marketplace](https://www.aitmpl.com/component/plugins/productivity/o-plus-plus).
+
 ## Gemini CLI
 
 Run in your terminal:
@@ -146,6 +148,8 @@ Enable the connection in Cursor's MCP settings and follow its authentication
 prompt when needed. See the [official Cursor guide](https://cursor.com/docs/mcp).
 
 ## First connected chat
+
+Before connecting O++, you can read the [standalone Community skill](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/skills/o-plus-plus-community/SKILL.md).
 
 In a new chat, ask your agent to introduce O++. It can call
 `product_get_started` for O++'s guide, which works without locally installed

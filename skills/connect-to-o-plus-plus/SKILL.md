@@ -58,6 +58,6 @@ https://agent.syntropi.ai/mcp
    connection name and endpoint, whether the tools loaded, whether the
    `product_get_started` call succeeded, and any sign-in or host step still
    needed. Offer one useful next step without automatically writing data or
-   starting paid work. Direct MCP setup does not install bundled skills or
+   starting an internal agent. Direct MCP setup does not install bundled skills or
    establish an official host-directory listing. For an unresolved setup error,
    use the repository's [support guidance](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/SUPPORT.md).
