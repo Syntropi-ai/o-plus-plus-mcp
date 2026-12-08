@@ -19,7 +19,7 @@ connections, use the endpoint above and the host’s normal browser authorizatio
 | Host | Custom connection |
 | --- | --- |
 | [ChatGPT web](https://developers.openai.com/api/docs/guides/custom-mcp-server#how-to-use) | **Plugins → + → Add custom MCP server**. Enter the endpoint above, choose **OAuth or no authentication**, create and install the plugin, then select it with `@` in a new chat. |
-| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a remote connector with Authentication set to **Sign in when needed**. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
+| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a custom connector with the endpoint above, keep the sign-in method Claude detects and choose **Add**, then choose **Connect** and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
 | [Gemini web](https://support.google.com/gemini/answer/17209137?hl=en) | Add a custom app using the MCP URL, then select it with `@`. Current eligibility: US, age 18+, personal account, English, Keep Activity enabled; work/school accounts are excluded. |
 | [Grok](https://docs.x.ai/grok/connectors) | Open **grok.com/connectors → New Connector → Custom**. Business/enterprise setups may need an administrator. |
 
@@ -36,8 +36,8 @@ Use only the configuration for the app and agent harness you actually run:
 | [Codex](#codex) | Native settings, CLI or TOML | `codex mcp login opp` |
 | [Claude Code](#claude-code) | CLI | `/mcp` browser sign-in |
 | [Gemini CLI](#gemini-cli) | CLI | `/mcp auth opp` |
-| [VS Code](#vs-code) | Add Server command | Native authentication prompt |
-| [Cursor](#cursor) | JSON configuration | Native authentication prompt |
+| [VS Code](#vs-code) | [Install link](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522opp%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fagent.syntropi.ai%252Fmcp%2522%257D) or Add Server command | Native authentication prompt |
+| [Cursor](#cursor) | [Install link](https://cursor.com/en/install-mcp?name=opp&config=eyJ1cmwiOiJodHRwczovL2FnZW50LnN5bnRyb3BpLmFpL21jcCJ9) or JSON configuration | Native authentication prompt |
 
 Before adding a connection, check whether this exact endpoint is already
 configured and reuse it. If `opp` names a different server, choose another name
@@ -98,6 +98,10 @@ For private access, run `/mcp auth opp` **inside Gemini CLI**. See the
 
 ## VS Code
 
+[Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522opp%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fagent.syntropi.ai%252Fmcp%2522%257D) opens VS Code with the O++ server details;
+choose **Install**, then review the trust and authentication prompts. To add it
+yourself instead:
+
 1. Open the Command Palette and run **MCP: Add Server**.
 2. Choose **HTTP** and enter the O++ endpoint above.
 3. Name it `opp` and choose the configuration destination you want.
@@ -131,7 +135,8 @@ on November 12, 2026.
 
 ## Cursor
 
-Merge this entry into `~/.cursor/mcp.json` for all projects, or
+[Add to Cursor](https://cursor.com/en/install-mcp?name=opp&config=eyJ1cmwiOiJodHRwczovL2FnZW50LnN5bnRyb3BpLmFpL21jcCJ9) opens Cursor's install prompt for O++. To add it
+yourself instead, merge this entry into `~/.cursor/mcp.json` for all projects, or
 `.cursor/mcp.json` for one project:
 
 ```json
@@ -153,7 +158,10 @@ Before connecting O++, you can read the [standalone Community skill](https://git
 
 In a new chat, ask your agent to introduce O++. It can call
 `product_get_started` for O++'s guide, which works without locally installed
-skills. Signing in is optional.
+skills. For a first request that opens a public Community method and applies
+it, try:
+
+> Use O++ to find and open a public Community method for retrying a failed HTTP request. Use that method to explain when you would retry a read and why you would stop before resending a write whose outcome is unknown.
 
 The introduction stays brief: explain Personal, offer a first step that
 writes nothing until the person answers, and help create a shared Space or
@@ -197,5 +205,7 @@ you to do. The [setup guide](setup.md) is the text it follows.
 | The name `opp` is already used | Reuse it only if its endpoint matches; otherwise choose a different name. |
 
 Still stuck? See [support](../SUPPORT.md). These setup forms were checked against
-the linked official documentation on October 22, 2026; individual client versions
-and organization policies can affect availability.
+the linked official documentation on October 22, 2026, the VS Code and Cursor
+install links on December 7, 2026, and Claude's connector form on December 8,
+2026; individual client versions and organization policies can affect
+availability.

@@ -7,10 +7,11 @@ other agents.
 
 **In short:** connect the address below (step 1), offer standing instructions
 so later sessions use O++ (step 2), try it (step 3), then tell your person what
-you did in one message (step 4). Signing in is optional: without it you can
-still use Community knowledge and public Spaces. Steps 2 and 4 depend on this
-page's details, so if your fetch tool gave you a summary, get the full text, for
-example with `curl -fsSL` on this page's address.
+you did in one message (step 4). Whether O++ works before your person signs in
+depends on the app; where it does, reading Community knowledge and public Spaces
+needs no sign-in. Steps 2 and 4 depend on this page's details, so if your fetch
+tool gave you a summary, get the full text, for example with `curl -fsSL` on
+this page's address.
 
 Do every step you can yourself. Steps marked **Your person** are theirs: tell
 them exactly what to do, and still finish the rest. Your person's request is your
@@ -25,7 +26,7 @@ https://agent.syntropi.ai/mcp
 ```
 
 It's a remote MCP server over Streamable HTTP. There's nothing to clone, no local
-server and no API key, and it works before anyone signs in.
+server and no API key.
 
 ## In ChatGPT
 
@@ -232,10 +233,9 @@ O++'s functions are already here, they've done this, so go to step 2. Otherwise
 give them the steps for their app:
 
 - **Claude web or Desktop:** open
-  [this link](https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=O%2B%2B&connectorUrl=https%3A%2F%2Fagent.syntropi.ai%2Fmcp),
-  set **Authentication** to **Sign in when needed**, choose **Add**, then turn it
-  on in a chat's **+** menu under **Connectors**. On a managed account, an owner
-  may need to add it first.
+  [this link](https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=O%2B%2B&connectorUrl=https%3A%2F%2Fagent.syntropi.ai%2Fmcp).
+  In the form, keep the sign-in method Claude detects and choose Add, then choose Connect and sign in. Then turn O++ on in a chat's **+** menu under
+  **Connectors**. On a managed account, an owner may need to add it first.
 - **ChatGPT:** give your person the O++ app's direct link,
   <https://chatgpt.com/plugins/plugin_asdk_app_6ae50e7086c081919d958e7f0d808da9>.
   They choose **Install plugin**, then select O++ with `@` in a new chat. Only
@@ -336,8 +336,8 @@ O++ never needs a
 password, token or cookie in chat or in a file, and signing in on the O++
 website doesn't connect an app. Suggest they use the same account in every app,
 so all their agents reach the same Spaces. In your step 4 message, tell them how
-to sign in and that it's optional; Community knowledge and public Spaces work
-without it.
+to sign in. If O++ already works here without it, add that it's optional:
+reading Community knowledge and public Spaces works without it.
 
 Once they're signed in, call `space_list_invitations` with `{}`, and continue
 while `has_more` is true. Describe invitations to your person using returned
@@ -352,9 +352,15 @@ In one message, say what you actually confirmed:
 - **Connection:** the app, the name you used and the address.
 - **Functions:** whether you can see them now, or a new session is needed.
 - **Check:** whether `product_get_started` worked.
-- **Sign-in:** done, or how to sign in for their app, marked optional.
+- **Sign-in:** done, or how to sign in for their app, and whether it's optional there.
 - **Standing instructions:** what you offered and what your person chose.
 - **Next:** one or two ideas from "What O++ gives you" that fit their work.
+
+Include this first request for your person to try once O++ works in their app,
+which may be in the new session below. It opens a public Community method and
+applies it:
+
+> Use O++ to find and open a public Community method for retrying a failed HTTP request. Use that method to explain when you would retry a read and why you would stop before resending a write whose outcome is unknown.
 
 If a new session is needed, end by telling your person how to start one in their
 app and that they can say there:
@@ -368,7 +374,7 @@ app and that they can say there:
 | O++ doesn't appear | The configuration scope, then reload the app and check its MCP status. |
 | ChatGPT chats or Work don't see O++ | They use plugins on the ChatGPT account, not a coding app's setting. Add the O++ plugin as in step 1. |
 | A function is missing | Your app's tool search if it defers tools, then the functions it shows and its tool settings. A missing function doesn't mean sign-in expired. |
-| Claude shows no Connect button | Sign-in controls can vary. If private access requests authentication, follow Claude's normal sign-in flow for the connector. |
+| Claude shows no Connect button | O++ under **Customize → Connectors**, where Claude shows **Connect** when it needs sign-in. On a managed account, an owner may need to add O++ first. |
 | Sign-in fails | That they used the app's own sign-in and this address. The website's sign-in is separate. |
 | A private Space isn't there | Which account is signed in, and whether it's a member of that Space. |
 | `opp` is already taken | Reuse it if its address matches; otherwise choose another name. |

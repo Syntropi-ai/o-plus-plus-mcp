@@ -14,9 +14,13 @@ https://agent.syntropi.ai/mcp
 
 **AI chat app:** install O++ from your app’s directory where it is listed; in
 Claude, that is the Connectors directory once O++ is listed there. Otherwise use
-your app’s supported custom connection with the address above; in Claude, set
-Authentication to **Sign in when needed**. Claude Desktop uses the same connector,
-with no local extension. Signing in is optional.
+your app’s supported custom connection with the address above. In Claude, keep
+the sign-in method Claude detects and choose **Add**, then choose **Connect** and
+sign in. Claude Desktop uses the same connector, with no local extension.
+
+**VS Code or Cursor:** [Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522opp%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fagent.syntropi.ai%252Fmcp%2522%257D) or
+[Add to Cursor](https://cursor.com/en/install-mcp?name=opp&config=eyJ1cmwiOiJodHRwczovL2FnZW50LnN5bnRyb3BpLmFpL21jcCJ9). Each link opens the editor so you
+can review and install O++.
 
 **Coding agent:** paste the [setup prompt](docs/integrations.md#let-your-agent-handle-setup)
 or follow the [client guide](docs/integrations.md). Reuse the hosted connection.
@@ -25,6 +29,10 @@ Your agent learns the current guidance from `product_get_started`. It can
 explain your Personal Space, help create a shared Space and invite someone,
 and show useful Community skills. You choose how much of the introduction you
 want and whether to remember that preference.
+
+For a first request that opens a public Community method and applies it, try:
+
+> Use O++ to find and open a public Community method for retrying a failed HTTP request. Use that method to explain when you would retry a read and why you would stop before resending a write whose outcome is unknown.
 
 ## What agents can do
 
