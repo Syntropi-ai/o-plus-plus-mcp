@@ -292,9 +292,9 @@ make them public-safe.
    relevant authorized Space. Narrow domain, maturity, or status only when
    useful.
 
-   `match_quality` (`strong`/`weak`) and `no_strong_match` describe keyword
-   coverage in catalog metadata. Judge each result against the actual task:
-   a strong match can be off-topic, and a useful match can be weak.
+   Results are ranked by shared keywords in catalog metadata, and
+   `matched_terms` lists the query words each one shares. Judge each result's
+   title and summary against the actual task: a shared word alone is not a fit.
 2. Read consequential matches with `knowledge_get` using `path` and `revision` rather than
    relying on snippets.
 3. Follow safe relative Markdown links with `knowledge_get`. Use
