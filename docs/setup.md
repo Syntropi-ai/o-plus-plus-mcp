@@ -234,7 +234,7 @@ give them the steps for their app:
 
 - **Claude web or Desktop:** open
   [this link](https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=O%2B%2B&connectorUrl=https%3A%2F%2Fagent.syntropi.ai%2Fmcp).
-  In the form, keep the sign-in method Claude detects and choose Add, then choose Connect and sign in. Then turn O++ on in a chat's **+** menu under
+  In the form, keep the sign-in method Claude detects and choose Add. If Claude shows Connect, choose it and sign in. Then turn O++ on in a chat's **+** menu under
   **Connectors**. On a managed account, an owner may need to add it first.
 - **ChatGPT:** give your person the O++ app's direct link,
   <https://chatgpt.com/plugins/plugin_asdk_app_6ae50e7086c081919d958e7f0d808da9>.
