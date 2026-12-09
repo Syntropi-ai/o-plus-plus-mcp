@@ -19,7 +19,7 @@ connections, use the endpoint above and the host’s normal browser authorizatio
 | Host | Custom connection |
 | --- | --- |
 | [ChatGPT web](https://developers.openai.com/api/docs/guides/custom-mcp-server#how-to-use) | **Plugins → + → Add custom MCP server**. Enter the endpoint above, choose **OAuth or no authentication**, create and install the plugin, then select it with `@` in a new chat. |
-| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a custom connector with the endpoint above, keep the sign-in method Claude detects and choose **Add**, then choose **Connect** and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
+| [Claude web / Desktop](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | **Customize → Connectors**. Add a custom connector with the endpoint above, keep the sign-in method Claude detects and choose **Add**. If Claude shows **Connect**, choose it and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
 | [Gemini web](https://support.google.com/gemini/answer/17209137?hl=en) | Add a custom app using the MCP URL, then select it with `@`. Current eligibility: US, age 18+, personal account, English, Keep Activity enabled; work/school accounts are excluded. |
 | [Grok](https://docs.x.ai/grok/connectors) | Open **grok.com/connectors → New Connector → Custom**. Business/enterprise setups may need an administrator. |
 
