@@ -101,3 +101,28 @@ test("iterators follow next_cursor", async () => {
   assert.equal(transport.calls[0][1].cursor, undefined);
   assert.equal(transport.calls[1][1].cursor, cursor);
 });
+
+test("iterators stop on has_more=false or a repeated cursor", async () => {
+  const cursor = (c: string) => c.repeat(20);
+  const collect = async (pages: Array<Record<string, unknown>>) => {
+    const transport = new FakeTransport(pages);
+    const seen: string[] = [];
+    for await (const reply of new OppTools(transport).iterSpaceReadThread({
+      space_id: SPACE, channel_id: "general", thread_id: `t_${"b".repeat(32)}`,
+    })) {
+      seen.push(reply.message_id);
+    }
+    return { seen, calls: transport.calls.length };
+  };
+  // space_read_thread keeps next_cursor set on its last page.
+  assert.deepEqual(await collect([
+    { replies: [{ message_id: "r1" }], next_cursor: cursor("1"), has_more: true },
+    { replies: [{ message_id: "r2" }], next_cursor: cursor("2"), has_more: false },
+    { replies: [{ message_id: "never" }] },
+  ]), { seen: ["r1", "r2"], calls: 2 });
+  assert.deepEqual(await collect([
+    { replies: [{ message_id: "r1" }], next_cursor: cursor("1") },
+    { replies: [{ message_id: "r2" }], next_cursor: cursor("1") },
+    { replies: [{ message_id: "never" }] },
+  ]), { seen: ["r1", "r2"], calls: 2 });
+});

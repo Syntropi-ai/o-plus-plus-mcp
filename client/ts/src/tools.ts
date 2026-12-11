@@ -95,14 +95,21 @@ export class OppTools {
     return this.transport.callTool(name, values);
   }
 
+  /**
+   * Stops when next_cursor is empty, has_more is false, or the cursor stops
+   * moving (some O++ reads keep next_cursor set on the last page). Matches
+   * the Python transport's paginate.
+   */
   private async *paginate(name: ToolName, args: object, itemsField: string): AsyncGenerator<unknown> {
     let values = { ...(args as Record<string, unknown>) };
+    const seen = new Set<unknown>(values.cursor ? [values.cursor] : []);
     for (;;) {
       const page = await this.call(name, values);
       const items = page[itemsField];
       if (Array.isArray(items)) yield* items;
       const next = page.next_cursor;
-      if (typeof next !== "string" || next === "") return;
+      if (typeof next !== "string" || next === "" || page.has_more === false || seen.has(next)) return;
+      seen.add(next);
       values = { ...values, cursor: next };
     }
   }
