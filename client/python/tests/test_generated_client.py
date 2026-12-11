@@ -1,0 +1,136 @@
+"""Behavior of the generated Python client against a fake transport."""
+from __future__ import annotations
+
+import inspect
+import json
+import sys
+import unittest
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+CLIENT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CLIENT / "python"))
+
+from opp_client import TOOL_NAMES, InputValidationError, OppTools  # noqa: E402
+
+SNAPSHOT = json.loads((CLIENT / "spec" / "tools-list.json").read_text(encoding="utf-8"))["tools"]
+SPACE = "s_" + "0" * 32
+
+
+class FakeTransport:
+    def __init__(self, responses: list[dict[str, Any]] | None = None) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.responses = list(responses or [])
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((name, dict(arguments)))
+        return self.responses.pop(0) if self.responses else {}
+
+    def paginate(self, name: str, arguments: dict[str, Any], cursor_field: str = "cursor",
+                 next_field: str = "next_cursor", *, items_field: str) -> Iterator[Any]:
+        values = dict(arguments)
+        while True:
+            page = self.call_tool(name, values)
+            yield from page.get(items_field, [])
+            if not page.get(next_field):
+                return
+            values[cursor_field] = page[next_field]
+
+
+class EveryToolHasAMethod(unittest.TestCase):
+    def test_tool_names_match_the_snapshot(self) -> None:
+        self.assertEqual(sorted(TOOL_NAMES), sorted(tool["name"] for tool in SNAPSHOT))
+
+    def test_each_method_takes_the_schema_arguments(self) -> None:
+        for tool in SNAPSHOT:
+            with self.subTest(tool=tool["name"]):
+                parameters = inspect.signature(getattr(OppTools, tool["name"])).parameters
+                schema = tool["inputSchema"]
+                self.assertEqual([p for p in parameters if p != "self"], sorted(
+                    schema.get("properties", {}), key=lambda p: p not in schema.get("required", [])))
+                required = {p for p, v in parameters.items() if v.default is inspect.Parameter.empty} - {"self"}
+                self.assertEqual(required, set(schema.get("required", [])))
+
+    def test_each_tool_reaches_the_transport_only_when_valid(self) -> None:
+        for tool in SNAPSHOT:
+            with self.subTest(tool=tool["name"]):
+                transport = FakeTransport()
+                method = getattr(OppTools(transport), tool["name"])
+                required = tool["inputSchema"].get("required") or []
+                if required:
+                    with self.assertRaises(InputValidationError) as raised:
+                        method(**{name: None for name in required})
+                    self.assertEqual(raised.exception.path, f"arguments.{required[0]}")
+                    self.assertEqual(transport.calls, [])
+                else:
+                    method()
+                    self.assertEqual(transport.calls, [(tool["name"], {})])
+
+    def test_cursor_paged_tools_get_an_iterator(self) -> None:
+        paged = [tool["name"] for tool in SNAPSHOT
+                 if "cursor" in tool["inputSchema"].get("properties", {})
+                 and "next_cursor" in tool["outputSchema"].get("properties", {})]
+        self.assertGreater(len(paged), 10)
+        for name in paged:
+            self.assertTrue(callable(getattr(OppTools, f"iter_{name}", None)), name)
+
+
+class InputValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.transport = FakeTransport()
+        self.client = OppTools(self.transport)
+
+    def assert_rejected(self, path: str, call: Any) -> None:
+        with self.assertRaises(InputValidationError) as raised:
+            call()
+        self.assertEqual(raised.exception.path, path)
+        self.assertEqual(self.transport.calls, [])
+
+    def test_bounds_enums_and_patterns(self) -> None:
+        self.assert_rejected("arguments.query", lambda: self.client.knowledge_search(query=""))
+        self.assert_rejected("arguments.limit", lambda: self.client.knowledge_search(query="q", limit=26))
+        self.assert_rejected("arguments.scope", lambda: self.client.knowledge_search(query="q", scope="all"))  # type: ignore[arg-type]
+        self.assert_rejected("arguments.space_id", lambda: self.client.knowledge_search(query="q", space_id="s_1"))
+
+    def test_wrong_types_are_rejected(self) -> None:
+        self.assert_rejected("arguments.query", lambda: self.client.knowledge_search(query=5))  # type: ignore[arg-type]
+        self.assert_rejected("arguments.limit", lambda: self.client.knowledge_search(query="q", limit=True))  # type: ignore[arg-type]
+
+    def test_discriminated_unions_must_match_one_shape(self) -> None:
+        self.assert_rejected("arguments.target", lambda: self.client.space_set_follow(
+            space_id=SPACE, target={"level": "channel"}, following=True))  # type: ignore[typeddict-item]
+        self.assert_rejected("arguments.target", lambda: self.client.space_set_follow(
+            space_id=SPACE, target={"level": "space", "extra": 1}, following=True))  # type: ignore[typeddict-unknown-key]
+
+    def test_valid_arguments_are_sent_without_omitted_options(self) -> None:
+        self.client.knowledge_search(query="retry", scope="community", limit=5)
+        self.assertEqual(self.transport.calls, [("knowledge_search", {"query": "retry", "scope": "community", "limit": 5})])
+
+
+class RoundTrip(unittest.TestCase):
+    def test_result_is_returned_as_sent_including_unknown_keys(self) -> None:
+        result = {"scope": "community", "matches": [{"path": "a"}], "added_by_a_newer_server": True}
+        transport = FakeTransport([result])
+        self.assertEqual(OppTools(transport).knowledge_search(query="retry"), result)
+
+    def test_iterator_follows_next_cursor(self) -> None:
+        transport = FakeTransport([
+            {"threads": [{"thread_id": "t1"}], "next_cursor": "2026-12-11T00:00:00.000Z_t_" + "a" * 32},
+            {"threads": [{"thread_id": "t2"}]},
+        ])
+        threads = list(OppTools(transport).iter_space_list_threads(space_id=SPACE, channel_id="general"))
+        self.assertEqual([t["thread_id"] for t in threads], ["t1", "t2"])
+        self.assertEqual(len(transport.calls), 2)
+        self.assertNotIn("cursor", transport.calls[0][1])
+        self.assertTrue(transport.calls[1][1]["cursor"].endswith("_t_" + "a" * 32))
+
+    def test_iterator_validates_before_the_first_call(self) -> None:
+        transport = FakeTransport()
+        with self.assertRaises(InputValidationError):
+            OppTools(transport).iter_space_list_threads(space_id="nope", channel_id="general")
+        self.assertEqual(transport.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
