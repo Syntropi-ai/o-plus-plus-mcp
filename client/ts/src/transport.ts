@@ -15,7 +15,7 @@
  * - Paging: `paginate()` follows `next_cursor` until the server says there is no more.
  */
 import { randomUUID } from "node:crypto";
-import { type AuthProvider, type Clock, request, systemClock } from "./auth.js";
+import { type AuthProvider, type Clock, request, requireHttps, systemClock } from "./auth.js";
 import {
   OppAuthError, OppError, OppToolError, OppTransportError, toolErrorFromJsonRpc, toolErrorFromPayload,
 } from "./errors.js";
@@ -97,6 +97,7 @@ export class Transport {
   private initializing: Promise<void> | null = null;
 
   constructor(readonly url: string, options: TransportOptions = {}) {
+    requireHttps(url, "The O++ server URL");
     this.auth = options.auth ?? null;
     this.clientInfo = { name: options.clientName ?? "opp-client", version: options.clientVersion ?? "0" };
     this.timeoutMs = options.timeoutMs ?? 120_000;
@@ -161,11 +162,13 @@ export class Transport {
   async listTools(): Promise<Json[]> {
     const tools: Json[] = [];
     let cursor: string | undefined;
+    const seen = new Set<string>();
     for (;;) {
       const result = await this.send("tools/list", cursor ? { cursor } : {}, true);
       tools.push(...(result.tools ?? []));
       cursor = result.nextCursor;
-      if (!cursor) return tools;
+      if (!cursor || seen.has(cursor)) return tools;
+      seen.add(cursor);
     }
   }
 

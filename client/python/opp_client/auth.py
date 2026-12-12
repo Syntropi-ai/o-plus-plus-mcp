@@ -55,8 +55,28 @@ def protected_resource_metadata_url(resource: str) -> str:
     return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource{parts.path}"
 
 
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def require_https(url: str, label: str) -> str:
+    """Refuse a plain-http URL, except for a local development server."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in _LOCAL_HOSTS):
+        return url
+    raise OppAuthError("insecure_url", f"{label} must use https (http is allowed only for localhost): {url}")
+
+
+_ENDPOINT_FIELDS = ("token_endpoint", "registration_endpoint", "device_authorization_endpoint", "revocation_endpoint")
+_AGENT_ENDPOINT_FIELDS = ("identity_endpoint", "claim_endpoint", "revocation_endpoint")
+
+
 def discover(resource: str) -> Dict[str, Any]:
-    """The authorization-server metadata for an MCP resource URL (cached per process)."""
+    """The authorization-server metadata for an MCP resource URL (cached per process).
+
+    The resource, the issuer and every endpoint used must be https (http only for localhost),
+    so no credential is ever sent in clear text.
+    """
+    require_https(resource, "The O++ server URL")
     with _discovery_lock:
         if resource in _discovery_cache:
             return _discovery_cache[resource]
@@ -64,10 +84,14 @@ def discover(resource: str) -> Dict[str, Any]:
     servers = prm.get("authorization_servers") if isinstance(prm, dict) else None
     if not servers or not isinstance(servers[0], str):
         raise OppAuthError("discovery_failed", f"{resource} does not name an authorization server.")
-    issuer = servers[0].rstrip("/")
+    issuer = require_https(servers[0].rstrip("/"), "The authorization server")
     meta = _http.get_json(f"{issuer}/.well-known/oauth-authorization-server")
     if not isinstance(meta, dict) or meta.get("issuer", "").rstrip("/") != issuer:
         raise OppAuthError("discovery_failed", "Authorization-server metadata does not match its issuer.")
+    agent = meta.get("agent_auth") if isinstance(meta.get("agent_auth"), Mapping) else {}
+    for label, url in [(f, meta.get(f)) for f in _ENDPOINT_FIELDS] + [(f, agent.get(f)) for f in _AGENT_ENDPOINT_FIELDS]:
+        if url is not None:
+            require_https(str(url), f"The {label.replace('_', ' ')}")
     with _discovery_lock:
         _discovery_cache[resource] = meta
     return meta
@@ -254,12 +278,14 @@ class DeviceCodeAuth(AuthProvider):
         deadline = self._clock() + (min(expires_in, timeout) if timeout is not None else expires_in)
         while True:
             self._sleep(interval)
-            resp = _http.post_form(meta["token_endpoint"], {
-                "grant_type": DEVICE_CODE_GRANT, "device_code": device["device_code"],
-                "client_id": client_id, "resource": self.resource,
-            })
             try:
-                tokens = _auth_response(resp, "Device sign-in")
+                tokens = _auth_response(_http.post_form(meta["token_endpoint"], {
+                    "grant_type": DEVICE_CODE_GRANT, "device_code": device["device_code"],
+                    "client_id": client_id, "resource": self.resource,
+                }), "Device sign-in")
+            except OppTransportError as exc:  # 429, 5xx or network: the code is still valid, keep polling
+                if exc.status == 429 or exc.code == "rate_limit_exceeded":
+                    interval += 5
             except OppAuthError as exc:
                 if exc.code == "authorization_pending":
                     pass
@@ -304,22 +330,28 @@ class DeviceCodeAuth(AuthProvider):
             if not force_refresh and saved.get("access_token") and \
                     float(saved.get("expires_at", 0)) - self._clock() > ACCESS_TOKEN_MARGIN:
                 return saved["access_token"]
-            refresh_token = saved.get("refresh_token")
-            if not refresh_token:
-                raise OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.")
-            resp = _http.post_form(saved["token_endpoint"], {
-                "grant_type": "refresh_token", "refresh_token": refresh_token,
-                "client_id": saved["client_id"], "resource": self.resource,
-            })
-            try:
-                tokens = _auth_response(resp, "Token refresh")
-            except OppAuthError as exc:
-                if exc.code == "invalid_grant":
-                    self.store.write({**saved, "refresh_token": None, "access_token": None})
+            for _ in range(2):
+                refresh_token = saved.get("refresh_token")
+                if not refresh_token:
+                    raise OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.")
+                try:
+                    tokens = _auth_response(_http.post_form(saved["token_endpoint"], {
+                        "grant_type": "refresh_token", "refresh_token": refresh_token,
+                        "client_id": saved["client_id"], "resource": self.resource,
+                    }), "Token refresh")
+                except OppAuthError as exc:
+                    if exc.code != "invalid_grant":
+                        raise
+                    current = self.store.read() or {}
+                    if current.get("refresh_token") and current.get("refresh_token") != refresh_token:
+                        saved = current  # another sign-in or refresh rotated it meanwhile: use theirs
+                        continue
+                    if current.get("refresh_token") == refresh_token:  # only forget the token that was refused
+                        self.store.write({**current, "refresh_token": None, "access_token": None})
                     raise OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.") from exc
-                raise
-            meta = {"issuer": saved["issuer"], "token_endpoint": saved["token_endpoint"]}
-            return self._save(meta, saved["client_id"], tokens, refresh_token)["access_token"]
+                meta = {"issuer": saved["issuer"], "token_endpoint": saved["token_endpoint"]}
+                return self._save(meta, saved["client_id"], tokens, refresh_token)["access_token"]
+            raise OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.")
 
 
 class AgentCredentialAuth(AuthProvider):

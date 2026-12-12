@@ -312,6 +312,72 @@ class AuthTests(Base):
         self.assertEqual(ctx.exception.code, "expired_assertion")
 
 
+class HardeningTests(Base):
+    """Review fixes on #12: S11 lock and refresh-token guard, device-poll resilience, https, list_tools guard."""
+
+    def device_auth(self) -> DeviceCodeAuth:
+        return DeviceCodeAuth(self.server.url, config_dir=Path(self.tmp.name), clock=self.clock.time,
+                              sleep=self.clock.sleep, on_prompt=lambda *a: None)
+
+    def test_device_polling_keeps_going_through_429_5xx(self) -> None:
+        self.state.device_script = [{"status": 503}, {"status": 429, "headers": {"Retry-After": "1"}},
+                                    {"error": "authorization_pending"},
+                                    {"access_token": "access-0", "refresh_token": "refresh-0"}]
+        self.assertTrue(self.device_auth().login()["signed_in"])
+        self.assertEqual(self.clock.sleeps, [1.0, 1.0, 6.0, 6.0])  # a 429 slows polling like slow_down
+
+    def test_concurrent_slow_refreshes_never_sign_the_user_out(self) -> None:
+        import threading
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        self.device_auth().login()
+        self.state.refresh_delay = 0.4
+        results: list = []
+        errors: list = []
+
+        def refresh() -> None:
+            try:
+                results.append(DeviceCodeAuth(self.server.url, config_dir=Path(self.tmp.name)).token(force_refresh=True))
+            except Exception as exc:  # pragma: no cover - the failure being tested for
+                errors.append(exc)
+        threads = [threading.Thread(target=refresh) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), ["access-1", "access-2", "access-3"])  # serialized, each on the latest token
+        self.assertEqual(self.device_auth().store.read()["refresh_token"], "refresh-3")
+
+    def test_a_refused_refresh_token_rotated_by_another_writer_is_not_forgotten(self) -> None:
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = self.device_auth()
+        auth.login()
+        self.state.refresh_counter = 1  # the server now expects refresh-1 ...
+        store = auth.store
+
+        def other_writer(form) -> None:  # ... which another sign-in just saved, without the lock
+            if form["refresh_token"] == "refresh-0":
+                store.write({**store.read(), "refresh_token": "refresh-1"})
+        self.state.on_refresh = other_writer
+        self.assertEqual(auth.token(force_refresh=True), "access-2")
+        self.assertEqual(store.read()["refresh_token"], "refresh-2")
+
+    def test_requires_https_except_for_localhost(self) -> None:
+        from opp_client.auth import discover
+        with self.assertRaises(OppAuthError) as ctx:
+            Transport("http://qa.agent.example/mcp")
+        self.assertEqual(ctx.exception.code, "insecure_url")
+        Transport("http://localhost:8080/mcp")
+        self.state.issuer_override = "http://auth.example"
+        with self.assertRaises(OppAuthError) as ctx:
+            discover(self.server.url)
+        self.assertEqual(ctx.exception.code, "insecure_url")
+
+    def test_list_tools_stops_on_a_repeated_cursor(self) -> None:
+        self.state.tools_list_loop = True
+        self.assertEqual(len(self.transport().list_tools()), 2)
+
+
 class ClientContractTests(Base):
     """The names the generated client (tools.py) and the opp CLI rely on."""
 

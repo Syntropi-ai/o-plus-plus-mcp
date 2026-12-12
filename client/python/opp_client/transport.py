@@ -27,7 +27,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 
 from . import _http
-from .auth import AuthProvider
+from .auth import AuthProvider, require_https
 from .errors import (OppAuthError, OppError, OppToolError, OppTransportError, tool_error_from_jsonrpc,
                      tool_error_from_payload)
 
@@ -70,7 +70,7 @@ class Transport:
                  client_version: str = "0", timeout: float = 120.0, max_attempts: int = 5,
                  base_delay: float = 0.5, max_delay: float = 30.0, max_retry_wait: float = 120.0,
                  sleep: Callable[[float], None] = time.sleep, rand: Callable[[], float] = random.random):
-        self.url = url
+        self.url = require_https(url, "The O++ server URL")
         self.auth = auth
         self.client_info = {"name": client_name, "version": client_version}
         self.timeout = timeout
@@ -156,12 +156,14 @@ class Transport:
         """Every tool the server advertises to this caller, following ``nextCursor``."""
         tools: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
+        seen: set = set()
         while True:
             result = self._request("tools/list", {"cursor": cursor} if cursor else {}, safe=True)
             tools.extend(result.get("tools") or [])
             cursor = result.get("nextCursor")
-            if not cursor:
+            if not cursor or cursor in seen:
                 return tools
+            seen.add(cursor)
 
     def close(self) -> None:
         """End the MCP session on the server, if one was opened."""

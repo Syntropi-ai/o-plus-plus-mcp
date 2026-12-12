@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
-  AgentCredentialAuth, type Clock, DeviceCodeAuth, OppAuthError, OppToolError, OppTransportError, StaticTokenAuth,
+  AgentCredentialAuth, type Clock, CredentialStore, DeviceCodeAuth, discover, OppAuthError, OppToolError, OppTransportError, StaticTokenAuth,
   Transport,
 } from "../src/index.js";
 
@@ -34,6 +34,10 @@ class Fake {
   sessions = new Set<string>();
   initializeCount = 0;
   refreshCounter = 0;
+  refreshDelayMs = 0;
+  onRefresh: ((form: Record<string, string>) => Promise<void>) | null = null;
+  issuerOverride: string | null = null;
+  toolsListLoop = false;
 
   get url() { return `${this.base}/mcp`; }
 
@@ -58,7 +62,7 @@ class Fake {
   private handle(req: http.IncomingMessage, res: http.ServerResponse, raw: string) {
     const b = this.base;
     if (req.method === "GET" && req.url === "/.well-known/oauth-protected-resource/mcp") {
-      return this.send(res, 200, { resource: this.url, authorization_servers: [b] });
+      return this.send(res, 200, { resource: this.url, authorization_servers: [this.issuerOverride ?? b] });
     }
     if (req.method === "GET" && req.url === "/.well-known/oauth-authorization-server") {
       return this.send(res, 200, {
@@ -71,25 +75,7 @@ class Fake {
     if (req.url === "/oauth2/device_authorization") {
       return this.send(res, 200, { device_code: "secret-device-code", user_code: "ABCD-EFGH", verification_uri: `${b}/device`, interval: 1, expires_in: 600 });
     }
-    if (req.url === "/oauth2/token") {
-      const form = Object.fromEntries(new URLSearchParams(raw));
-      this.tokenRequests.push(form);
-      if (form.grant_type.endsWith("device_code")) {
-        const step = this.deviceScript.shift()!;
-        if (step.error) return this.send(res, 400, step);
-        this.validTokens.add(step.access_token);
-        return this.send(res, 200, { token_type: "Bearer", expires_in: 300, ...step });
-      }
-      if (form.grant_type === "refresh_token") {
-        const n = ++this.refreshCounter;
-        if (form.refresh_token !== `refresh-${n - 1}`) return this.send(res, 400, { error: "invalid_grant" });
-        this.validTokens.add(`access-${n}`);
-        return this.send(res, 200, { access_token: `access-${n}`, refresh_token: `refresh-${n}`, expires_in: 300 });
-      }
-      const token = `agent-access-${this.tokenRequests.length}`;
-      this.validTokens.add(token);
-      return this.send(res, 200, { access_token: token, token_type: "Bearer", expires_in: 300 });
-    }
+    if (req.url === "/oauth2/token") return void this.token(res, raw);
     if (req.url === "/agent/identity/claim") {
       this.identityRequests.push(JSON.parse(raw));
       return this.send(res, 200, { attempt: { verification_uri: `${b}/claim/abc` } });
@@ -106,6 +92,30 @@ class Fake {
     }
     if (req.url === "/mcp") return this.mcp(req, res, raw);
     this.send(res, 404);
+  }
+
+  private async token(res: http.ServerResponse, raw: string) {
+    const form = Object.fromEntries(new URLSearchParams(raw));
+    this.tokenRequests.push(form);
+    if (form.grant_type.endsWith("device_code")) {
+      const step = this.deviceScript.shift()!;
+      if (step.status) return this.send(res, step.status, step.body ?? "", step.headers ?? {});
+      if (step.error) return this.send(res, 400, step);
+      this.validTokens.add(step.access_token);
+      return this.send(res, 200, { token_type: "Bearer", expires_in: 300, ...step });
+    }
+    if (form.grant_type === "refresh_token") {
+      await new Promise((r) => setTimeout(r, this.refreshDelayMs));
+      if (this.onRefresh) await this.onRefresh(form);
+      // Only the current refresh token works; each use rotates it.
+      if (form.refresh_token !== `refresh-${this.refreshCounter}`) return this.send(res, 400, { error: "invalid_grant" });
+      const n = ++this.refreshCounter;
+      this.validTokens.add(`access-${n}`);
+      return this.send(res, 200, { access_token: `access-${n}`, refresh_token: `refresh-${n}`, expires_in: 300 });
+    }
+    const token = `agent-access-${this.tokenRequests.length}`;
+    this.validTokens.add(token);
+    return this.send(res, 200, { access_token: token, token_type: "Bearer", expires_in: 300 });
   }
 
   private mcp(req: http.IncomingMessage, res: http.ServerResponse, raw: string) {
@@ -125,6 +135,7 @@ class Fake {
     }
     if (!this.sessions.has(String(req.headers["mcp-session-id"]))) return this.send(res, 404, { error: { code: -32001, message: "Session not found" } });
     if (msg.method === "notifications/initialized") return this.send(res, 202);
+    if (msg.method === "tools/list" && this.toolsListLoop) return reply({ tools: [{ name: "x" }], nextCursor: "again" });
     if (msg.method === "tools/list") return reply(msg.params?.cursor ? { tools: [{ name: "b" }] } : { tools: [{ name: "a" }], nextCursor: "p2" });
     const { name, arguments: args } = msg.params;
     const index = this.calls.filter((c) => c.name === name).length;
@@ -284,5 +295,59 @@ describe("auth", () => {
     fake.tools.set("t", () => ok({ ok: true }));
     assert.deepEqual(await transport(auth).callTool("t", {}), { ok: true });
     assert.ok(!JSON.stringify(await auth.store.read()).includes("agent-access"));
+  });
+});
+
+describe("review fixes (S11, S12, NITs)", () => {
+  it("paginate stops on a repeated cursor and retries a 5xx page when idempotent", async () => {
+    fake.tools.set("list", (_a, i) => i === 1 ? { raw: [503, {}, ""] } : ok({ rows: [i], next_cursor: "same" }));
+    const rows: unknown[] = [];
+    for await (const row of transport().paginate("list", {}, { itemsField: "rows", idempotent: true })) rows.push(row);
+    assert.deepEqual(rows, [0, 2]);
+    assert.equal(fake.calls.length, 3);
+  });
+
+  it("device polling keeps going through 503 and 429", async () => {
+    fake.deviceScript = [{ status: 503 }, { status: 429, headers: { "Retry-After": "1" } }, { error: "authorization_pending" },
+      { access_token: "access-0", refresh_token: "refresh-0" }];
+    const auth = new DeviceCodeAuth(fake.url, { configDir: dir, clock, onPrompt: () => undefined });
+    assert.equal((await auth.login()).signed_in, true);
+    assert.deepEqual(clock.sleeps, [1000, 1000, 6000, 6000]);
+  });
+
+  it("concurrent refreshes slower than the stale time stay serialized and never sign the user out", async () => {
+    fake.deviceScript = [{ access_token: "access-0", refresh_token: "refresh-0" }];
+    const file = CredentialStore.forResource(fake.url, "default", dir).file;
+    const timing = { staleMs: 150, renewMs: 30, waitMs: 10_000 };
+    const make = () => new DeviceCodeAuth(fake.url, { store: new CredentialStore(file, timing), onPrompt: () => undefined, clock });
+    await make().login();
+    fake.refreshDelayMs = 400; // each refresh outlives staleMs; only renewal keeps the lock
+    const results = await Promise.all([make(), make(), make()].map((auth) => auth.token({ forceRefresh: true })));
+    assert.deepEqual([...results].sort(), ["access-1", "access-2", "access-3"]);
+    assert.equal((await new CredentialStore(file).read())?.refresh_token, "refresh-3");
+  });
+
+  it("a refused refresh token that another writer rotated is not forgotten", async () => {
+    fake.deviceScript = [{ access_token: "access-0", refresh_token: "refresh-0" }];
+    const auth = new DeviceCodeAuth(fake.url, { configDir: dir, clock, onPrompt: () => undefined });
+    await auth.login();
+    fake.refreshCounter = 1; // the server now expects refresh-1, which another sign-in saves without the lock
+    fake.onRefresh = async (form) => {
+      if (form.refresh_token === "refresh-0") await auth.store.write({ ...(await auth.store.read())!, refresh_token: "refresh-1" });
+    };
+    assert.equal(await auth.token({ forceRefresh: true }), "access-2");
+    assert.equal((await auth.store.read())?.refresh_token, "refresh-2");
+  });
+
+  it("requires https except for localhost, for the server, issuer and endpoints", async () => {
+    assert.throws(() => new Transport("http://qa.agent.example/mcp"), (e: unknown) => e instanceof OppAuthError && e.code === "insecure_url");
+    new Transport("http://localhost:8080/mcp");
+    fake.issuerOverride = "http://auth.example";
+    await assert.rejects(discover(fake.url), (e: unknown) => e instanceof OppAuthError && e.code === "insecure_url");
+  });
+
+  it("listTools stops on a repeated cursor", async () => {
+    fake.toolsListLoop = true;
+    assert.equal((await transport().listTools()).length, 2);
   });
 });

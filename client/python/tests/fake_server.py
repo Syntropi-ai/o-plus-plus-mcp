@@ -33,6 +33,10 @@ class FakeOpp:
         self.initialize_count = 0
         self.refresh_counter = 0
         self.assertion_ttl = 3600
+        self.refresh_delay = 0.0  # seconds a refresh_token grant takes
+        self.on_refresh: Optional[Callable[[Dict[str, str]], None]] = None  # runs before a refresh answers
+        self.issuer_override: Optional[str] = None  # authorization server named by the resource metadata
+        self.tools_list_loop = False  # tools/list keeps returning the same nextCursor
         self.lock = threading.Lock()
 
     # tool helpers
@@ -71,7 +75,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/.well-known/oauth-protected-resource/mcp":
-            return self._send(200, {"resource": f"{self.base}/mcp", "authorization_servers": [self.base]})
+            return self._send(200, {"resource": f"{self.base}/mcp",
+                                    "authorization_servers": [self.state.issuer_override or self.base]})
         if self.path == "/.well-known/oauth-authorization-server":
             b = self.base
             return self._send(200, {
@@ -103,16 +108,21 @@ class _Handler(BaseHTTPRequestHandler):
             grant = form.get("grant_type")
             if grant.endswith("device_code"):
                 step = s.device_script.pop(0)
+                if "status" in step:
+                    return self._send(step["status"], step.get("body", b""), step.get("headers"))
                 if "error" in step:
                     return self._send(400, step)
                 s.valid_tokens.add(step["access_token"])
                 return self._send(200, {"token_type": "Bearer", "expires_in": 300, **step})
             if grant == "refresh_token":
-                with s.lock:
+                time.sleep(s.refresh_delay)
+                if s.on_refresh:
+                    s.on_refresh(form)
+                with s.lock:  # only the current refresh token works; each use rotates it
+                    if form.get("refresh_token") != f"refresh-{s.refresh_counter}":
+                        return self._send(400, {"error": "invalid_grant", "error_description": "stale refresh token"})
                     s.refresh_counter += 1
                     n = s.refresh_counter
-                if form.get("refresh_token") != f"refresh-{n - 1}":
-                    return self._send(400, {"error": "invalid_grant", "error_description": "stale refresh token"})
                 s.valid_tokens.add(f"access-{n}")
                 return self._send(200, {"access_token": f"access-{n}", "refresh_token": f"refresh-{n}",
                                         "token_type": "Bearer", "expires_in": 300})
@@ -172,6 +182,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(202)
         if method == "tools/list":
             cursor = (msg.get("params") or {}).get("cursor")
+            if s.tools_list_loop:
+                return self._reply(msg["id"], {"tools": [{"name": "x"}], "nextCursor": "again"})
             if cursor is None:
                 return self._reply(msg["id"], {"tools": [{"name": "a"}], "nextCursor": "p2"})
             return self._reply(msg["id"], {"tools": [{"name": "b"}]})

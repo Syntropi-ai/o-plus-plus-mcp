@@ -24,3 +24,44 @@ python3 client/gen/generate.py
 Arguments are checked against each tool's input schema before the call.
 Results are typed from the output schema but returned as the server sent
 them, so a newer server can add fields without breaking an older 0.x client.
+
+## Transport and sign-in
+
+`Transport` speaks MCP over streamable HTTP. It handles `initialize`, the
+session id, sign-in tokens, retries and paging, so generated methods only pass a
+tool name and arguments. Server URLs must be https; http is accepted only for
+localhost.
+
+```python
+from opp_client import AgentCredentialAuth, DeviceCodeAuth, OppTools, Transport
+
+QA = "https://qa.agent.syntropi.ai/mcp"
+
+# Anonymous: Community reads need no sign-in.
+tools = OppTools(Transport(QA))
+
+# A person: prints a URL and a code, then waits for approval in the browser.
+auth = DeviceCodeAuth(QA)
+auth.login()
+tools = OppTools(Transport(QA, auth=auth))
+
+# An agent's own identity: registers, then a person claims it once with the code from the claim page.
+agent = AgentCredentialAuth(QA, agent_name="kit")
+agent.login()
+tools = OppTools(Transport(QA, auth=agent))
+```
+
+TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)`,
+`new AgentCredentialAuth(url, { agentName })`, `login()`.
+
+- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, `%APPDATA%\opp`). QA and Production never share a token. Agent access tokens are kept only in memory. Nothing is printed except the sign-in URL and code.
+- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again. Concurrent processes take turns under a file lock.
+- **Retries:** backoff with jitter, sending identical arguments, so a write keeps its `idempotency_key`. Only these are retried:
+  - tool errors the server marks `retryable`;
+  - HTTP 429, honouring `Retry-After`;
+  - 5xx and network failures, but only for read-only tools (generated calls pass `idempotent`) or calls that carry an `idempotency_key`.
+
+  A write without a key is never repeated after an unclear failure. Use `new_idempotency_key()` / `newIdempotencyKey()` for a new write.
+- **Paging:** `iter_*` methods and `Transport.paginate` stop when there is no next cursor, `has_more` is false, or the cursor repeats.
+- **Errors:** `OppToolError` (the server refused; it has `code`, `message` and `retryable`), `OppAuthError` (sign in again or lacking a grant) and `OppTransportError` (no usable answer; it has `status`).
+- **Raw access:** `Transport.request(method, params)` returns the JSON-RPC result unchanged, for proxies.

@@ -13,7 +13,8 @@
  * Credential files are per resource host, so QA and Production never share a token. Nothing here
  * prints or logs a secret.
  */
-import { promises as fs, constants as fsConstants } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { OppAuthError, OppTransportError } from "./errors.js";
@@ -115,8 +116,24 @@ export function protectedResourceMetadataUrl(resource: string): string {
   return `${url.origin}/.well-known/oauth-protected-resource${url.pathname}`;
 }
 
-/** The authorization-server metadata for an MCP resource URL (cached per process). */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Refuse a plain-http URL, except for a local development server. */
+export function requireHttps(url: string, label: string): string {
+  const parsed = new URL(url);
+  if (parsed.protocol === "https:" || (parsed.protocol === "http:" && LOCAL_HOSTS.has(parsed.hostname))) return url;
+  throw new OppAuthError("insecure_url", `${label} must use https (http is allowed only for localhost): ${url}`);
+}
+
+const ENDPOINT_FIELDS = ["token_endpoint", "registration_endpoint", "device_authorization_endpoint", "revocation_endpoint"];
+const AGENT_ENDPOINT_FIELDS = ["identity_endpoint", "claim_endpoint", "revocation_endpoint"];
+
+/**
+ * The authorization-server metadata for an MCP resource URL (cached per process). The resource, the
+ * issuer and every endpoint used must be https (http only for localhost).
+ */
 export function discover(resource: string): Promise<Json> {
+  requireHttps(resource, "The O++ server URL");
   let pending = discoveryCache.get(resource);
   if (!pending) {
     pending = (async () => {
@@ -124,10 +141,14 @@ export function discover(resource: string): Promise<Json> {
       const issuer = Array.isArray(prm.authorization_servers) && typeof prm.authorization_servers[0] === "string"
         ? prm.authorization_servers[0].replace(/\/$/u, "") : null;
       if (!issuer) throw new OppAuthError("discovery_failed", `${resource} does not name an authorization server.`);
+      requireHttps(issuer, "The authorization server");
       const meta = await getJson(`${issuer}/.well-known/oauth-authorization-server`);
       if (String(meta.issuer ?? "").replace(/\/$/u, "") !== issuer) {
         throw new OppAuthError("discovery_failed", "Authorization-server metadata does not match its issuer.");
       }
+      const agent = (meta.agent_auth ?? {}) as Json;
+      for (const field of ENDPOINT_FIELDS) if (meta[field] != null) requireHttps(String(meta[field]), `The ${field.replace(/_/gu, " ")}`);
+      for (const field of AGENT_ENDPOINT_FIELDS) if (agent[field] != null) requireHttps(String(agent[field]), `The ${field.replace(/_/gu, " ")}`);
       return meta;
     })();
     pending.catch(() => discoveryCache.delete(resource));
@@ -147,8 +168,19 @@ export function defaultConfigDir(): string {
 }
 
 /** One JSON secret file, written atomically with mode 0600 in a 0700 directory. */
+export interface LockTiming {
+  /** A lock whose mtime is older than this is from a crashed process and may be taken over. */
+  staleMs: number;
+  /** How often the holder renews the lock's mtime; well under staleMs. */
+  renewMs: number;
+  /** How long to wait for a live holder before giving up. */
+  waitMs: number;
+}
+
+const DEFAULT_LOCK_TIMING: LockTiming = { staleMs: 30_000, renewMs: 5_000, waitMs: 300_000 };
+
 export class CredentialStore {
-  constructor(readonly file: string) {}
+  constructor(readonly file: string, private readonly lockTiming: LockTiming = DEFAULT_LOCK_TIMING) {}
 
   static forResource(resource: string, name: string, configDir?: string): CredentialStore {
     if (!name || /[\\/]/u.test(name) || name.startsWith(".")) throw new Error("credential name must be a plain file name");
@@ -185,25 +217,41 @@ export class CredentialStore {
     await fs.rm(this.file, { force: true });
   }
 
-  /** A cross-process lock (exclusive-create lock file, stale after 30 s) around a token refresh. */
+  /**
+   * A cross-process lock around a token refresh: an exclusive-create lock file holding the owner's
+   * nonce. The holder renews its mtime every `renewMs`, so a slow refresh never looks stale; only a
+   * lock left by a crashed process (mtime older than `staleMs`) is taken over. Release removes the
+   * file only if it still holds our nonce.
+   */
   async locked<T>(fn: () => Promise<T>): Promise<T> {
     await this.ensureDir();
+    const { staleMs, renewMs, waitMs } = this.lockTiming;
     const lock = path.join(path.dirname(this.file), `.${path.basename(this.file)}.lock`);
-    const deadline = Date.now() + 30_000;
+    const nonce = randomUUID();
+    const deadline = Date.now() + waitMs;
     for (;;) {
       try {
-        const handle = await fs.open(lock, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-        await handle.close();
+        await fs.writeFile(lock, nonce, { flag: "wx", mode: 0o600 });
         break;
       } catch (error: any) {
         if (error?.code !== "EEXIST") throw error;
         const stat = await fs.stat(lock).catch(() => null);
-        if (stat && Date.now() - stat.mtimeMs > 30_000) await fs.rm(lock, { force: true });
+        if (stat && Date.now() - stat.mtimeMs > staleMs) await fs.rm(lock, { force: true });
         else if (Date.now() > deadline) throw new OppAuthError("credentials_locked", `${lock} is held by another process.`);
-        else await new Promise((resolve) => setTimeout(resolve, 50));
+        else await new Promise((resolve) => setTimeout(resolve, 25));
       }
     }
-    try { return await fn(); } finally { await fs.rm(lock, { force: true }); }
+    const renew = setInterval(() => {
+      const now = new Date();
+      fs.utimes(lock, now, now).catch(() => undefined);
+    }, renewMs);
+    renew.unref();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(renew);
+      if ((await fs.readFile(lock, "utf8").catch(() => null)) === nonce) await fs.rm(lock, { force: true });
+    }
   }
 }
 
@@ -307,9 +355,15 @@ export class DeviceCodeAuth implements AuthProvider {
         await this.save(meta, clientId, tokens, null);
         return this.status();
       } catch (error) {
-        if (!(error instanceof OppAuthError)) throw error;
-        if (error.code === "slow_down") intervalMs += 5_000; // RFC 8628 section 3.5
-        else if (error.code !== "authorization_pending") throw error; // expired_token, access_denied...
+        if (error instanceof OppTransportError) { // 429, 5xx or network: the code is still valid, keep polling
+          if (error.status === 429 || error.code === "rate_limit_exceeded") intervalMs += 5_000;
+        } else if (!(error instanceof OppAuthError)) {
+          throw error;
+        } else if (error.code === "slow_down") {
+          intervalMs += 5_000; // RFC 8628 section 3.5
+        } else if (error.code !== "authorization_pending") {
+          throw error; // expired_token, access_denied...
+        }
       }
       if (this.clock.now() + intervalMs > deadline) {
         throw new OppAuthError("expired_token", "The sign-in code expired before it was approved; sign in again.");
@@ -349,20 +403,29 @@ export class DeviceCodeAuth implements AuthProvider {
       if (!options.forceRefresh && saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) {
         return saved.access_token as string;
       }
-      if (!saved.refresh_token) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
-      let tokens: Json;
-      try {
-        tokens = await authResponse(await postForm(saved.token_endpoint, {
-          grant_type: "refresh_token", refresh_token: saved.refresh_token, client_id: saved.client_id, resource: this.resource,
-        }), "Token refresh");
-      } catch (error) {
-        if (error instanceof OppAuthError && error.code === "invalid_grant") {
-          await this.store.write({ ...saved, refresh_token: null, access_token: null });
+      let current: Json = saved;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const refreshToken = current.refresh_token;
+        if (!refreshToken) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
+        try {
+          const tokens = await authResponse(await postForm(current.token_endpoint, {
+            grant_type: "refresh_token", refresh_token: refreshToken, client_id: current.client_id, resource: this.resource,
+          }), "Token refresh");
+          return (await this.save(current, current.client_id, tokens, refreshToken)).access_token as string;
+        } catch (error) {
+          if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
+          const latest = (await this.store.read()) ?? {};
+          if (latest.refresh_token && latest.refresh_token !== refreshToken) {
+            current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
+            continue;
+          }
+          if (latest.refresh_token === refreshToken) { // only forget the token that was refused
+            await this.store.write({ ...latest, refresh_token: null, access_token: null });
+          }
           throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
         }
-        throw error;
       }
-      return (await this.save(saved, saved.client_id, tokens, saved.refresh_token)).access_token as string;
+      throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
     }));
   }
 }
