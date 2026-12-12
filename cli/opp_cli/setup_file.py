@@ -1,0 +1,150 @@
+"""Load, substitute and validate a setup file.
+
+`${NAME}` and `${NAME:-default}` are filled only from the values the person
+running opp passes with --var, never from the environment: an agent may write
+the file, and the environment of the owner who runs it can hold secrets.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.resources
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+import jsonschema
+import yaml
+
+SCHEMA_RESOURCE = "opp-setup.schema.json"  # package data of opp_cli
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+class SetupError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Setup:
+    data: dict[str, Any]
+    digest: str  # sha256 of the substituted, canonical setup; seeds idempotency keys
+    variables: tuple[str, ...] = field(default=())  # names filled from --var, which every command lists
+
+    @property
+    def spaces(self) -> dict[str, dict[str, Any]]:
+        return self.data.get("spaces", {})
+
+    @property
+    def agents(self) -> dict[str, dict[str, Any]]:
+        return self.data.get("agents", {})
+
+    @property
+    def hosted_agents(self) -> dict[str, dict[str, Any]]:
+        return self.data.get("hosted_agents", {})
+
+
+def _substitute(value: Any, variables: Mapping[str, str], used: set[str]) -> Any:
+    if isinstance(value, str):
+        def replace(match: re.Match[str]) -> str:
+            name, default = match.group(1), match.group(2)
+            if name in variables:
+                used.add(name)
+                return variables[name]
+            if default is not None:
+                return default
+            raise SetupError(f"${{{name}}} has no value; pass --var {name}=... (opp never reads it from the environment)")
+        return _VAR.sub(replace, value)
+    if isinstance(value, list):
+        return [_substitute(item, variables, used) for item in value]
+    if isinstance(value, dict):
+        return {key: _substitute(item, variables, used) for key, item in value.items()}
+    return value
+
+
+# JavaScript's String.prototype.trim set: O++ trims these from names, titles and rate cards before storing them.
+JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" \
+                "\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+
+def js_trim(text: str) -> str:
+    return text.strip(JS_WHITESPACE)
+
+
+def _trim_free_text(data: dict[str, Any]) -> None:
+    """Trim what O++ trims before storing it, so a YAML block scalar's trailing newline never reads as a change."""
+    for space in data.get("spaces", {}).values():
+        if isinstance(space.get("purpose"), str):
+            space["purpose"] = js_trim(space["purpose"])
+        for channel in space.get("channels", {}).values():
+            if isinstance(channel.get("purpose"), str):
+                channel["purpose"] = js_trim(channel["purpose"])
+    for hosted in data.get("hosted_agents", {}).values():
+        if isinstance(hosted.get("request"), str):
+            hosted["request"] = js_trim(hosted["request"])
+
+
+def schema() -> dict[str, Any]:
+    return json.loads(importlib.resources.files("opp_cli").joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8"))
+
+
+def _check_references(data: dict[str, Any]) -> None:
+    spaces = data.get("spaces", {})
+
+    def space_key(key: str, where: str) -> None:
+        if key not in spaces:
+            raise SetupError(f"{where}: unknown space {key!r}")
+
+    for name, agent in data.get("agents", {}).items():
+        for target in agent.get("follows", []):
+            space_key(target["space"], f"agents.{name}.follows")
+            channel = target.get("channel")
+            if channel and channel != "general" and channel not in spaces[target["space"]].get("channels", {}):
+                raise SetupError(f"agents.{name}.follows: unknown channel {channel!r} in space {target['space']!r}")
+    for name, hosted in data.get("hosted_agents", {}).items():
+        for field in ("read_spaces", "write_spaces", "post_spaces"):
+            for key in hosted.get(field, []):
+                space_key(key, f"hosted_agents.{name}.{field}")
+        if "destination_space" in hosted:
+            space_key(hosted["destination_space"], f"hosted_agents.{name}.destination_space")
+    padded = [f"spaces.{key}.title" for key, space in spaces.items() if js_trim(space["title"]) != space["title"]]
+    padded += [f"spaces.{key}.channels.{ckey}.title" for key, space in spaces.items()
+               for ckey, channel in space.get("channels", {}).items() if js_trim(channel["title"]) != channel["title"]]
+    padded += [f"hosted_agents.{name}.continuation.accepted_rate_card" for name, hosted in data.get("hosted_agents", {}).items()
+               if js_trim(str(hosted.get("continuation", {}).get("accepted_rate_card", ""))) !=
+               str(hosted.get("continuation", {}).get("accepted_rate_card", ""))]
+    if padded:
+        raise SetupError(f"{', '.join(padded)}: O++ trims leading and trailing spaces, so this would never match; "
+                         "remove them")
+    titles = [space["title"] for space in spaces.values()]
+    if len(titles) != len(set(titles)):
+        raise SetupError("two spaces share a title; titles identify Spaces on the server")
+    for key, space in spaces.items():
+        channel_titles = [channel["title"] for channel in space.get("channels", {}).values()]
+        if len(channel_titles) != len(set(channel_titles)):
+            raise SetupError(f"spaces.{key}: two channels share a title")
+
+
+def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
+    """variables are the --var values only; nothing comes from the environment."""
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise SetupError(f"not valid YAML: {error}") from error
+    if not isinstance(raw, dict):
+        raise SetupError("a setup file is a YAML or JSON object")
+    used: set[str] = set()
+    data = _substitute(raw, variables or {}, used)
+    _trim_free_text(data)
+    errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
+    if errors:
+        lines = [f"  {'/'.join(str(p) for p in error.path) or '(root)'}: {error.message}" for error in errors]
+        raise SetupError("setup file does not match the schema:\n" + "\n".join(lines))
+    _check_references(data)
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return Setup(data=data, digest=hashlib.sha256(canonical.encode("utf-8")).hexdigest(), variables=tuple(sorted(used)))
+
+
+def load(path: str | Path, variables: Mapping[str, str] | None = None) -> Setup:
+    return parse(Path(path).read_text(encoding="utf-8"), variables)

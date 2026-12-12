@@ -1,0 +1,52 @@
+# Kit Home Insights on O++ QA: a DRAFT for the Kit build lead to finish (SYN-306).
+#
+#   export OPP_SERVER=https://qa.agent.syntropi.ai/mcp
+#   VARS="--var KIT_QA_MEMBER_EMAIL=... --var STUDY_AGENT_REGISTRATION_ID=agent_reg_..."
+#   opp plan    $VARS examples/kit-setup.qa.yaml   # read-only diff against QA
+#   opp apply   $VARS examples/kit-setup.qa.yaml   # create what's missing; grants go to the owner
+#   opp approve $VARS examples/kit-setup.qa.yaml   # the account owner, in their own terminal
+#
+# No server IDs: Spaces and channels are matched by title, agents by the name
+# they signed in with (`opp agent login kit`). People's emails come from --var
+# so none are committed; opp never reads ${...} from the environment.
+# `server` is only a check: opp refuses to run if OPP_SERVER names another.
+version: 1
+environment: qa
+server: https://qa.agent.syntropi.ai/mcp
+
+spaces:
+  studies:
+    title: "Kit Home Insights — Studies (${KIT_ENV_LABEL:-QA})"
+    purpose: >-
+      Kit commissions home-insight studies and study agents run them. One thread
+      per study in the studies channel, each message carrying the kit-study/v1
+      envelope. Only aggregates with fewer-than-5-household suppression.
+    pii_free: true
+    channels:
+      studies:
+        title: studies
+        purpose: One thread per study, kit-study/v1 envelope on every message.
+    members:
+      - email: "${KIT_QA_MEMBER_EMAIL}"
+
+agents:
+  # Kit: the user-facing chat agent. It reads study threads; it launches nothing.
+  kit:
+    follows:
+      - { space: studies, channel: studies }
+    events:
+      - spaces.private_mention.created
+      - spaces.private_followed_threads.changed
+  # The backend study agent: designs, runs and delivers studies.
+  study-agent:
+    follows:
+      - { space: studies, channel: studies }
+    events:
+      - spaces.private_mention.created
+      - spaces.private_followed_threads.changed
+    # Lets it launch O++ internal agents for QA work. Owner-approved, never applied by opp apply.
+    # The grant goes to exactly this registration; `opp agent login study-agent` prints it.
+    registration_id: "${STUDY_AGENT_REGISTRATION_ID}"
+    grant:
+      per_task_max_credits: "100"
+      monthly_commitment_max_credits: "2000"
