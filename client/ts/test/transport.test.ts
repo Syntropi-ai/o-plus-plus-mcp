@@ -551,3 +551,96 @@ describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)"
     assert.equal(refreshes(), 2);
   });
 });
+
+describe("95bd review (agent saves, identity rotation, token privacy, outcomes)", () => {
+  const agentRecord = (expSeconds: number) => ({
+    kind: "agent", resource: fake.url, issuer: fake.base, token_endpoint: `${fake.base}/oauth2/token`,
+    identity_endpoint: `${fake.base}/agent/identity`,
+    registration: { identity: { assertion: fakeJwt(Date.now() / 1000 + expSeconds), refresh_token: { value: "agent-refresh-0" } } },
+    claimed: true,
+  });
+  const agent = () => new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+  const identityRefreshes = () => fake.identityRequests.filter((r) => r.type === "refresh");
+  const failWrites = async (fn: () => Promise<void>) => {
+    const write = CredentialStore.prototype.write;
+    CredentialStore.prototype.write = async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+    try { await fn(); } finally { CredentialStore.prototype.write = write; }
+  };
+
+  it("an agent identity renewed while the disk is full is kept in memory and saved later", async () => {
+    const auth = agent();
+    await auth.store.write(agentRecord(30)); // near expiry: the next call rotates the identity
+    await failWrites(async () => {
+      await assert.rejects(auth.token(), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_not_saved"
+        && e.message.includes(auth.store.file));
+      assert.match(String(await auth.token({ forceRefresh: true })), /^agent-access-/u); // from memory
+    });
+    assert.match(String(await auth.token({ forceRefresh: true })), /^agent-access-/u); // saved now
+    assert.equal((await auth.store.read())?.registration.identity.refresh_token.value, fake.agentRefreshCurrent);
+    assert.deepEqual(identityRefreshes().map((r) => r.refresh_token), ["agent-refresh-0"]); // the spent token is never resent
+  });
+
+  it("a 401 exchanges the current agent assertion without rotating the identity", async () => {
+    const auth = agent();
+    await auth.store.write(agentRecord(3600));
+    await auth.token();
+    await auth.token({ forceRefresh: true });
+    assert.equal(identityRefreshes().length, 0);
+    assert.equal(fake.tokenRequests.filter((r) => String(r.grant_type).endsWith("jwt-bearer")).length, 2);
+  });
+
+  it("tokens never appear in console output, util.inspect or JSON", async () => {
+    const util = await import("node:util");
+    const auth = agent();
+    await auth.store.write(agentRecord(3600));
+    const access = String(await auth.token());
+    for (const holder of [transport(new StaticTokenAuth("static-secret-token")), transport(auth), new OppTools(transport(auth))]) {
+      for (const text of [util.inspect(holder, { depth: 10, showHidden: true }), JSON.stringify(holder) ?? ""]) {
+        assert.ok(!text.includes("static-secret-token") && !text.includes(access), text);
+      }
+    }
+  });
+
+  it("a write that may have run is reported as outcome_unknown, not retryable", async () => {
+    fake.tools.set("space_post", () => ({ raw: [503, {}, ""] }));
+    await assert.rejects(transport().callTool("space_post", { body: "hi" }),
+      (e: unknown) => e instanceof OppTransportError && e.code === "outcome_unknown" && !e.retryable);
+    assert.equal(fake.calls.length, 1);
+  });
+
+  it("an event stream cut off before the response is a retryable network error", async () => {
+    fake.tools.set("t", (_a, i) => i === 0 ? { raw: [200, { "Content-Type": "text/event-stream" }, "event: message\ndata: {\"jsonrpc\""] } : ok({ ok: 1 }));
+    assert.deepEqual(await transport().callTool("t", {}, { idempotent: true }), { ok: 1 });
+  });
+
+  it("a token endpoint failure inside the margin keeps using the unexpired token", async () => {
+    fake.deviceScript.push({ access_token: "access-0", refresh_token: "refresh-0" });
+    const auth = new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });
+    await auth.login();
+    clock.t += 290_000; // inside the refresh margin, still unexpired
+    const saved = (await auth.store.read())!;
+    await auth.store.write({ ...saved, token_endpoint: "http://127.0.0.1:9/down" });
+    assert.equal(await auth.token(), "access-0");
+    await assert.rejects(auth.token({ forceRefresh: true }), OppTransportError); // after a 401 the old token is no use
+    clock.t += 20_000;
+    await assert.rejects(auth.token(), OppTransportError);
+  });
+
+  it("credentials are refused in a directory others can write, and logout leaves no temp files", async () => {
+    const shared = new CredentialStore(path.join(dir, "shared", "x.node.json"));
+    await fs.mkdir(path.dirname(shared.file), { mode: 0o700 });
+    await shared.write({ kind: "device" });
+    const leftover = path.join(path.dirname(shared.file), ".x.node.json.999.abc.tmp");
+    await fs.writeFile(leftover, "secret"); // as left by a killed writer
+    await shared.delete();
+    assert.deepEqual(await fs.readdir(path.dirname(shared.file)), []);
+    const chmod = fs.chmod;
+    await fs.chmod(path.dirname(shared.file), 0o777);
+    (fs as any).chmod = async () => { throw Object.assign(new Error("not yours"), { code: "EPERM" }); };
+    try {
+      await assert.rejects(shared.write({ kind: "device" }), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_dir_unsafe");
+    } finally {
+      (fs as any).chmod = chmod;
+    }
+  });
+});

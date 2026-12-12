@@ -133,9 +133,9 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-# A rotated sign-in whose save failed, per credential file: (the refresh token it replaced, record).
-# This process keeps using it and retries the save on each later call.
-_UNSAVED: Dict[Path, Tuple[str, Dict[str, Any]]] = {}
+# A record whose save failed after the server had rotated a token, per credential file:
+# (what the file still holds, the record). This process keeps using it and retries the save.
+_UNSAVED: Dict[Path, Tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = {}
 
 
 class CredentialStore:
@@ -172,8 +172,12 @@ class CredentialStore:
         for directory in (self.path.parent, self.path.parent.parent):
             try:
                 os.chmod(directory, 0o700)
-            except OSError:  # pragma: no cover - not ours to fix
+            except OSError:  # checked below for the directory that holds the secrets
                 pass
+        st = os.stat(self.path.parent)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise OppAuthError("credentials_dir_unsafe",
+                               f"{self.path.parent} must be yours with mode 0700; fix it or set OPP_CONFIG_DIR.")
 
     def read(self) -> Optional[Dict[str, Any]]:
         try:
@@ -185,16 +189,62 @@ class CredentialStore:
 
     def write(self, data: Mapping[str, Any]) -> None:
         self._ensure_dir()
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh)
-        os.chmod(tmp, 0o600)  # in case an existing tmp file had wider bits
-        os.replace(tmp, self.path)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.unlink(missing_ok=True)  # left by a killed writer; O_EXCL below refuses anything else
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)  # never leave a copy of a secret behind
+
+    def save(self, record: Mapping[str, Any], replacing: Optional[Mapping[str, Any]]) -> None:
+        """Write ``record`` over ``replacing`` (what ``load()`` returned).
+
+        If the write fails, the server may already have rotated the token it replaces, so the
+        record is kept for this process: ``load()`` returns it and retries the save. Raises
+        ``credentials_not_saved`` naming the file, never a raw OS error.
+        """
+        try:
+            self.write(record)
+        except OSError as exc:
+            earlier = _UNSAVED.get(self.path)  # keep what the file holds across repeated failures
+            on_disk = earlier[0] if earlier else (dict(replacing) if replacing is not None else None)
+            _UNSAVED[self.path] = (on_disk, dict(record))
+            raise OppAuthError(
+                "credentials_not_saved",
+                f"The credentials were renewed but could not be saved to {self.path} ({exc.strerror or exc}). "
+                "This process keeps using them and retries the save on each call; if it exits first, "
+                "sign in or register again.") from exc
+        _UNSAVED.pop(self.path, None)
+
+    def load(self) -> Optional[Dict[str, Any]]:
+        """The saved record, or this process's newer one whose save failed (saving it again)."""
+        saved = self.read()
+        pending = _UNSAVED.get(self.path)
+        if pending is None:
+            return saved
+        on_disk, record = pending
+        if saved != on_disk:  # signed out, or signed in again elsewhere: theirs wins
+            del _UNSAVED[self.path]
+            return saved
+        try:
+            self.write(record)
+            del _UNSAVED[self.path]
+        except OSError:
+            pass  # keep using it from memory; the next call tries again
+        return dict(record)
+
+    def has_unsaved(self) -> bool:
+        return self.path in _UNSAVED
+
+    def discard_unsaved(self) -> None:
+        _UNSAVED.pop(self.path, None)
 
     def mark_refused(self, refresh_token: str) -> None:
         self._ensure_dir()
-        fd = os.open(self.refused_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(self.refused_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(_token_hash(refresh_token))
 
@@ -209,6 +259,9 @@ class CredentialStore:
             return False
 
     def delete(self) -> None:
+        self.discard_unsaved()
+        for leftover in self.path.parent.glob(f".{self.path.name}.*.tmp"):
+            leftover.unlink(missing_ok=True)
         self.refused_path.unlink(missing_ok=True)
         self.path.unlink(missing_ok=True)
 
@@ -336,16 +389,10 @@ class DeviceCodeAuth(AuthProvider):
                     raise
             else:
                 with self._lock, self.store.locked():  # never interleave with a refresh's write
-                    self._save(meta, client_id, tokens, refresh_token=None)
+                    self.store.save(self._record(meta, client_id, tokens, None), self.store.read())
                 return self.status()
             if self._clock() + wait > deadline:
                 raise OppAuthError("expired_token", "The sign-in code expired before it was approved; sign in again.")
-
-    def _save(self, meta: Mapping[str, Any], client_id: str, tokens: Mapping[str, Any],
-              refresh_token: Optional[str]) -> Dict[str, Any]:
-        record = self._record(meta, client_id, tokens, refresh_token)
-        self.store.write(record)
-        return record
 
     def _record(self, meta: Mapping[str, Any], client_id: str, tokens: Mapping[str, Any],
                 refresh_token: Optional[str]) -> Dict[str, Any]:
@@ -367,25 +414,7 @@ class DeviceCodeAuth(AuthProvider):
 
     def logout(self) -> None:
         with self._lock, self.store.locked():  # a refresh in flight can't write the sign-in back
-            _UNSAVED.pop(self.store.path, None)
             self.store.delete()
-
-    def _current(self) -> Optional[Dict[str, Any]]:
-        """The saved sign-in, or this process's renewed one whose save failed (saving it again)."""
-        saved = self.store.read()
-        unsaved = _UNSAVED.get(self.store.path)
-        if unsaved is None:
-            return saved
-        replaced, record = unsaved
-        if not saved or saved.get("refresh_token") != replaced:  # signed out or in again meanwhile: theirs wins
-            del _UNSAVED[self.store.path]
-            return saved
-        try:
-            self.store.write(record)
-            del _UNSAVED[self.store.path]
-        except OSError:
-            pass  # keep using it from memory; the next call tries again
-        return record
 
     def _valid_access(self, saved: Optional[Mapping[str, Any]]) -> Optional[str]:
         if not saved or saved.get("kind") != "device":
@@ -397,12 +426,12 @@ class DeviceCodeAuth(AuthProvider):
         return None
 
     def token(self, *, force_refresh: bool = False) -> Optional[str]:
-        if not force_refresh and self.store.path not in _UNSAVED:  # a valid token needs no lock
+        if not force_refresh and not self.store.has_unsaved():  # a valid token needs no lock
             access = self._valid_access(self.store.read())
             if access:
                 return access
         with self._lock, self.store.locked():
-            saved = self._current()
+            saved = self.store.load()
             access = self._valid_access(saved)
             if access and not force_refresh:  # another process refreshed while we waited
                 return access
@@ -416,10 +445,15 @@ class DeviceCodeAuth(AuthProvider):
                         "grant_type": "refresh_token", "refresh_token": refresh_token,
                         "client_id": saved["client_id"], "resource": self.resource,
                     }), "Token refresh")
+                except OppTransportError:
+                    access = saved.get("access_token")
+                    if not force_refresh and access and float(saved.get("expires_at", 0)) > self._clock():
+                        return access  # the token endpoint failed, but this token still works for now
+                    raise
                 except OppAuthError as exc:
                     if exc.code != "invalid_grant":
                         raise
-                    _UNSAVED.pop(self.store.path, None)
+                    self.store.discard_unsaved()
                     current = self.store.read() or {}
                     if current.get("refresh_token") and current.get("refresh_token") != refresh_token \
                             and not self.store.is_refused(current):
@@ -430,17 +464,7 @@ class DeviceCodeAuth(AuthProvider):
                     raise OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.") from exc
                 meta = {"issuer": saved["issuer"], "token_endpoint": saved["token_endpoint"]}
                 record = self._record(meta, saved["client_id"], tokens, refresh_token)
-                try:
-                    self.store.write(record)
-                except OSError as exc:  # the server already rotated the token: losing this record signs us out
-                    # Keep the token the file still holds, even across several unsaved rotations.
-                    earlier = _UNSAVED.get(self.store.path)
-                    _UNSAVED[self.store.path] = (earlier[0] if earlier else refresh_token, record)
-                    raise OppAuthError(
-                        "credentials_not_saved",
-                        f"The sign-in was renewed but could not be saved to {self.store.path} "
-                        f"({exc.strerror or exc}). This process keeps using it and retries the save on "
-                        "each call; if it exits first, sign in again.") from exc
+                self.store.save(record, saved)  # the old refresh token is spent: kept in memory if this fails
                 return record["access_token"]
             raise OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.")
 
@@ -472,7 +496,7 @@ class AgentCredentialAuth(AuthProvider):
         return agent
 
     def _load(self) -> Dict[str, Any]:
-        saved = self.store.read()
+        saved = self.store.load()
         if not saved or saved.get("kind") != "agent":
             raise OppAuthError("not_registered", "No agent identity saved; register one first.")
         return saved
@@ -480,7 +504,8 @@ class AgentCredentialAuth(AuthProvider):
     def register(self, *, replace: bool = False) -> Dict[str, Any]:
         """Create and save an anonymous registration. Reuses an existing one unless ``replace``."""
         with self._lock, self.store.locked():
-            if not replace and (self.store.read() or {}).get("kind") == "agent":
+            current = self.store.load()
+            if not replace and (current or {}).get("kind") == "agent":
                 return self.status()
             meta = discover(self.resource)
             agent = self._agent_meta(meta)
@@ -488,12 +513,12 @@ class AgentCredentialAuth(AuthProvider):
                                  "Agent registration")
             if not (reg.get("identity") or {}).get("assertion"):
                 raise OppAuthError("invalid_registration", "Agent registration returned no identity assertion.")
-            self.store.write({"kind": "agent", "resource": self.resource, "issuer": meta["issuer"],
+            self.store.save({"kind": "agent", "resource": self.resource, "issuer": meta["issuer"],
                               "token_endpoint": meta["token_endpoint"],
                               "identity_endpoint": agent["identity_endpoint"],
                               "claim_endpoint": agent.get("claim_endpoint"),
                               "revocation_endpoint": agent.get("revocation_endpoint") or meta.get("revocation_endpoint"),
-                              "registration": reg, "claimed": False})
+                              "registration": reg, "claimed": False}, current)
             self._access = None
         return self.status()
 
@@ -548,7 +573,7 @@ class AgentCredentialAuth(AuthProvider):
             }), "Claim completion")
             if not (verified.get("identity") or {}).get("assertion"):
                 raise OppAuthError("invalid_claim", "Claim completion returned no identity.")
-            self.store.write({**saved, "registration": verified, "claimed": True})
+            self.store.save({**saved, "registration": verified, "claimed": True}, saved)
             self._access = None
         return self.status()
 
@@ -586,9 +611,9 @@ class AgentCredentialAuth(AuthProvider):
         except OppAuthError as exc:
             raise OppAuthError("expired_assertion", f"The agent identity could not be refreshed ({exc.code}); "
                                                     "register or claim it again.") from exc
-        saved = {**saved, "registration": reg}
-        self.store.write(saved)  # the refresh token rotates: persist before using the new assertion
-        return saved
+        renewed = {**saved, "registration": reg}
+        self.store.save(renewed, saved)  # the old refresh token is spent: kept in memory if this fails
+        return renewed
 
     def _exchange(self, saved: Mapping[str, Any]) -> Dict[str, Any]:
         return _auth_response(_http.post_form(saved["token_endpoint"], {
@@ -601,20 +626,24 @@ class AgentCredentialAuth(AuthProvider):
         with self._lock:
             if not force_refresh and self._access and self._access_expires_at - self._clock() > ACCESS_TOKEN_MARGIN:
                 return self._access
-            with self.store.locked():
-                saved = self._load()
-                identity = saved["registration"]["identity"]
-                exp = _jwt_exp(identity.get("assertion"))
-                expiring = bool(exp) and exp - self._clock() < ASSERTION_MARGIN
-                can_refresh = bool((identity.get("refresh_token") or {}).get("value"))
-                if expiring or (force_refresh and can_refresh):
-                    saved = self._refresh_assertion(saved)
-                try:
-                    cred = self._exchange(saved)
-                except OppAuthError as exc:
-                    if exc.code != "invalid_grant":
-                        raise
-                    cred = self._exchange(self._refresh_assertion(saved))
+            try:
+                with self.store.locked():
+                    saved = self._load()
+                    exp = _jwt_exp(saved["registration"]["identity"].get("assertion"))
+                    # Rotate the long-lived identity only when it is about to expire or is refused;
+                    # a 401 (force_refresh) first tries a fresh exchange of the current assertion.
+                    if bool(exp) and exp - self._clock() < ASSERTION_MARGIN:
+                        saved = self._refresh_assertion(saved)
+                    try:
+                        cred = self._exchange(saved)
+                    except OppAuthError as exc:
+                        if exc.code != "invalid_grant":
+                            raise
+                        cred = self._exchange(self._refresh_assertion(saved))
+            except OppTransportError:
+                if not force_refresh and self._access and self._access_expires_at > self._clock():
+                    return self._access  # the provider failed, but this token still works for now
+                raise
             self._access = cred["access_token"]
             self._access_expires_at = self._clock() + float(cred.get("expires_in") or 300)
             return self._access

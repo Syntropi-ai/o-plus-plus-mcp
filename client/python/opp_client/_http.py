@@ -6,6 +6,7 @@ statuses are returned to the caller, which owns their meaning.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import urllib.error
@@ -56,7 +57,8 @@ def request(method: str, url: str, *, headers: Optional[Mapping[str, str]] = Non
     except urllib.error.HTTPError as exc:
         payload = exc.read() if exc.fp is not None else b""
         return HttpResponse(exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, payload)
-    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError) as exc:
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
+            http.client.HTTPException) as exc:  # HTTPException: IncompleteRead, BadStatusLine, LineTooLong...
         reason = getattr(exc, "reason", exc)
         raise OppTransportError("network_error", f"Could not reach {urllib.parse.urlsplit(url).netloc}: {reason}",
                                 retryable=True) from exc

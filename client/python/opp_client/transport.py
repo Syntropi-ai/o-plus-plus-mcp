@@ -207,8 +207,11 @@ class Transport:
                 sent = True
                 return self._exchange(method, params)
             except OppTransportError as exc:
-                repeatable = exc.retryable and (safe or not sent or exc.status == 429)
-                if not repeatable or attempt >= self.max_attempts:
+                if exc.retryable and sent and not safe and exc.status != 429:
+                    raise OppTransportError(  # it may have run: repeating it is not known to be safe
+                        "outcome_unknown", f"{exc.message} The request may have run, so it was not repeated.",
+                        status=exc.status, details={**exc.details, "cause": exc.code}) from exc
+                if not exc.retryable or attempt >= self.max_attempts:
                     raise
                 self._backoff(attempt, exc)
 
@@ -320,7 +323,7 @@ class Transport:
 
     @staticmethod
     def _sse_message(resp: _http.HttpResponse, request_id: int) -> Dict[str, Any]:
-        text = resp.body.decode("utf-8").replace("\r\n", "\n")
+        text = resp.body.decode("utf-8", errors="replace").replace("\r\n", "\n")  # a cut stream may end mid-character
         for block in text.split("\n\n"):
             data = "\n".join(line[5:].lstrip() for line in block.split("\n") if line.startswith("data:"))
             if not data:
@@ -331,7 +334,8 @@ class Transport:
                 continue
             if isinstance(message, dict) and message.get("id") == request_id and ("result" in message or "error" in message):
                 return message
-        raise OppTransportError("invalid_response", "The event stream ended without a response.", status=resp.status)
+        raise OppTransportError("network_error", "The event stream ended without a response (cut off?).",
+                                status=resp.status, retryable=True)
 
     def _auth_error(self, resp: _http.HttpResponse) -> OppAuthError:
         challenge = _parse_challenge(resp.header("www-authenticate"))

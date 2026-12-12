@@ -13,7 +13,7 @@
  * Credential files are per resource host, so QA and Production never share a token. Nothing here
  * prints or logs a secret.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -184,10 +184,10 @@ export function defaultConfigDir(): string {
 const tokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
 
 /**
- * A renewed sign-in whose save failed, per credential file: the refresh token it replaced, and the
- * record. This process keeps using it and retries the save on each later call.
+ * A record whose save failed after the server had rotated a token, per credential file: what the
+ * file still holds (as JSON text) and the record. This process keeps using it and retries the save.
  */
-const unsaved = new Map<string, { replaced: string; record: Json }>();
+const unsaved = new Map<string, { onDisk: string; record: Json }>();
 
 export class CredentialStore {
   constructor(readonly file: string) {}
@@ -202,6 +202,10 @@ export class CredentialStore {
     const dir = path.dirname(this.file);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     for (const d of [dir, path.dirname(dir)]) await fs.chmod(d, 0o700).catch(() => undefined);
+    const st = await fs.stat(dir);
+    if (process.getuid && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0)) {
+      throw new OppAuthError("credentials_dir_unsafe", `${dir} must be yours with mode 0700; fix it or set OPP_CONFIG_DIR.`);
+    }
   }
 
   async read(): Promise<Json | null> {
@@ -217,10 +221,54 @@ export class CredentialStore {
 
   async write(data: Json): Promise<void> {
     await this.ensureDir();
-    const tmp = path.join(path.dirname(this.file), `.${path.basename(this.file)}.${process.pid}.tmp`);
-    await fs.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
-    await fs.chmod(tmp, 0o600);
-    await fs.rename(tmp, this.file);
+    const tmp = path.join(path.dirname(this.file), `.${path.basename(this.file)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+    try {
+      await fs.writeFile(tmp, JSON.stringify(data), { mode: 0o600, flag: "wx" }); // wx: never through a planted file or link
+      await fs.rename(tmp, this.file);
+    } finally {
+      await fs.rm(tmp, { force: true }); // never leave a copy of a secret behind
+    }
+  }
+
+  /**
+   * Write `record` over `replacing` (what `load()` returned). If the write fails, the server may
+   * already have rotated the token it replaces, so the record is kept for this process: `load()`
+   * returns it and retries the save. Throws `credentials_not_saved` naming the file, never a raw fs error.
+   */
+  async save(record: Json, replacing: Json | null): Promise<void> {
+    try {
+      await this.write(record);
+    } catch (error: any) {
+      const onDisk = unsaved.get(this.file)?.onDisk ?? JSON.stringify(replacing ?? null); // across repeated failures
+      unsaved.set(this.file, { onDisk, record: { ...record } });
+      throw new OppAuthError("credentials_not_saved", `The credentials were renewed but could not be saved to ${this.file} `
+        + `(${error?.code ?? error}). This process keeps using them and retries the save on each call; if it exits first, sign in or register again.`);
+    }
+    unsaved.delete(this.file);
+  }
+
+  /** The saved record, or this process's newer one whose save failed (saving it again). */
+  async load(): Promise<Json | null> {
+    const saved = await this.read();
+    const pending = unsaved.get(this.file);
+    if (!pending) return saved;
+    if (JSON.stringify(saved ?? null) !== pending.onDisk) { // signed out, or signed in again elsewhere: theirs wins
+      unsaved.delete(this.file);
+      return saved;
+    }
+    try {
+      await this.write(pending.record);
+      unsaved.delete(this.file);
+    } catch { /* keep using it from memory; the next call tries again */ }
+    return { ...pending.record };
+  }
+
+  hasUnsaved(): boolean {
+    return unsaved.has(this.file);
+  }
+
+  discardUnsaved(): void {
+    unsaved.delete(this.file);
   }
 
   get refusedFile(): string {
@@ -229,7 +277,9 @@ export class CredentialStore {
 
   async markRefused(refreshToken: string): Promise<void> {
     await this.ensureDir();
-    await fs.writeFile(this.refusedFile, tokenHash(refreshToken), { mode: 0o600 });
+    const tmp = `${this.refusedFile}.${randomBytes(6).toString("hex")}.tmp`;
+    await fs.writeFile(tmp, tokenHash(refreshToken), { mode: 0o600, flag: "wx" });
+    await fs.rename(tmp, this.refusedFile);
   }
 
   /** True when `record`'s refresh token is the one the server last refused. */
@@ -243,6 +293,11 @@ export class CredentialStore {
   }
 
   async delete(): Promise<void> {
+    this.discardUnsaved();
+    const dir = path.dirname(this.file);
+    const prefix = `.${path.basename(this.file)}.`;
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) if (name.startsWith(prefix) && name.endsWith(".tmp")) await fs.rm(path.join(dir, name), { force: true });
     await fs.rm(this.refusedFile, { force: true });
     await fs.rm(this.file, { force: true });
   }
@@ -288,11 +343,14 @@ function singleFlight<T>(file: string, forced: boolean, fn: (forced: boolean) =>
 
 /** A fixed bearer token. It cannot refresh, so a second 401 surfaces as OppAuthError. */
 export class StaticTokenAuth implements AuthProvider {
-  constructor(private readonly accessToken: string) {
+  readonly #accessToken: string; // #private: never shown by console.log, util.inspect or JSON.stringify
+
+  constructor(accessToken: string) {
     if (!accessToken) throw new Error("accessToken is required");
+    this.#accessToken = accessToken;
   }
   async token(options: TokenOptions = {}): Promise<string | null> {
-    return options.forceRefresh ? null : this.accessToken;
+    return options.forceRefresh ? null : this.#accessToken;
   }
 }
 
@@ -394,7 +452,7 @@ export class DeviceCodeAuth implements AuthProvider {
 
   private async save(meta: Json, clientId: string, tokens: Json, refreshToken: string | null): Promise<Json> {
     const record = this.record(meta, clientId, tokens, refreshToken);
-    await this.store.write(record);
+    await this.store.save(record, await this.store.read());
     return record;
   }
 
@@ -417,26 +475,7 @@ export class DeviceCodeAuth implements AuthProvider {
 
   /** Sign out. Runs after any refresh in flight, so the refresh can't write the sign-in back. */
   async logout(): Promise<void> {
-    await serialized(this.store.file, async () => {
-      unsaved.delete(this.store.file);
-      await this.store.delete();
-    });
-  }
-
-  /** The saved sign-in, or this process's renewed one whose save failed (saving it again). */
-  private async current(): Promise<Json | null> {
-    const saved = await this.store.read();
-    const pending = unsaved.get(this.store.file);
-    if (!pending) return saved;
-    if (saved?.refresh_token !== pending.replaced) { // signed out or in again meanwhile: theirs wins
-      unsaved.delete(this.store.file);
-      return saved;
-    }
-    try {
-      await this.store.write(pending.record);
-      unsaved.delete(this.store.file);
-    } catch { /* keep using it from memory; the next call tries again */ }
-    return pending.record;
+    await serialized(this.store.file, () => this.store.delete());
   }
 
   private async validAccess(saved: Json | null): Promise<string | null> {
@@ -451,7 +490,7 @@ export class DeviceCodeAuth implements AuthProvider {
 
   async token(options: TokenOptions = {}): Promise<string | null> {
     const forced = Boolean(options.forceRefresh);
-    if (!forced && !unsaved.has(this.store.file)) {
+    if (!forced && !this.store.hasUnsaved()) {
       const access = await this.validAccess(await this.store.read());
       if (access) return access;
     }
@@ -459,7 +498,7 @@ export class DeviceCodeAuth implements AuthProvider {
   }
 
   private async refresh(forced: boolean): Promise<string> {
-    let current: Json = (await this.current()) ?? {};
+    let current: Json = (await this.store.load()) ?? {};
     const access = await this.validAccess(current);
     if (access && !forced) return access; // another caller refreshed while this one waited
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -471,8 +510,11 @@ export class DeviceCodeAuth implements AuthProvider {
           grant_type: "refresh_token", refresh_token: refreshToken, client_id: current.client_id, resource: this.resource,
         }), "Token refresh");
       } catch (error) {
+        if (error instanceof OppTransportError && !forced && current.access_token && current.expires_at > this.clock.now()) {
+          return current.access_token as string; // the token endpoint failed, but this token still works for now
+        }
         if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
-        unsaved.delete(this.store.file);
+        this.store.discardUnsaved();
         const latest = (await this.store.read()) ?? {};
         if (latest.refresh_token && latest.refresh_token !== refreshToken && !(await this.store.isRefused(latest))) {
           current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
@@ -483,14 +525,7 @@ export class DeviceCodeAuth implements AuthProvider {
         throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
       }
       const record = this.record(current, current.client_id, tokens, refreshToken);
-      try {
-        await this.store.write(record);
-      } catch (error: any) { // the server already rotated the token: losing this record signs us out
-        // Keep the token the file still holds, even across several unsaved rotations.
-        unsaved.set(this.store.file, { replaced: unsaved.get(this.store.file)?.replaced ?? refreshToken, record });
-        throw new OppAuthError("credentials_not_saved", `The sign-in was renewed but could not be saved to ${this.store.file} `
-          + `(${error?.code ?? error}). This process keeps using it and retries the save on each call; if it exits first, sign in again.`);
-      }
+      await this.store.save(record, current); // the old refresh token is spent: kept in memory if this fails
       return record.access_token as string;
     }
     throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
@@ -530,8 +565,8 @@ export class AgentCredentialAuth implements AuthProvider {
   readonly store: CredentialStore;
   readonly agentName: string;
   private readonly clock: Clock;
-  private access: string | null = null; // memory only, per the provider's guidance
-  private accessExpiresAt = 0;
+  #access: string | null = null; // memory only, per the provider's guidance; #private keeps it out of logs
+  #accessExpiresAt = 0;
 
   constructor(readonly resource: string, options: AgentCredentialAuthOptions = {}) {
     this.agentName = options.agentName ?? "agent";
@@ -567,7 +602,7 @@ export class AgentCredentialAuth implements AuthProvider {
   }
 
   private async load(): Promise<Json> {
-    const saved = await this.store.read();
+    const saved = await this.store.load();
     if (!saved || saved.kind !== "agent") throw new OppAuthError("not_registered", "No agent identity saved; register one first.");
     return saved;
   }
@@ -575,7 +610,8 @@ export class AgentCredentialAuth implements AuthProvider {
   /** Create and save an anonymous registration; reuses an existing one unless `replace`. */
   register(options: { replace?: boolean } = {}): Promise<Json> {
     return serialized(this.store.file, async () => {
-      if (!options.replace && (await this.store.read())?.kind === "agent") return this.status();
+      const current = await this.store.load();
+      if (!options.replace && current?.kind === "agent") return this.status();
       const meta = await discover(this.resource);
       const agent = meta.agent_auth;
       if (!agent || !(agent.identity_types_supported ?? []).includes("anonymous")) {
@@ -583,13 +619,13 @@ export class AgentCredentialAuth implements AuthProvider {
       }
       const reg = await authResponse(await postJson(agent.identity_endpoint, { type: "anonymous" }), "Agent registration");
       if (!reg.identity?.assertion) throw new OppAuthError("invalid_registration", "Agent registration returned no identity assertion.");
-      await this.store.write({
+      await this.store.save({
         kind: "agent", resource: this.resource, issuer: meta.issuer, token_endpoint: meta.token_endpoint,
         identity_endpoint: agent.identity_endpoint, claim_endpoint: agent.claim_endpoint ?? null,
         revocation_endpoint: agent.revocation_endpoint ?? meta.revocation_endpoint ?? null,
         registration: reg, claimed: false,
-      });
-      this.access = null;
+      }, current);
+      this.#access = null;
       return this.status();
     });
   }
@@ -615,8 +651,8 @@ export class AgentCredentialAuth implements AuthProvider {
         claim_token: claimToken, user_code: userCode.trim(),
       }), "Claim completion");
       if (!verified.identity?.assertion) throw new OppAuthError("invalid_claim", "Claim completion returned no identity.");
-      await this.store.write({ ...saved, registration: verified, claimed: true });
-      this.access = null;
+      await this.store.save({ ...saved, registration: verified, claimed: true }, saved);
+      this.#access = null;
       return this.status();
     });
   }
@@ -643,7 +679,7 @@ export class AgentCredentialAuth implements AuthProvider {
         throw new OppAuthError(`http_${response.status}`, `Revocation returned HTTP ${response.status}.`);
       }
       await this.store.delete();
-      this.access = null;
+      this.#access = null;
     });
   }
 
@@ -660,7 +696,7 @@ export class AgentCredentialAuth implements AuthProvider {
       throw error;
     }
     const next = { ...saved, registration: reg };
-    await this.store.write(next); // the refresh token rotates: persist before using the new assertion
+    await this.store.save(next, saved); // the old refresh token is spent: kept in memory if this fails
     return next;
   }
 
@@ -670,7 +706,7 @@ export class AgentCredentialAuth implements AuthProvider {
     try {
       return await this.refreshAssertion(saved);
     } catch (error) {
-      if (!(error instanceof OppAuthError)) throw error;
+      if (!(error instanceof OppAuthError) || error.code === "credentials_not_saved") throw error; // report it once
       const latest = await this.load();
       const current = latest.registration?.identity?.refresh_token?.value;
       if (current && current !== used) return latest;
@@ -685,13 +721,28 @@ export class AgentCredentialAuth implements AuthProvider {
   }
 
   async token(options: TokenOptions = {}): Promise<string | null> {
-    if (!options.forceRefresh && this.access && this.accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.access;
-    const credential = await singleFlight(this.store.file, Boolean(options.forceRefresh), async (forced) => {
+    if (!options.forceRefresh && this.#access && this.#accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.#access;
+    let credential: Json;
+    try {
+      credential = await this.renew(Boolean(options.forceRefresh));
+    } catch (error) {
+      if (error instanceof OppTransportError && !options.forceRefresh && this.#access && this.#accessExpiresAt > this.clock.now()) {
+        return this.#access; // the provider failed, but this token still works for now
+      }
+      throw error;
+    }
+    this.#access = credential.access_token as string;
+    this.#accessExpiresAt = this.clock.now() + Number(credential.expires_in || 300) * 1000;
+    return this.#access;
+  }
+
+  private renew(forced: boolean): Promise<Json> {
+    return singleFlight(this.store.file, forced, async () => {
       let saved = await this.load();
-      const identity = saved.registration.identity;
-      const exp = jwtExpMs(identity.assertion);
-      const expiring = exp > 0 && exp - this.clock.now() < ASSERTION_MARGIN_MS;
-      if (expiring || (forced && identity.refresh_token?.value)) saved = await this.refreshAssertionOrLatest(saved);
+      const exp = jwtExpMs(saved.registration.identity.assertion);
+      // Rotate the long-lived identity only when it is about to expire or is refused; a 401
+      // (forced) first tries a fresh exchange of the current assertion.
+      if (exp > 0 && exp - this.clock.now() < ASSERTION_MARGIN_MS) saved = await this.refreshAssertionOrLatest(saved);
       try {
         return await this.exchange(saved);
       } catch (error) {
@@ -701,8 +752,5 @@ export class AgentCredentialAuth implements AuthProvider {
         return this.exchange(await this.refreshAssertionOrLatest(saved));
       }
     });
-    this.access = credential.access_token as string;
-    this.accessExpiresAt = this.clock.now() + Number(credential.expires_in || 300) * 1000;
-    return this.access;
   }
 }

@@ -154,6 +154,21 @@ class RetryTests(Base):
         self.assertEqual(ctx.exception.status, 503)
         self.assertEqual(len(self.state.calls), 1)
 
+    def test_a_write_that_may_have_run_is_not_marked_retryable(self) -> None:
+        self.state.tools["space_post"] = lambda args, i: (503, {}, b"")
+        with self.assertRaises(OppTransportError) as ctx:
+            self.transport().call_tool("space_post", {"body": "hi"})
+        self.assertEqual((ctx.exception.code, ctx.exception.retryable), ("outcome_unknown", False))
+
+    def test_a_connection_cut_mid_response_is_a_retryable_network_error(self) -> None:
+        import http.client
+        from unittest import mock
+        from opp_client import _http
+        with mock.patch.object(_http._OPENER, "open", side_effect=http.client.IncompleteRead(b"par")):
+            with self.assertRaises(OppTransportError) as ctx:
+                _http.request("POST", self.server.url)
+        self.assertEqual((ctx.exception.code, ctx.exception.retryable), ("network_error", True))
+
     def test_server_error_with_an_idempotency_key_is_retried_with_backoff(self) -> None:
         self.state.tools["space_post"] = lambda args, i: (503, {}, b"") if i < 2 else FakeOpp.ok({"ok": True})
         out = self.transport().call_tool("space_post", {"body": "hi", "idempotency_key": "same-key-1"})
@@ -359,6 +374,79 @@ class AuthTests(Base):
         self.assertTrue(str(auth.token()).startswith("agent-access-"))
         self.assertEqual(self.state.identity_requests, [{"type": "refresh", "refresh_token": "agent-refresh-0"}])
         self.assertEqual(saved(store)["registration"]["identity"]["refresh_token"]["value"], "agent-refresh-1")
+
+    def _agent_store(self, assertion_exp: float) -> CredentialStore:
+        store = CredentialStore.for_resource(self.server.url, "agent", Path(self.tmp.name))
+        store.write({"kind": "agent", "resource": self.server.url, "issuer": self.server.base,
+                     "token_endpoint": f"{self.server.base}/oauth2/token",
+                     "identity_endpoint": f"{self.server.base}/agent/identity",
+                     "registration": {"identity": {"assertion": fake_jwt(assertion_exp),
+                                                   "refresh_token": {"value": "agent-refresh-0"}}},
+                     "claimed": True})
+        return store
+
+    def test_an_agent_identity_renewed_while_the_disk_is_full_is_kept_and_saved_later(self) -> None:
+        from unittest import mock
+        store = self._agent_store(self.clock.now + 30)  # near expiry: the next call rotates the identity
+        auth = AgentCredentialAuth(self.server.url, store=store, clock=self.clock.time)
+        with mock.patch.object(CredentialStore, "write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OppAuthError) as ctx:
+                auth.token()
+            self.assertEqual(ctx.exception.code, "credentials_not_saved")
+            self.assertIn(str(store.path), ctx.exception.message)
+            self.assertTrue(str(auth.token(force_refresh=True)).startswith("agent-access-"))  # from memory
+        self.assertTrue(str(auth.token(force_refresh=True)).startswith("agent-access-"))  # saved now
+        self.assertEqual(saved(store)["registration"]["identity"]["refresh_token"]["value"], "agent-refresh-1")
+        refreshes = [r for r in self.state.identity_requests if r["type"] == "refresh"]
+        self.assertEqual(refreshes, [{"type": "refresh", "refresh_token": "agent-refresh-0"}])  # never resent
+
+    def test_a_401_exchanges_the_current_agent_assertion_without_rotating_the_identity(self) -> None:
+        store = self._agent_store(self.clock.now + 3600)
+        auth = AgentCredentialAuth(self.server.url, store=store, clock=self.clock.time)
+        auth.token()
+        auth.token(force_refresh=True)
+        self.assertEqual(self.state.identity_requests, [])
+        exchanges = [r for r in self.state.token_requests if r["grant_type"].endswith("jwt-bearer")]
+        self.assertEqual(len(exchanges), 2)
+
+    def test_a_token_endpoint_failure_inside_the_margin_keeps_using_the_unexpired_token(self) -> None:
+        from unittest import mock
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = self.device_auth()
+        auth.login()
+        self.clock.now += 290  # inside the refresh margin, still unexpired
+        failure = OppTransportError("network_error", "down", retryable=True)
+        with mock.patch("opp_client.auth._http.post_form", side_effect=failure):
+            self.assertEqual(auth.token(), "access-0")
+            with self.assertRaises(OppTransportError):
+                auth.token(force_refresh=True)  # after a 401 the old token is no use
+        self.clock.now += 20  # now expired
+        with mock.patch("opp_client.auth._http.post_form", side_effect=failure):
+            with self.assertRaises(OppTransportError):
+                auth.token()
+
+    def test_credentials_are_refused_in_a_directory_others_can_write(self) -> None:
+        store = CredentialStore(Path(self.tmp.name) / "shared" / "x.json")
+        store.path.parent.mkdir()
+        os.chmod(store.path.parent, 0o777)
+        from unittest import mock
+        with mock.patch("os.chmod", side_effect=PermissionError(1, "not yours")):  # can't tighten it
+            with self.assertRaises(OppAuthError) as ctx:
+                store.write({"kind": "device"})
+        self.assertEqual(ctx.exception.code, "credentials_dir_unsafe")
+
+    def test_logout_removes_temp_files_and_a_failed_write_leaves_none(self) -> None:
+        from unittest import mock
+        store = CredentialStore(Path(self.tmp.name) / "c" / "x.json")
+        store.write({"kind": "device"})
+        leftover = store.path.with_name(".x.json.999.1.tmp")
+        leftover.write_text("secret")  # as left by a killed writer
+        with mock.patch("json.dump", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                store.write({"kind": "device", "refresh_token": "r"})
+        self.assertEqual(sorted(p.name for p in store.path.parent.glob("*.tmp")), [".x.json.999.1.tmp"])
+        store.delete()
+        self.assertEqual(list(store.path.parent.glob(".x.json*")), [])
 
     def test_agent_with_an_expired_unrefreshable_assertion_must_register_again(self) -> None:
         store = CredentialStore.for_resource(self.server.url, "agent", Path(self.tmp.name))

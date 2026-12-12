@@ -1,11 +1,14 @@
 /**
- * Errors raised by the O++ client. Every one is an `OppError`:
+ * Errors raised by the O++ transport and sign-in. Every one is an `OppError`; a generated method
+ * that rejects its arguments before sending throws `InputValidationError` instead:
  *
  * - `OppToolError`: the server refused or failed a tool call. `code` is its stable error code;
  *   `retryable` is true only when the server said so (the transport already retried those
  *   with identical arguments, so the same `idempotency_key`).
  * - `OppAuthError`: sign-in is missing, expired or refused.
- * - `OppTransportError`: no usable answer (network, HTTP 5xx/429, malformed response).
+ * - `OppTransportError`: no usable answer (network, HTTP 5xx/429, malformed response). `retryable`
+ *   says whether repeating it is safe; a call that may have run but was not safe to repeat throws
+ *   `outcome_unknown` with `retryable` false.
  *
  * Messages never contain tokens, assertions or other secrets.
  */

@@ -1,6 +1,8 @@
 """Errors raised by the O++ client.
 
-Every error the client raises is an ``OppError``. Callers usually catch one of:
+Every error the transport and sign-in raise is an ``OppError``. A generated method that rejects its
+arguments before sending raises ``InputValidationError`` (a ``ValueError``) instead. Callers usually
+catch one of:
 
 * ``OppToolError``: the server refused or failed a tool call. ``code`` is the server's
   stable error code (``not_found``, ``rate_limited``, ``content_key_conflict``...).
@@ -9,7 +11,8 @@ Every error the client raises is an ``OppError``. Callers usually catch one of:
 * ``OppAuthError``: sign-in is missing, expired or refused (``not_signed_in``,
   ``expired_token``, ``access_denied``, ``unauthorized``, ``insufficient_scope``...).
 * ``OppTransportError``: the request did not get a usable answer (network failure,
-  HTTP 5xx/429, malformed response). ``retryable`` says whether repeating it is safe.
+  HTTP 5xx/429, malformed response). ``retryable`` says whether repeating it is safe; a call
+  that may have run but was not safe to repeat raises ``outcome_unknown`` with ``retryable`` False.
 
 Messages never contain tokens, assertions or other secrets.
 """

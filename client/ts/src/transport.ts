@@ -205,8 +205,12 @@ export class Transport {
         sent = true;
         return await this.exchange(method, params);
       } catch (error) {
-        const repeatable = error instanceof OppTransportError && error.retryable && (safe || !sent || error.status === 429);
-        if (!repeatable || attempt >= this.maxAttempts) throw error;
+        if (error instanceof OppTransportError && error.retryable && sent && !safe && error.status !== 429) {
+          throw new OppTransportError("outcome_unknown", `${error.message} The request may have run, so it was not repeated.`, {
+            status: error.status ?? undefined, details: { ...error.details, cause: error.code },
+          });
+        }
+        if (!(error instanceof OppTransportError) || !error.retryable || attempt >= this.maxAttempts) throw error;
         await this.backoff(attempt, error);
       }
     }
@@ -321,7 +325,7 @@ export class Transport {
         const message = data ? Transport.json(data) : null;
         if (message && message.id === id && ("result" in message || "error" in message)) return message;
       }
-      throw new OppTransportError("invalid_response", "The event stream ended without a response.", { status: answer.status });
+      throw new OppTransportError("network_error", "The event stream ended without a response (cut off?).", { status: answer.status, retryable: true });
     }
     let body = Transport.json(answer.text);
     if (Array.isArray(body)) body = body.find((m) => m && m.id === id);
