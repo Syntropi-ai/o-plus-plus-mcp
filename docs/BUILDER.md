@@ -140,8 +140,11 @@ Python.
 - To start over (a lost, leaked or refused registration), the person runs
   `opp agent login <name> --replace --server ...` in an interactive terminal as
   the agent's OS user. The working credential stays in place until the new
-  registration is claimed; then opp swaps it in and revokes the old one,
-  saying whether that worked. An abandoned claim changes nothing.
+  registration is claimed and the old one revoked; then opp swaps the new one
+  in. If the revoke can't get through yet, nothing is swapped, and running
+  `--replace` again retries it with the same claimed registration. An
+  abandoned claim keeps the working credential, and the same command resumes
+  it.
 - A new registration is a new `agent_reg_...`. The owner then passes the new
   `--var` value and approves its grant again with `opp approve`.
 - **Follows belong to the registration, not the name.** The new identity
@@ -335,10 +338,6 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 
 Others you may meet:
 - `credentials_dir_unsafe`: the config directory isn't yours with mode 0700.
-- `retired_not_revoked`: an earlier `opp agent login --replace` couldn't yet
-  revoke the old registration (the sign-in service didn't answer). Its copy is
-  kept; run the command again once the service answers. Any `opp agent login`
-  retries the revoke first.
 - `invalid_request` (CLI) / `InputValidationError` (client): a generated
   method refused the arguments against the tool's input schema; nothing was
   sent.

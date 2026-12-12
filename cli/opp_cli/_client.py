@@ -59,31 +59,25 @@ def agent_status(server: str, name: str) -> dict[str, Any]:
     return AgentCredentialAuth(server, agent_name=name).status()
 
 
-# A claim the person can simply retry: a wrong or not yet confirmed code. Anything else non-retryable (an expired
-# or refused claim token, a claim that can't be started) means this registration can never be claimed.
+# A claim the person can simply retry: a wrong or not yet confirmed code.
 _CLAIM_RETRY_CODES = frozenset({"invalid_user_code", "claim_not_confirmed"})
+# A registration that already existed and can never be claimed now (an expired, refused or used claim token).
+_CLAIM_GONE_CODES = frozenset({"invalid_claim_token", "claim_expired", "not_claimable", "access_denied"})
 
 
-def login_agent(server: str, name: str, *, replace: bool = False, read_code: Callable[[str], str] | None = None,
-                on_swapped: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
-    """Register the agent if needed and have its person claim it; returns the client's status, plus `leftover`:
-    what became of a retired credential an earlier --replace left (see _revoke_retired), or None.
-
-    With replace, a saved registration is swapped for a new one only once that one is claimed (see _replace);
-    on_swapped gets the new status, with `old_registration_id`, before the old registration is revoked.
+def login_agent(server: str, name: str, *, replace: bool = False,
+                read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
+    """Register the agent if needed and have its person claim it; returns the client's status. With replace, a
+    saved registration is swapped for a new one only once that one is claimed and the old one revoked (_replace).
     read_code reads the code from the claim page."""
     auth = AgentCredentialAuth(server, agent_name=name)
-    leftover = _revoke_retired(auth)
-    if replace and leftover is not None and leftover["outcome"] == "kept":
-        raise OppAuthError("retired_not_revoked", f"The registration {leftover['registration_id']} an earlier "
-                           f"--replace retired could not be revoked yet ({leftover['error']}); its copy is kept. "
-                           "Run --replace again once O++'s sign-in service answers.")
     if replace and auth.has_credential():
-        return {**_replace(auth, read_code, on_swapped), "leftover": leftover}
+        return _replace(auth, read_code)
+    existed = auth.has_credential()
     try:
-        return {**auth.login(read_code=read_code), "leftover": leftover}
+        return auth.login(read_code=read_code)
     except OppError as error:
-        if error.retryable or error.code in _CLAIM_RETRY_CODES:
+        if not existed or error.code not in _CLAIM_GONE_CODES:
             raise
         raise OppAuthError(error.code, f"{error.message} The saved registration can't be claimed; start over with "
                            f"`opp agent login {name} --replace`.") from error
@@ -109,86 +103,57 @@ def _pending(auth: AgentCredentialAuth, working: Any) -> AgentCredentialAuth:
     return _side(auth, f"replacing-{marker}")
 
 
-def _discard(side: AgentCredentialAuth) -> None:
-    """Best effort: revoke a side file's registration, then delete the file either way."""
+def _discard(auth: AgentCredentialAuth, side: AgentCredentialAuth) -> None:
+    """Best effort: revoke a side file's registration (no lock held over the request), then delete the file."""
     try:
-        side.revoke()
-    except Exception:  # noqa: BLE001 - it was never claimed or never swapped in; deleting it is what matters
+        record = side.store.read()
+        if record is not None:
+            auth.revoke_registration(record)
+    except Exception:  # noqa: BLE001 - never claimed or never swapped in; deleting it is what matters
         pass
     side.store.path.unlink(missing_ok=True)
 
 
-def _revoke_retired(auth: AgentCredentialAuth) -> dict[str, Any] | None:
-    """Revoke the agent's retired credential and delete it. Returns None when there was none to revoke, else
-    {registration_id, outcome, error}, outcome being revoked, kept (a transport error or an interrupt: the next
-    agent login tries again) or discarded (it can never be revoked from here, so no copy of the secret is kept).
-
-    The retired copy is written before the rename that swaps the new credential in, so a run that dies between
-    the two leaves a copy of the *working* credential: under the credential's lock, a copy whose registration is
-    the live one is deleted, never revoked."""
-    retired = _side(auth, "retired")
-    if not retired.store.path.exists():
-        return None
-    with auth.store.locked():
-        try:
-            record = retired.store.read()
-        except OppError as error:  # empty or truncated: nothing in it can be revoked
-            retired.store.path.unlink(missing_ok=True)
-            return {"registration_id": None, "outcome": "discarded", "error": error.code}
-        if record is None:
-            return None
-        registration = _registration_id(record)
-        if registration == _registration_id(auth.store.read()):
-            retired.store.path.unlink(missing_ok=True)
-            return None
-        if not record.get("revocation_endpoint"):
-            retired.store.path.unlink(missing_ok=True)
-            return {"registration_id": registration, "outcome": "discarded", "error": "no revocation endpoint"}
-    try:
-        retired.revoke()  # deletes the file once the provider has revoked it
-    except OppError as error:
-        if error.code == "not_registered":  # another run revoked and deleted it meanwhile
-            return None
-        if error.retryable:
-            return {"registration_id": registration, "outcome": "kept", "error": error.code}
-        retired.store.path.unlink(missing_ok=True)
-        return {"registration_id": registration, "outcome": "discarded", "error": error.code}
-    except Exception as error:  # noqa: BLE001 - a malformed record: it can't be revoked from here
-        retired.store.path.unlink(missing_ok=True)
-        return {"registration_id": registration, "outcome": "discarded", "error": type(error).__name__}
-    return {"registration_id": registration, "outcome": "revoked", "error": None}
-
-
-def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None,
-             on_swapped: Callable[[dict[str, Any]], None] | None) -> dict[str, Any]:
-    """Register and claim the new registration in a side file while the working credential stays in place, then
-    move it over the credential in one rename and revoke the old registration (best effort). A claim the person
-    abandons leaves the working credential as it was; the next --replace resumes the side file's registration,
-    unless it can no longer be claimed, when it is discarded."""
-    working = _registration_id(auth.store.read())
-    pending, retired = _pending(auth, working), _side(auth, "retired")
+def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+    """Claim a new registration in a side file while the working credential stays in place. Then, under the
+    credential's lock, revoke the old registration and move the new one over it in one rename. A revoke that may
+    yet succeed (network, 5xx, Ctrl-C) swaps nothing and keeps the claimed side file, so --replace again resumes
+    and retries; a refused one (already revoked, unknown) still swaps, and says so."""
+    auth.store.path.with_name(f".{auth.store.path.stem}.retired.json").unlink(missing_ok=True)  # opp 2e6544fa's
+    pending = _pending(auth, _registration_id(auth.store.read()))
     for stale in auth.store.path.parent.glob(f".{auth.store.path.stem}.replacing-*.json"):
         if stale != pending.store.path:  # left for a registration that is no longer the working one
-            _discard(_side(auth, stale.stem.split(".", 2)[2]))
+            _discard(auth, _side(auth, stale.stem.split(".", 2)[2]))
+    pending_id = _registration_id(pending.store.read())
     try:
-        pending.login(read_code=read_code)
+        claimed_id = pending.login(read_code=read_code)["registration_id"] or pending_id
     except OppError as error:
-        if error.retryable or error.code in _CLAIM_RETRY_CODES:
+        if pending_id is not None and _registration_id(auth.store.read()) == pending_id:  # another run swapped it in
+            return {**auth.status(), "old_registration_id": None, "swapped_by_another_run": True}
+        if error.code not in _CLAIM_GONE_CODES:
             raise
-        _discard(pending)
+        _discard(auth, pending)
         raise OppAuthError(error.code, f"{error.message} The new registration waiting to be claimed can't be "
                            "claimed, so opp discarded it; run --replace again to start a new one.") from error
+    refused = None
     with auth.store.locked():
-        if not pending.store.path.exists():  # a concurrent --replace swapped this same registration in already
-            return {**auth.status(), "old_registration_id": None, "revoke": None, "swapped_by_another_run": True}
         old = auth.store.read()
+        if not pending.store.path.exists():
+            if _registration_id(old) == claimed_id:  # another run resumed the same claim and swapped it in first
+                return {**auth.status(), "old_registration_id": None, "swapped_by_another_run": True}
+            raise OppAuthError("replace_superseded", "Another --replace changed this agent's registration meanwhile; "
+                               "run --replace again.")
         if old is not None:
-            retired.store.write(old)  # taken under the lock; _revoke_retired skips it if the rename never happens
+            try:
+                auth.revoke_registration(old)
+            except OppError as error:
+                if error.retryable:
+                    raise OppAuthError(error.code, f"The old registration {_registration_id(old)} could not be "
+                                       f"revoked yet ({error.message}), so nothing was swapped; the new one is "
+                                       "claimed and kept. Run --replace again to retry.") from error
+                refused = error.code  # already revoked, or unknown to the provider: nothing left to revoke
         os.replace(pending.store.path, auth.store.path)
-    swapped = {**auth.status(), "old_registration_id": _registration_id(old)}
-    if on_swapped is not None:
-        on_swapped(swapped)  # before the revoke, so an interrupted revoke never hides what the person must do
-    return {**swapped, "revoke": _revoke_retired(auth) if old is not None else None}
+    return {**auth.status(), "old_registration_id": _registration_id(old), "revoke_refused": refused}
 
 
 def server_host(server: str) -> str:

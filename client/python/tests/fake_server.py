@@ -25,6 +25,7 @@ class FakeOpp:
         self.calls: List[Dict[str, Any]] = []  # every tools/call: name, arguments, auth
         self.token_requests: List[Dict[str, str]] = []
         self.identity_requests: List[Dict[str, Any]] = []
+        self.revoke_requests: List[Dict[str, Any]] = []
         self.device_script: List[Dict[str, Any]] = []  # responses to device_code polls, in order
         self.http_script: List[Any] = []  # (status, headers, body) answers that preempt /mcp handling
         self.sessions: set = set()
@@ -101,6 +102,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, {"device_code": "secret-device-code", "user_code": "ABCD-EFGH",
                                     "verification_uri": f"{self.base}/device", "interval": 1, "expires_in": 600})
         if self.path == "/oauth2/revoke":
+            s.revoke_requests.append({k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()})
             return self._send(200, {})
         if self.path == "/oauth2/token":
             form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}

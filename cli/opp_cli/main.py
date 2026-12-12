@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from . import __version__, _client
 from .display import SafeText, plain
@@ -74,6 +74,8 @@ def _load(args: argparse.Namespace) -> Setup:
         return load(args.file, _variables(args.var))
     except SetupError as error:
         raise SystemExit(f"opp: {args.file}: {error}") from error
+    except UnicodeDecodeError:
+        raise SystemExit(f"opp: {args.file}: not valid UTF-8; save the setup file as UTF-8") from None
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -123,33 +125,14 @@ def _check_agent_name(args: argparse.Namespace, name: str) -> None:
     raise SystemExit(rule)
 
 
-def _retired_line(label: str, result: dict[str, Any]) -> str:
-    registration = plain(result["registration_id"] or "(unreadable copy)")
-    error = plain(result["error"])
-    if result["outcome"] == "revoked":
-        return f"{label} {registration}: revoked."
-    if result["outcome"] == "kept":
-        return (f"{label} {registration}: could NOT be revoked yet ({error}); its copy is kept and the next "
-                "opp agent login tries again.")
-    return (f"{label} {registration}: could NOT be revoked ({error}) and its copy was deleted; it keeps any grant "
-            "until the owner revokes it.")
-
-
 def cmd_agent_login(args: argparse.Namespace) -> int:
     server = _server(args)
     # Before anything is registered or a claim started: without a terminal nobody can type the claim code.
     if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
         raise SystemExit(NEEDS_TERMINAL)
     name = plain(args.name)
-
-    def announce_new_registration(swapped: dict[str, Any]) -> None:
-        print(f"Agent {args.name!r} has a NEW registration, {plain(swapped.get('registration_id'))}. Put it in the "
-              f"setup file's --var for agents.{name}.registration_id, and the account owner approves its grant again "
-              f"with opp approve. It follows nothing yet: run opp apply --as-agent {name} <file> again.", flush=True)
-
     try:
-        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code,
-                                     on_swapped=announce_new_registration)
+        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
     except EOFError:  # end of input at the code prompt of a real terminal
         raise SystemExit("opp: claim abandoned. The credential you were using is unchanged; the registration waiting "
                          "to be claimed is kept, and the same command resumes it (if its claim has expired, opp says "
@@ -157,10 +140,15 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     if status.get("swapped_by_another_run"):
         print(f"Another `opp agent login {name} --replace` already swapped in this new registration; "
               "it said what the old one needs.")
-    for label, result in (("An earlier --replace retired", status.get("leftover")),
-                          ("The old registration", status.get("revoke"))):
-        if result is not None:
-            print(_retired_line(label, result))
+    elif status.get("old_registration_id"):
+        old = plain(status["old_registration_id"])
+        revoked = (f"The old registration {old} was revoked." if status.get("revoke_refused") is None else
+                   f"The provider refused to revoke the old registration {old} ({plain(status['revoke_refused'])}: "
+                   "already revoked, or unknown to it).")
+        print(f"Agent {args.name!r} has a NEW registration, {plain(status.get('registration_id'))}. {revoked} Put "
+              f"the new one in the setup file's --var for agents.{name}.registration_id, and the account owner "
+              f"approves its grant again with opp approve. It follows nothing yet: run opp apply --as-agent {name} "
+              "<file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
