@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from . import __version__, _client
 from .display import SafeText, plain
@@ -61,6 +61,10 @@ def _variables(pairs: Sequence[str]) -> dict[str, str]:
         name, separator, value = pair.partition("=")
         if not separator:
             raise SystemExit(f"opp: --var takes NAME=VALUE, got {pair!r}")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:  # a byte the locale couldn't decode reaches Python as a lone surrogate
+            raise SystemExit(f"opp: --var {plain(name)}: the value isn't valid UTF-8") from None
         variables[name] = value
     return variables
 
@@ -95,10 +99,40 @@ def _read_claim_code(prompt: str) -> str:
     return input(prompt)
 
 
-def _check_agent_name(name: str) -> None:
-    if not is_key(name):
-        raise SystemExit(f"opp: agent name {name!r} isn't one a setup file can name: 1-63 lowercase letters, digits, "
-                         "- or _, starting with a letter or digit")
+def _signed_in_under(args: argparse.Namespace, name: str) -> bool:
+    """Whether an agent credential is already saved under this name (a disk read only)."""
+    try:
+        return bool(_client.agent_status(_server(args), name)["registered"])
+    except (ValueError, _client.OppError):  # a name no credential file can have
+        return False
+
+
+def _check_agent_name(args: argparse.Namespace, name: str) -> None:
+    """Agent names are setup-file keys. Before that rule, opp signed agents in under any name: agent run and agent
+    mcp keep working for one already signed in, so its credential isn't stranded."""
+    if is_key(name):
+        return
+    legacy = name.strip() != "" and _signed_in_under(args, name)
+    if legacy and getattr(args, "agent_command", None) in ("mcp", "run"):
+        return
+    rule = (f"opp: agent name {name!r} isn't one a setup file can name: 1-63 lowercase letters, digits, - or _, "
+            "starting with a letter or digit")
+    if legacy:
+        rule += (f". The agent already signed in as {name!r} keeps working with opp agent run and opp agent mcp; to "
+                 "give it a setup file, sign it in again under a name like that")
+    raise SystemExit(rule)
+
+
+def _retired_line(label: str, result: dict[str, Any]) -> str:
+    registration = plain(result["registration_id"] or "(unreadable copy)")
+    error = plain(result["error"])
+    if result["outcome"] == "revoked":
+        return f"{label} {registration}: revoked."
+    if result["outcome"] == "kept":
+        return (f"{label} {registration}: could NOT be revoked yet ({error}); its copy is kept and the next "
+                "opp agent login tries again.")
+    return (f"{label} {registration}: could NOT be revoked ({error}) and its copy was deleted; it keeps any grant "
+            "until the owner revokes it.")
 
 
 def cmd_agent_login(args: argparse.Namespace) -> int:
@@ -106,19 +140,27 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     # Before anything is registered or a claim started: without a terminal nobody can type the claim code.
     if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
         raise SystemExit(NEEDS_TERMINAL)
+    name = plain(args.name)
+
+    def announce_new_registration(swapped: dict[str, Any]) -> None:
+        print(f"Agent {args.name!r} has a NEW registration, {plain(swapped.get('registration_id'))}. Put it in the "
+              f"setup file's --var for agents.{name}.registration_id, and the account owner approves its grant again "
+              f"with opp approve. It follows nothing yet: run opp apply --as-agent {name} <file> again.", flush=True)
+
     try:
-        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
+        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code,
+                                     on_swapped=announce_new_registration)
     except EOFError:  # end of input at the code prompt of a real terminal
-        raise SystemExit("opp: claim abandoned; nothing changed. Run the same command again to resume.") from None
-    if args.replace and status.get("old_registration_id"):
-        old = plain(status["old_registration_id"])
-        revoked = (f"The old registration {old} was revoked." if status.get("revoke_error") is None else
-                   f"The old registration {old} could NOT be revoked ({plain(status['revoke_error'])}); it keeps any "
-                   "grant until the owner revokes it.")
-        print(f"Agent {args.name!r} has a NEW registration. Put it in the setup file's --var for "
-              f"agents.{plain(args.name)}.registration_id, and the account owner approves its grant again with "
-              f"opp approve. {revoked} The new registration follows nothing yet: run opp apply --as-agent "
-              f"{plain(args.name)} <file> again.")
+        raise SystemExit("opp: claim abandoned. The credential you were using is unchanged; the registration waiting "
+                         "to be claimed is kept, and the same command resumes it (if its claim has expired, opp says "
+                         "so and discards it).") from None
+    if status.get("swapped_by_another_run"):
+        print(f"Another `opp agent login {name} --replace` already swapped in this new registration; "
+              "it said what the old one needs.")
+    for label, result in (("An earlier --replace retired", status.get("leftover")),
+                          ("The old registration", status.get("revoke"))):
+        if result is not None:
+            print(_retired_line(label, result))
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
@@ -293,7 +335,7 @@ def _main(argv: Sequence[str] | None) -> int:
     try:
         for name in (getattr(args, "name", None), getattr(args, "as_agent", None)):
             if name is not None:  # "" too: an empty --as-agent must never fall through to the owner's plan
-                _check_agent_name(name)
+                _check_agent_name(args, name)
         return args.run(args)
     except SystemExit as stop:  # opp's own one-line refusals, printed here so they pass through SafeText
         if isinstance(stop.code, str):
@@ -305,6 +347,10 @@ def _main(argv: Sequence[str] | None) -> int:
         return EXIT_ERROR
     except _client.InputValidationError as error:  # nothing was sent
         print(f"opp: invalid_request: {plain(error)}", file=sys.stderr)
+        return EXIT_ERROR
+    except OSError as error:  # a setup file that isn't there, a credential file that can't be read
+        where = f"{plain(error.filename)}: " if error.filename else ""
+        print(f"opp: {where}{plain(error.strerror or error)}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:  # Ctrl-C anywhere: no traceback
         print(file=sys.stderr)
