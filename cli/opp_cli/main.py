@@ -5,11 +5,17 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from . import __version__, _client
+from .display import SafeText, plain
 from .apply import EXIT_ERROR, EXIT_OK
+
+EXIT_INTERRUPTED = 130  # the shell's convention for Ctrl-C
 from .setup_file import Setup, SetupError, load
+
+if TYPE_CHECKING:
+    from .agent import EventRunner
 
 
 class LiveSessions:
@@ -42,7 +48,8 @@ def _server(args: argparse.Namespace, setup: Setup | None = None) -> str:
         raise SystemExit("opp: name the O++ server with --server or OPP_SERVER (never taken from a setup file)")
     named = setup.data.get("server") if setup else None
     if named and named.rstrip("/") != server.rstrip("/"):
-        raise SystemExit(f"opp: the setup file is for {named}, but the server you chose is {server}; nothing was sent")
+        raise SystemExit(f"opp: the setup file is for {plain(named)}, but the server you chose is {plain(server)}; "
+                         "nothing was sent")
     return server
 
 
@@ -77,7 +84,7 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     status = _client.login_agent(_server(args), args.name)
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
-    print(f"Its registration is {status.get('registration_id')}: name it as agents.{args.name}.registration_id in a "
+    print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
           "setup file that gives it a grant.")
     return EXIT_OK
 
@@ -88,14 +95,16 @@ def cmd_agent_mcp(args: argparse.Namespace) -> int:
     transport = _client.agent_transport(_server(args), args.name)
     if transport is None:
         raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
-    serve_stdio(args.name, transport)
+    # JSON-RPC bytes go to the real stdout, never through SafeText, which is for people reading a terminal.
+    stdout = sys.stdout.stream if isinstance(sys.stdout, SafeText) else sys.stdout
+    serve_stdio(args.name, transport, stdin=sys.stdin, stdout=stdout)
     return EXIT_OK
 
 
 def cmd_agent_run(args: argparse.Namespace) -> int:
-    from .agent import CommandFailed, EventRunner, cursor_path
+    from .agent import CursorBusy, EventRunner, cursor_path, lock_cursor
 
-    events = list(args.event)
+    events = list(dict.fromkeys(args.event))
     setup = _load(args) if args.file else None
     if setup is not None and not events:
         events = list(setup.agents.get(args.name, {}).get("events", []))
@@ -105,19 +114,27 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
     transport = _client.agent_transport(server, args.name)
     if transport is None:
         raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
-    runner = EventRunner(args.name, transport, args.on_event, events, cursor_path(server, args.name, events),
-                         stop_on_error=args.stop_on_error, skip_failed=args.skip_failed)
-    if args.once:
+    cursor = cursor_path(server, args.name, events)
+    try:
+        lock = lock_cursor(cursor)
+    except CursorBusy as busy:
+        raise SystemExit(f"opp: {busy}") from None
+    with lock:
+        return _run_events(EventRunner(args.name, transport, args.on_event, events, cursor,
+                                       stop_on_error=args.stop_on_error, skip_failed=args.skip_failed), args.once)
+
+
+def _run_events(runner: "EventRunner", once: bool) -> int:
+    from .agent import CommandFailed
+
+    if once:
         try:
             runner.poll_once()
         except CommandFailed as failure:
             print(f"opp: {failure}; the cursor was kept", file=sys.stderr)
             return EXIT_ERROR
         return EXIT_OK
-    try:
-        runner.run_forever()
-    except KeyboardInterrupt:
-        return 130
+    runner.run_forever()
     return EXIT_OK
 
 
@@ -210,15 +227,35 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Everything printed goes through SafeText: file and server text can't send terminal control sequences.
+    (`opp agent mcp` hands the unwrapped stdout to its JSON-RPC server.) A closed stream (None) stays None."""
+    stdout, stderr = sys.stdout, sys.stderr
+    sys.stdout = SafeText(stdout) if stdout is not None else stdout
+    sys.stderr = SafeText(stderr) if stderr is not None else stderr
+    try:
+        return _main(argv)
+    finally:
+        sys.stdout, sys.stderr = stdout, stderr
+
+
+def _main(argv: Sequence[str] | None) -> int:
     args = parser().parse_args(argv)
     try:
         return args.run(args)
+    except SystemExit as stop:  # opp's own one-line refusals, printed here so they pass through SafeText
+        if isinstance(stop.code, str):
+            print(stop.code, file=sys.stderr)
+            return EXIT_ERROR
+        raise
     except _client.OppError as error:  # not signed in, expired, unsupported_platform (Windows), or refused by O++
-        print(f"opp: {error.code}: {error.message}", file=sys.stderr)
+        print(f"opp: {plain(error.code)}: {plain(error.message)}", file=sys.stderr)
         return EXIT_ERROR
     except _client.InputValidationError as error:  # nothing was sent
-        print(f"opp: invalid_request: {error}", file=sys.stderr)
+        print(f"opp: invalid_request: {plain(error)}", file=sys.stderr)
         return EXIT_ERROR
+    except KeyboardInterrupt:  # Ctrl-C anywhere: no traceback
+        print(file=sys.stderr)
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Syntropi-ai/o-plus-plus-mcp/cli/opp_cli/opp-setup.schema.json",
   "title": "O++ setup file",
-  "description": "Declares one environment's O++ Spaces, channels, members, linked agents, hosted agents, grants, caps and Event subscriptions. Resources are keyed by stable names, never by server IDs; `opp plan` reads the server and shows the diff, `opp apply` makes it so. ${VAR} and ${VAR:-default} are substituted from the environment (or --var) before validation.",
+  "description": "Declares one environment's O++ Spaces, channels, members, linked agents, hosted agents, grants, caps and Event subscriptions. Resources are keyed by stable names, never by server IDs; `opp plan` reads the server and shows the diff, `opp apply` makes it so. ${VAR} and ${VAR:-default} are filled only from --var, never from the environment, before validation; $${ writes a literal ${.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version"],
@@ -10,7 +10,7 @@
     "version": { "const": 1 },
     "environment": {
       "description": "A label for this environment, such as qa. Printed by plan and apply; it selects nothing.",
-      "type": "string", "minLength": 1, "maxLength": 40
+      "$ref": "#/$defs/key"
     },
     "server": {
       "description": "Optional check: opp refuses to run when --server or OPP_SERVER names a different O++ MCP endpoint. It never chooses the server.",
@@ -29,9 +29,13 @@
       "additionalProperties": { "$ref": "#/$defs/linkedAgent" }
     },
     "hosted_agents": {
-      "description": "O++ internal agent setups (Curator, Support, Research, Orchestrator), keyed by setup name.",
+      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; manage them in the website.",
       "type": "object",
-      "propertyNames": { "type": "string", "minLength": 1, "maxLength": 100 },
+      "propertyNames": {
+        "description": "No character that can move or reorder terminal text: C0 and C1 controls, DEL, and the bidi controls and line separators (U+061C, U+200E-U+200F, U+2028-U+202E, U+2066-U+2069). Joiners, tags and soft hyphens are allowed, as on O++.",
+        "type": "string", "minLength": 1, "maxLength": 100,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+$"
+      },
       "additionalProperties": { "$ref": "#/$defs/hostedAgent" }
     }
   },
@@ -132,15 +136,15 @@
       "additionalProperties": false,
       "required": ["agent", "request", "read_spaces"],
       "properties": {
-        "agent": { "enum": ["curator", "support", "research", "orchestrator"] },
+        "agent": { "enum": ["support", "research", "orchestrator"] },
         "request": { "type": "string", "minLength": 1, "maxLength": 32000 },
-        "read_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
-        "write_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
+        "read_spaces": { "type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" } },
+        "write_spaces": { "type": "array", "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" } },
         "destination_space": { "$ref": "#/$defs/key" },
         "retention": { "enum": ["session", "findings", "delete"] },
         "post_spaces": {
           "description": "Private Spaces the agent may post discussion replies in.",
-          "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" }
+          "type": "array", "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" }
         },
         "timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
         "continuation": {

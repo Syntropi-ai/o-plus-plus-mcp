@@ -16,7 +16,7 @@ from opp_client import PROTOCOL_VERSION, OppTransportError, Transport
 from opp_client.errors import tool_error_from_jsonrpc
 
 from opp_cli._client import OppToolError
-from opp_cli.agent import CommandFailed, EventRunner, cursor_path, serve_stdio, state_dir
+from opp_cli.agent import CommandFailed, CursorBusy, EventRunner, cursor_path, lock_cursor, serve_stdio, state_dir
 from opp_cli.main import parser
 
 from .fake_server import FakeServer, FakeTransport
@@ -297,6 +297,26 @@ class EventRunnerTests(unittest.TestCase):
         self.server.pull_errors = [OppToolError("forbidden", "no access", retryable=False)]
         with self.assertRaises(OppToolError):
             self.runner(sleep=sleeps.append).run_forever()
+
+    def test_one_runner_at_a_time_holds_a_cursor_and_saves_leave_no_temporary_files(self):
+        lock = lock_cursor(self.cursor)
+        with self.assertRaisesRegex(CursorBusy, "already uses this agent's cursor"):
+            lock_cursor(self.cursor)
+        runner = self.runner()
+        runner.poll_once()
+        self.server.wake("kit", MENTION)
+        runner.poll_once()
+        self.assertEqual(sorted(p.name for p in self.cursor.parent.iterdir()), ["events-cursor", "events-cursor.lock"])
+        lock.close()
+        lock_cursor(self.cursor).close()
+
+    def test_a_repeated_event_name_is_pulled_once(self):
+        with self.assertRaises(OppToolError):
+            FakeTransport(self.server, "kit").call_tool("space_pull_events", {"names": [MENTION, MENTION], "cursor": None,
+                                                                              "wait_ms": 0})
+        runner = EventRunner("kit", FakeTransport(self.server, "kit"), "true", [MENTION, FOLLOWED, MENTION], self.cursor,
+                             out=io.StringIO(), run=lambda *a, **k: Completed(0), clock=lambda: self.now)
+        self.assertEqual(runner.poll_once(), 2)
 
     def test_each_event_set_keeps_its_own_cursor(self):
         with mock.patch.dict("os.environ", {"XDG_STATE_HOME": "/state"}):

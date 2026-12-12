@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from ._client import OppAuthError, OppTools
+from .display import fit, plain
 from .setup_file import Setup
 
 # Dependency order. Apply runs phases in this order; within a phase, file order.
@@ -64,6 +66,8 @@ class Action:
     record: Callable[[Ids, dict[str, Any]], None] | None = None
     # live -> new lines: an update's changed fields, or an owner approval's heading then its terms
     lines: list[str] = field(default_factory=list)
+    # For a create O++ may refuse because a setup made with its key was deleted: the same create with a fresh key.
+    rebuild_after_delete: Callable[[Ids], dict[str, Any]] | None = None
     waits_for_apply: bool = False  # an owner approval for a setup whose configuration apply hasn't sent yet
     # For an owner approval: True while the live state still equals what the owner was shown.
     recheck: Callable[[OppTools], bool] | None = None
@@ -182,7 +186,15 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
     pricing: dict[str, Any] = {}
     if setup.hosted_agents:
         listing = owner.agent_list()
-        setups = {s["name"]: dict(s) for s in listing.get("setups", [])}
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for live_setup in listing.get("setups", []):
+            by_name.setdefault(live_setup["name"], []).append(dict(live_setup))
+        for name in setup.hosted_agents:
+            if len(by_name.get(name, [])) > 1:
+                raise SystemExit(f"hosted_agents[{name!r}]: {len(by_name[name])} hosted setups on O++ are named {name!r} "
+                                 f"({', '.join(repr(s['id']) for s in by_name[name])}); delete or rename the extras so "
+                                 "the name identifies one setup")
+        setups = {name: copies[0] for name, copies in by_name.items()}
         pricing = dict(listing["pricing"])
 
     registrations: dict[str, str | None] = {}
@@ -280,7 +292,7 @@ def _diff_spaces(plan: Plan, live: LiveState) -> None:
             email = member["email"]
             plan.actions.append(Action(
                 MEMBERS, f"member:{key}:{mask_email(email)}", "ensure",
-                f"ensure member {mask_email(email)} in {declared['title']!r} (O++ lists members without emails, "
+                f"ensure member {mask_email(email)!r} in {declared['title']!r} (O++ lists members without emails, "
                 "so apply re-sends this; the server reports created: false when nothing changes)",
                 tool="space_add_member",
                 build=lambda ids, key=key, email=email: {"space_id": ids[f"space:{key}"], "email": email}))
@@ -311,7 +323,7 @@ def _stored_discussion(discussion: dict[str, Any] | None) -> dict[str, Any] | No
     return full if any(full.values()) else None
 
 
-def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str, Any]:
+def stored_configuration(configuration: dict[str, Any]) -> dict[str, Any]:
     """The whole configuration as O++ stores it (normalizePrivateAgentConfiguration): defaults filled, destination
     inferred. An update replaces the whole configuration, so every field is compared, including ones the file can't set."""
     stored = {
@@ -320,21 +332,20 @@ def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str,
         "write_space_ids": list(configuration.get("write_space_ids") or []),
         "destination_space_id": configuration.get("destination_space_id"),
         "retention": configuration.get("retention") or "delete",
-        "curator": configuration.get("curator"),
         "public_research_queries": list(configuration.get("public_research_queries") or []),
         "cross_space_disclosure": list(configuration.get("cross_space_disclosure") or []),
         "discussion": _stored_discussion(configuration.get("discussion")),
         "timeout_seconds": configuration.get("timeout_seconds", 900),
     }
-    if (stored["destination_space_id"] is None and (agent == "curator" or stored["retention"] != "delete")
+    if (stored["destination_space_id"] is None and stored["retention"] != "delete"
             and len(stored["write_space_ids"]) == 1):
         stored["destination_space_id"] = stored["write_space_ids"][0]
     return stored
 
 
-def configuration_changes(agent: str, desired: dict[str, Any], current: dict[str, Any]) -> list[str]:
+def configuration_changes(desired: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """One live -> new line per field that differs; empty when the stored configurations are equal."""
-    wanted, live = stored_configuration(agent, desired), stored_configuration(agent, current)
+    wanted, live = stored_configuration(desired), stored_configuration(current)
     return [change_line(name, live[name], wanted[name]) for name in wanted if live[name] != wanted[name]]
 
 
@@ -352,6 +363,10 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
                     "idempotency_key": idempotency_key(setup, f"hosted:{name}:create")},
+                rebuild_after_delete=lambda ids, name=name, declared=declared: {
+                    "action": "create", "name": name, "agent": declared["agent"],
+                    "configuration": hosted_configuration(declared, ids),
+                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{secrets.token_hex(8)}")},
                 record=lambda ids, result, name=name: ids.__setitem__(f"hosted:{name}", result["setup"])))
             reconfigured = True
         else:
@@ -361,7 +376,7 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                                            f"hosted setup {name!r} is a {current.get('agent')} setup; the file says "
                                            f"{declared['agent']}. Delete it or use a new name"))
                 continue
-            changes = configuration_changes(declared["agent"], desired_now, current.get("configuration") or {})
+            changes = configuration_changes(desired_now, current.get("configuration") or {})
             if changes:
                 live_subscription = current.get("subscription") or {}
                 effect = ("O++ turns its enabled continuation off and cancels its running Task, if any, until the owner "
@@ -429,7 +444,7 @@ def _plan_enable(plan: Plan, live: LiveState, name: str, current: dict[str, Any]
     committed = subscription.get("committed_credits")
     if committed is not None and Decimal(terms["total_commitment_max_credits"]) < Decimal(committed):
         plan.actions.append(Action(APPROVALS, key, "blocked",
-                                   f"hosted setup {name!r} has already committed {committed} Credits, more than the new "
+                                   f"hosted setup {name!r} has already committed {plain(committed)} Credits, more than the new "
                                    f"total {terms['total_commitment_max_credits']}, so O++ refuses this enable. To stop "
                                    "spend now, set continuation.enabled: false and run opp approve; otherwise raise "
                                    f"total_commitment_max_credits to at least {committed}"))
@@ -479,8 +494,8 @@ def _diff_agents(plan: Plan, live: LiveState) -> None:
         declared = agent.get("registration_id")
         if signed_in_as is not None and declared is not None and signed_in_as != declared:
             plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
-                                       f"agents.{name}.registration_id is {declared}, but agent {name!r} here is signed "
-                                       f"in as {signed_in_as}; fix the setup file"))
+                                       f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
+                                       f"signed in as {plain(signed_in_as)}; fix the setup file"))
             continue
         if agent.get("follows"):
             if signed_in_as is None:
@@ -584,8 +599,9 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    names = ", ".join(setup.variables) or "none"
-    return f"O++ server:  {server}\nFrom --var:  {names}"
+    # One line per name, cut to fit 80 columns, so a long path can't wrap into a second "O++ server:" row.
+    filled = [fit(f"From --var:  {name} -> {', '.join(map(plain, paths))}") for name, paths in setup.variables.items()]
+    return "\n".join([f"O++ server:  {plain(server)}", *(filled or ["From --var:  none"])])
 
 
 def render(plan: Plan) -> str:
