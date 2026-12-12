@@ -169,6 +169,10 @@ class CredentialStore:
 
     def _ensure_dir(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_dir()
+
+    def _check_dir(self) -> None:
+        """Refuse (to read or write) a credentials directory that isn't ours with mode 0700."""
         for directory in (self.path.parent, self.path.parent.parent):
             try:
                 os.chmod(directory, 0o700)
@@ -180,6 +184,9 @@ class CredentialStore:
                                f"{self.path.parent} must be yours with mode 0700; fix it or set OPP_CONFIG_DIR.")
 
     def read(self) -> Optional[Dict[str, Any]]:
+        if not self.path.parent.exists():
+            return None
+        self._check_dir()
         try:
             return json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -243,10 +250,14 @@ class CredentialStore:
         _UNSAVED.pop(self.path, None)
 
     def mark_refused(self, refresh_token: str) -> None:
-        self._ensure_dir()
-        fd = os.open(self.refused_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(_token_hash(refresh_token))
+        """Best effort: without the marker the next call just asks the server once more."""
+        try:
+            self._ensure_dir()
+            fd = os.open(self.refused_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(_token_hash(refresh_token))
+        except OSError:
+            pass
 
     def is_refused(self, record: Optional[Mapping[str, Any]]) -> bool:
         """True when ``record``'s refresh token is the one the server last refused."""
@@ -624,7 +635,8 @@ class AgentCredentialAuth(AuthProvider):
 
     def token(self, *, force_refresh: bool = False) -> Optional[str]:
         with self._lock:
-            if not force_refresh and self._access and self._access_expires_at - self._clock() > ACCESS_TOKEN_MARGIN:
+            if not force_refresh and not self.store.has_unsaved() and self._access \
+                    and self._access_expires_at - self._clock() > ACCESS_TOKEN_MARGIN:
                 return self._access
             try:
                 with self.store.locked():

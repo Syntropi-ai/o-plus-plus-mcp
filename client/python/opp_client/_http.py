@@ -39,7 +39,7 @@ class HttpResponse:
 
     def json(self) -> Any:
         try:
-            return json.loads(self.body.decode("utf-8")) if self.body.strip() else None
+            return json.loads(self.body.decode("utf-8", errors="replace")) if self.body.strip() else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise OppTransportError("invalid_response", "The server returned invalid JSON.",
                                     status=self.status) from exc
@@ -52,16 +52,19 @@ def request(method: str, url: str, *, headers: Optional[Mapping[str, str]] = Non
     for name, value in (headers or {}).items():
         req.add_header(name, value)
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
-            return HttpResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read())
-    except urllib.error.HTTPError as exc:
-        payload = exc.read() if exc.fp is not None else b""
-        return HttpResponse(exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, payload)
+        try:
+            with _OPENER.open(req, timeout=timeout) as resp:
+                return HttpResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read())
+        except urllib.error.HTTPError as exc:  # its body is read under the same mapping below
+            payload = exc.read() if exc.fp is not None else b""
+            return HttpResponse(exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, payload)
     except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
             http.client.HTTPException) as exc:  # HTTPException: IncompleteRead, BadStatusLine, LineTooLong...
         reason = getattr(exc, "reason", exc)
+        # Refused or unresolvable: the request never left this machine, so it cannot have run.
+        not_sent = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
         raise OppTransportError("network_error", f"Could not reach {urllib.parse.urlsplit(url).netloc}: {reason}",
-                                retryable=True) from exc
+                                retryable=True, details={"not_sent": True} if not_sent else None) from exc
 
 
 def post_json(url: str, payload: Mapping[str, Any], *, timeout: float = 30.0) -> HttpResponse:

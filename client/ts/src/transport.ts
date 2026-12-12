@@ -199,13 +199,13 @@ export class Transport {
 
   private async send(method: string, params: Json, safe: boolean): Promise<Json> {
     for (let attempt = 1; ; attempt += 1) {
-      let sent = false;
+      const progress = { sent: false }; // true only while the call itself is on the wire
       try {
-        await this.ensureSession(); // nothing of the call itself has been sent yet
-        sent = true;
-        return await this.exchange(method, params);
+        await this.ensureSession();
+        return await this.exchange(method, params, progress);
       } catch (error) {
-        if (error instanceof OppTransportError && error.retryable && sent && !safe && error.status !== 429) {
+        const mayHaveRun = progress.sent && !(error instanceof OppTransportError && error.details.not_sent);
+        if (error instanceof OppTransportError && error.retryable && mayHaveRun && !safe && error.status !== 429) {
           throw new OppTransportError("outcome_unknown", `${error.message} The request may have run, so it was not repeated.`, {
             status: error.status ?? undefined, details: { ...error.details, cause: error.code },
           });
@@ -216,13 +216,20 @@ export class Transport {
     }
   }
 
-  private async exchange(method: string, params: Json): Promise<Json> {
+  /**
+   * Send once, refreshing auth once on 401 and re-initializing once on a lost session.
+   * `progress.sent` is true only while the call may have reached the server: a token refresh or
+   * re-initialize failure, or a 401/404 answer, means it did not run.
+   */
+  private async exchange(method: string, params: Json, progress: { sent: boolean }): Promise<Json> {
     let refreshed = false;
     let reinitialized = false;
     let token = this.auth ? await this.auth.token() : null;
     for (;;) {
       const id = this.nextId++;
+      progress.sent = true;
       const answer = await this.post({ jsonrpc: "2.0", id, method, params }, token, this.sessionId);
+      if (answer.status === 401 || answer.status === 404) progress.sent = false; // refused before running
       if (answer.status === 401 && this.auth && !refreshed) {
         refreshed = true;
         token = await this.auth.token({ forceRefresh: true });

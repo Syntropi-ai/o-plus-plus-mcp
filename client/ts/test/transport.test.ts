@@ -573,9 +573,9 @@ describe("95bd review (agent saves, identity rotation, token privacy, outcomes)"
     await failWrites(async () => {
       await assert.rejects(auth.token(), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_not_saved"
         && e.message.includes(auth.store.file));
-      assert.match(String(await auth.token({ forceRefresh: true })), /^agent-access-/u); // from memory
+      assert.match(String(await auth.token()), /^agent-access-/u); // from memory
     });
-    assert.match(String(await auth.token({ forceRefresh: true })), /^agent-access-/u); // saved now
+    assert.match(String(await auth.token()), /^agent-access-/u); // the disk recovered: one plain call saves
     assert.equal((await auth.store.read())?.registration.identity.refresh_token.value, fake.agentRefreshCurrent);
     assert.deepEqual(identityRefreshes().map((r) => r.refresh_token), ["agent-refresh-0"]); // the spent token is never resent
   });
@@ -642,5 +642,33 @@ describe("95bd review (agent saves, identity rotation, token privacy, outcomes)"
     } finally {
       (fs as any).chmod = chmod;
     }
+  });
+});
+
+describe("95bd review round 2", () => {
+  it("a write that never left because the token endpoint is down stays a retryable network error", async () => {
+    fake.deviceScript.push({ access_token: "access-0", refresh_token: "refresh-0" });
+    const auth = new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });
+    await auth.login();
+    await auth.store.write({ ...(await auth.store.read())!, token_endpoint: "http://127.0.0.1:9/down" });
+    clock.t += 400_000; // the access token has expired
+    await assert.rejects(transport(auth).callTool("space_post", { body: "hi" }),
+      (e: unknown) => e instanceof OppTransportError && e.code === "network_error" && e.retryable);
+    assert.equal(fake.calls.length, 0);
+  });
+
+  it("an unsafe credentials directory is refused before any token is spent", async () => {
+    fake.deviceScript.push({ access_token: "access-0", refresh_token: "refresh-0" });
+    const auth = new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });
+    await auth.login();
+    const chmod = fs.chmod;
+    await fs.chmod(path.dirname(auth.store.file), 0o777);
+    (fs as any).chmod = async () => { throw Object.assign(new Error("not yours"), { code: "EPERM" }); };
+    try {
+      await assert.rejects(auth.token({ forceRefresh: true }), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_dir_unsafe");
+    } finally {
+      (fs as any).chmod = chmod;
+    }
+    assert.equal(fake.tokenRequests.filter((r) => r.grant_type === "refresh_token").length, 0);
   });
 });

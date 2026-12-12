@@ -169,6 +169,41 @@ class RetryTests(Base):
                 _http.request("POST", self.server.url)
         self.assertEqual((ctx.exception.code, ctx.exception.retryable), ("network_error", True))
 
+    def test_a_write_that_never_left_because_the_token_endpoint_is_down_stays_retryable(self) -> None:
+        from unittest import mock
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = DeviceCodeAuth(self.server.url, config_dir=Path(self.tmp.name), clock=self.clock.time,
+                              sleep=self.clock.sleep, on_prompt=lambda *a: None)
+        auth.login()
+        self.clock.now += 400  # the access token has expired
+        failure = OppTransportError("network_error", "token endpoint down", retryable=True)
+        with mock.patch("opp_client.auth._http.post_form", side_effect=failure):
+            with self.assertRaises(OppTransportError) as ctx:
+                self.transport(auth).call_tool("space_post", {"body": "hi"})
+        self.assertEqual((ctx.exception.code, ctx.exception.retryable), ("network_error", True))
+        self.assertEqual(self.state.calls, [])
+
+    def test_a_cut_error_body_is_a_retryable_network_error(self) -> None:
+        import socket
+        import threading
+        from opp_client import _http
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def serve() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\nshort")
+        thread = threading.Thread(target=serve)
+        thread.start()
+        with self.assertRaises(OppTransportError) as ctx:
+            _http.request("POST", f"http://127.0.0.1:{listener.getsockname()[1]}/mcp", body=b"{}")
+        thread.join(10)
+        self.assertEqual((ctx.exception.code, ctx.exception.retryable), ("network_error", True))
+
     def test_server_error_with_an_idempotency_key_is_retried_with_backoff(self) -> None:
         self.state.tools["space_post"] = lambda args, i: (503, {}, b"") if i < 2 else FakeOpp.ok({"ok": True})
         out = self.transport().call_tool("space_post", {"body": "hi", "idempotency_key": "same-key-1"})
@@ -394,8 +429,8 @@ class AuthTests(Base):
                 auth.token()
             self.assertEqual(ctx.exception.code, "credentials_not_saved")
             self.assertIn(str(store.path), ctx.exception.message)
-            self.assertTrue(str(auth.token(force_refresh=True)).startswith("agent-access-"))  # from memory
-        self.assertTrue(str(auth.token(force_refresh=True)).startswith("agent-access-"))  # saved now
+            self.assertTrue(str(auth.token()).startswith("agent-access-"))  # from memory
+        self.assertTrue(str(auth.token()).startswith("agent-access-"))  # the disk recovered: one plain call saves
         self.assertEqual(saved(store)["registration"]["identity"]["refresh_token"]["value"], "agent-refresh-1")
         refreshes = [r for r in self.state.identity_requests if r["type"] == "refresh"]
         self.assertEqual(refreshes, [{"type": "refresh", "refresh_token": "agent-refresh-0"}])  # never resent

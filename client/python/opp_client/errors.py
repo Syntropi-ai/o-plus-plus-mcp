@@ -22,7 +22,7 @@ from typing import Any, Dict, Mapping, Optional
 
 
 class OppError(Exception):
-    """Base class for every error the O++ client raises."""
+    """Base class for every error the O++ transport and sign-in raise."""
 
     def __init__(self, code: str, message: str, *, retryable: bool = False,
                  retry_after: Optional[float] = None, details: Optional[Mapping[str, Any]] = None):

@@ -58,7 +58,19 @@ export async function request(url: string, init: RequestInit & { timeoutMs?: num
     return await fetch(url, { ...rest, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new OppTransportError("network_error", `Could not reach ${new URL(url).host}: ${reason}`, { retryable: true });
+    // Refused or unresolvable: the request never left this machine, so it cannot have run.
+    const cause = (error as { cause?: { code?: string } })?.cause?.code;
+    const notSent = cause === "ECONNREFUSED" || cause === "ENOTFOUND" || cause === "EAI_AGAIN";
+    throw new OppTransportError("network_error", `Could not reach ${new URL(url).host}: ${reason}`, {
+      retryable: true, ...(notSent ? { details: { not_sent: true } } : {}),
+    });
+  }
+}
+
+/** The body as text; a body cut off mid-transfer is a retryable network error. */
+async function bodyText(response: Response, url: string): Promise<string> {
+  try { return await response.text(); } catch {
+    throw new OppTransportError("network_error", `The response from ${new URL(url).host} was cut off.`, { retryable: true, status: response.status });
   }
 }
 
@@ -87,14 +99,21 @@ async function getJson(url: string): Promise<Json> {
       status: response.status, retryable: response.status >= 500 || response.status === 429,
     });
   }
-  return (await response.json()) as Json;
+  try { return JSON.parse(await bodyText(response, url)) as Json; } catch (error) {
+    if (error instanceof OppTransportError) throw error;
+    throw new OppTransportError("invalid_response", `GET ${url} returned invalid JSON.`, { status: response.status });
+  }
 }
 
 /** Decode an OAuth or WorkOS agent-auth response, mapping its error body to an exception. */
 async function authResponse(response: Response, label: string): Promise<Json> {
   let data: unknown = null;
-  try { data = await response.json(); } catch { /* not JSON */ }
-  if (response.status >= 200 && response.status < 300 && data && typeof data === "object") return data as Json;
+  const text = await bodyText(response, response.url || "http://auth.invalid");
+  try { data = JSON.parse(text); } catch { /* not JSON */ }
+  if (response.status >= 200 && response.status < 300) {
+    if (data && typeof data === "object") return data as Json;
+    throw new OppTransportError("invalid_response", `${label} returned invalid JSON.`, { status: response.status });
+  }
   const body = (data && typeof data === "object" ? data : {}) as Json;
   const code = body.error ?? body.code;
   const message = body.error_description ?? body.message ?? `${label} returned HTTP ${response.status}.`;
@@ -199,8 +218,13 @@ export class CredentialStore {
   }
 
   private async ensureDir(): Promise<void> {
+    await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    await this.checkDir();
+  }
+
+  /** Refuse (to read or write) a credentials directory that isn't ours with mode 0700. */
+  private async checkDir(): Promise<void> {
     const dir = path.dirname(this.file);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     for (const d of [dir, path.dirname(dir)]) await fs.chmod(d, 0o700).catch(() => undefined);
     const st = await fs.stat(dir);
     if (process.getuid && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0)) {
@@ -209,6 +233,8 @@ export class CredentialStore {
   }
 
   async read(): Promise<Json | null> {
+    try { await fs.stat(path.dirname(this.file)); } catch { return null; }
+    await this.checkDir(); // before any network call can spend a token
     let text: string;
     try { text = await fs.readFile(this.file, "utf8"); } catch (error: any) {
       if (error?.code === "ENOENT") return null;
@@ -278,8 +304,12 @@ export class CredentialStore {
   async markRefused(refreshToken: string): Promise<void> {
     await this.ensureDir();
     const tmp = `${this.refusedFile}.${randomBytes(6).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, tokenHash(refreshToken), { mode: 0o600, flag: "wx" });
-    await fs.rename(tmp, this.refusedFile);
+    try { // best effort: without the marker the next call just asks the server once more
+      await fs.writeFile(tmp, tokenHash(refreshToken), { mode: 0o600, flag: "wx" });
+      await fs.rename(tmp, this.refusedFile);
+    } catch {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+    }
   }
 
   /** True when `record`'s refresh token is the one the server last refused. */
@@ -721,7 +751,8 @@ export class AgentCredentialAuth implements AuthProvider {
   }
 
   async token(options: TokenOptions = {}): Promise<string | null> {
-    if (!options.forceRefresh && this.#access && this.#accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.#access;
+    if (!options.forceRefresh && !this.store.hasUnsaved() && this.#access
+      && this.#accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.#access;
     let credential: Json;
     try {
       credential = await this.renew(Boolean(options.forceRefresh));

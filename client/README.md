@@ -55,7 +55,7 @@ tools = OppTools(Transport(QA, auth=agent))
 TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)`,
 `new AgentCredentialAuth(url, { agentName })`, `login()`.
 
-- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. The directory must be yours with mode 0700, or the client refuses to use it (`credentials_dir_unsafe`). Writes go through a private temp file that is never left behind. Agent access tokens are kept only in memory, in Node in `#private` fields that `console.log`, `util.inspect` and `JSON.stringify` don't show. Nothing is printed except the sign-in URL and code.
+- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. The directory must be yours with mode 0700, or the client refuses to read or write it (`credentials_dir_unsafe`) before any network call. Writes go through a private temp file that is never left behind. Agent access tokens are kept only in memory, in Node in `#private` fields that `console.log`, `util.inspect` and `JSON.stringify` don't show. Nothing is printed except the sign-in URL and code.
 - **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
 - **Refresh:** tokens refresh before they expire, and once on a 401.
   - **Agent identity:** a 401 first exchanges the current identity assertion again. The long-lived identity is rotated only when the assertion is about to expire or the exchange is refused.
@@ -73,7 +73,7 @@ TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)
 - **Retries:** backoff with jitter, sending identical arguments, so a write keeps its `idempotency_key`. Only these are retried:
   - tool errors the server marks `retryable`;
   - HTTP 429, honouring `Retry-After`;
-  - 5xx and network failures, including a response cut off mid-stream, but only for calls marked `idempotent` or carrying a non-empty `idempotency_key`. The generator marks tools whose `readOnlyHint` or `idempotentHint` is set. Any other call that may have run fails with `outcome_unknown` and `retryable` false: check before repeating it.
+  - 5xx and network failures, including a response cut off mid-stream, but only for calls marked `idempotent` or carrying a non-empty `idempotency_key`. The generator marks tools whose `readOnlyHint` or `idempotentHint` is set. Any other call that may have run fails with `outcome_unknown` and `retryable` false: check before repeating it. A call that never reached the server stays a retryable error: the token refresh failed, the server answered 401 or 404, or the connection was refused.
 
   A write without a key is never repeated after an unclear failure. Use `new_idempotency_key()` / `newIdempotencyKey()` for a new write.
 - **Paging:** `iter_*` methods and `Transport.paginate` stop when there is no next cursor, `has_more` is false, or the cursor repeats.

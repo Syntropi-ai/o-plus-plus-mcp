@@ -201,13 +201,13 @@ class Transport:
         attempt = 0
         while True:
             attempt += 1
-            sent = False
+            progress = {"sent": False}  # set only while the call itself is on the wire
             try:
-                self._ensure_session()  # nothing of the call itself has been sent yet
-                sent = True
-                return self._exchange(method, params)
+                self._ensure_session()
+                return self._exchange(method, params, progress)
             except OppTransportError as exc:
-                if exc.retryable and sent and not safe and exc.status != 429:
+                may_have_run = progress["sent"] and not exc.details.get("not_sent")
+                if exc.retryable and may_have_run and not safe and exc.status != 429:
                     raise OppTransportError(  # it may have run: repeating it is not known to be safe
                         "outcome_unknown", f"{exc.message} The request may have run, so it was not repeated.",
                         status=exc.status, details={**exc.details, "cause": exc.code}) from exc
@@ -215,13 +215,20 @@ class Transport:
                     raise
                 self._backoff(attempt, exc)
 
-    def _exchange(self, method: str, params: Mapping[str, Any]) -> Dict[str, Any]:
-        """Send once, refreshing auth once on 401 and re-initializing once on a lost session."""
+    def _exchange(self, method: str, params: Mapping[str, Any], progress: Dict[str, bool]) -> Dict[str, Any]:
+        """Send once, refreshing auth once on 401 and re-initializing once on a lost session.
+
+        ``progress["sent"]`` is True only while the call may have reached the server: a token
+        refresh or re-initialize failure, or a 401/404 answer, means it did not run.
+        """
         refreshed = reinitialized = False
         token = self.auth.token() if self.auth else None
         while True:
             request_id = next(self._ids)
+            progress["sent"] = True
             resp = self._post({"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)}, token)
+            if resp.status in (401, 404):
+                progress["sent"] = False  # refused before running
             if resp.status == 401 and self.auth is not None and not refreshed:
                 refreshed = True
                 token = self.auth.token(force_refresh=True)
