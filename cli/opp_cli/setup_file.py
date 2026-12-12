@@ -47,6 +47,13 @@ class Setup:
         return self.data.get("hosted_agents", {})
 
 
+def _join(path: str, key: Any) -> str:
+    """A file path for display: plain keys as .key, anything else (a hosted setup name) quoted as ['...']."""
+    if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return f"{path}.{key}" if path else key
+    return f"{path}[{str(key)!r}]"
+
+
 def _substitute(value: Any, variables: Mapping[str, str], used: dict[str, list[str]], path: str = "") -> Any:
     if isinstance(value, str):
         def replace(match: re.Match[str]) -> str:
@@ -63,7 +70,7 @@ def _substitute(value: Any, variables: Mapping[str, str], used: dict[str, list[s
     if isinstance(value, list):
         return [_substitute(item, variables, used, f"{path}[{index}]") for index, item in enumerate(value)]
     if isinstance(value, dict):
-        return {key: _substitute(item, variables, used, f"{path}.{key}" if path else str(key)) for key, item in value.items()}
+        return {key: _substitute(item, variables, used, _join(path, key)) for key, item in value.items()}
     return value
 
 
@@ -112,14 +119,14 @@ def _check_references(data: dict[str, Any]) -> None:
     for name, hosted in data.get("hosted_agents", {}).items():
         for field in ("read_spaces", "write_spaces", "post_spaces"):
             for key in hosted.get(field, []):
-                space_key(key, f"hosted_agents.{name}.{field}")
+                space_key(key, f"{_join('hosted_agents', name)}.{field}")
         if "destination_space" in hosted:
-            space_key(hosted["destination_space"], f"hosted_agents.{name}.destination_space")
+            space_key(hosted["destination_space"], f"{_join('hosted_agents', name)}.destination_space")
     padded = [f"spaces.{key}.title" for key, space in spaces.items() if js_trim(space["title"]) != space["title"]]
     padded += [f"spaces.{key}.channels.{ckey}.title" for key, space in spaces.items()
                for ckey, channel in space.get("channels", {}).items() if js_trim(channel["title"]) != channel["title"]]
-    padded += [f"hosted_agents.{name!r}" for name in data.get("hosted_agents", {}) if js_trim(name) != name]
-    padded += [f"hosted_agents.{name}.continuation.accepted_rate_card" for name, hosted in data.get("hosted_agents", {}).items()
+    padded += [_join("hosted_agents", name) for name in data.get("hosted_agents", {}) if js_trim(name) != name]
+    padded += [f"{_join('hosted_agents', name)}.continuation.accepted_rate_card" for name, hosted in data.get("hosted_agents", {}).items()
                if js_trim(str(hosted.get("continuation", {}).get("accepted_rate_card", ""))) !=
                str(hosted.get("continuation", {}).get("accepted_rate_card", ""))]
     if padded:
@@ -137,17 +144,14 @@ def _check_references(data: dict[str, Any]) -> None:
 
 
 def _check_hosted_is_expressible(name: str, hosted: dict[str, Any]) -> None:
-    """Refuse a hosted setup O++ needs settings for that a setup file can't hold (a curation mode, or consent to
-    disclose one Space's content in another): every apply would send an update O++ refuses."""
-    manage = "manage this setup in the website"
-    if hosted["agent"] == "curator":
-        raise SetupError(f"hosted_agents.{name}: a Curator needs a curation mode a setup file can't express; {manage}")
+    """Refuse a hosted setup that needs consent to disclose one Space's content in another, which a setup file can't
+    hold: every apply would send an update O++ refuses. (Curator, which needs a curation mode, is outside the schema.)"""
     reads = set(hosted["read_spaces"])
     for destination in [*hosted.get("write_spaces", []), *hosted.get("post_spaces", [])]:
         if reads - {destination}:
-            raise SetupError(f"hosted_agents.{name}: writing or posting in {destination!r} while reading "
+            raise SetupError(f"{_join('hosted_agents', name)}: writing or posting in {destination!r} while reading "
                              f"{sorted(reads - {destination})!r} needs cross-Space disclosure consent a setup file "
-                             f"can't express; {manage}")
+                             f"can't express; manage this setup in the website")
 
 
 def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:

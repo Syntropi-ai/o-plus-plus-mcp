@@ -8,6 +8,7 @@ import sys
 from typing import TYPE_CHECKING, Sequence
 
 from . import __version__, _client
+from .display import SafeText, plain
 from .apply import EXIT_ERROR, EXIT_OK
 
 EXIT_INTERRUPTED = 130  # the shell's convention for Ctrl-C
@@ -82,7 +83,7 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     status = _client.login_agent(_server(args), args.name)
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
-    print(f"Its registration is {status.get('registration_id')}: name it as agents.{args.name}.registration_id in a "
+    print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
           "setup file that gives it a grant.")
     return EXIT_OK
 
@@ -223,14 +224,30 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Everything printed goes through SafeText: file and server text can't send the terminal control sequences.
+    (`opp agent mcp` writes JSON-RPC to the stdout it captured at import, which this doesn't wrap.)"""
+    stdout, stderr = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = SafeText(stdout), SafeText(stderr)
+    try:
+        return _main(argv)
+    finally:
+        sys.stdout, sys.stderr = stdout, stderr
+
+
+def _main(argv: Sequence[str] | None) -> int:
     args = parser().parse_args(argv)
     try:
         return args.run(args)
+    except SystemExit as stop:  # opp's own one-line refusals, printed here so they pass through SafeText
+        if isinstance(stop.code, str):
+            print(stop.code, file=sys.stderr)
+            return EXIT_ERROR
+        raise
     except _client.OppError as error:  # not signed in, expired, unsupported_platform (Windows), or refused by O++
-        print(f"opp: {error.code}: {error.message}", file=sys.stderr)
+        print(f"opp: {plain(error.code)}: {plain(error.message)}", file=sys.stderr)
         return EXIT_ERROR
     except _client.InputValidationError as error:  # nothing was sent
-        print(f"opp: invalid_request: {error}", file=sys.stderr)
+        print(f"opp: invalid_request: {plain(error)}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:  # Ctrl-C anywhere: no traceback
         print(file=sys.stderr)

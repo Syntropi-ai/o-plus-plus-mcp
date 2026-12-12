@@ -29,6 +29,7 @@ from typing import Callable, TextIO
 
 from ._client import InputValidationError, OppError, OppTools, check_arguments
 from .apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK
+from .display import plain
 from .plan import APPROVALS, OwnerOnly, Sessions, build_plan, context
 from .setup_file import Setup
 
@@ -45,7 +46,8 @@ def owner_identity(owner: OppTools) -> str:
     if me is None:
         return "unknown"
     return " ".join(part for part in (repr(me.get("name")) if me.get("name") else "",
-                                      f"<{me.get('email')}>" if me.get("email") else "") if part) or me["human_owner_id"]
+                                      f"<{plain(me.get('email'))}>" if me.get("email") else "") if part) \
+        or plain(me["human_owner_id"])
 
 
 def approve(setup: Setup, sessions: Sessions, server: str, ask: Callable[[str], str] = input,
@@ -110,7 +112,7 @@ def approve(setup: Setup, sessions: Sessions, server: str, ask: Callable[[str], 
                 print("    x refused by O++: this hosted continuation's current Task is still running; stop that "
                       "Task first, then run opp approve again", file=out)
             else:
-                print(f"    x refused by O++: {error.code}: {error.message}", file=out)
+                print(f"    x refused by O++: {plain(error.code)}: {plain(error.message)}", file=out)
             continue
         print("    approved and sent", file=out)
     if not plan.approvals and not failed:

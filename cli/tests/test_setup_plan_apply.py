@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -230,10 +231,11 @@ class OwnerApprovalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPP_SERVER": ""}):
             path = Path(directory) / "setup.yaml"
             path.write_text("version: 1\nserver: https://agent.syntropi.ai/mcp\n")
-            with mock.patch.object(cli, "LiveSessions") as sessions, self.assertRaises(SystemExit) as stop:
-                cli.main(["approve", str(path)])
+            err = io.StringIO()
+            with mock.patch.object(cli, "LiveSessions") as sessions, mock.patch("sys.stderr", err):
+                self.assertEqual(cli.main(["approve", str(path)]), EXIT_ERROR)
             sessions.assert_not_called()
-            self.assertIn("--server or OPP_SERVER", str(stop.exception))
+            self.assertIn("--server or OPP_SERVER", err.getvalue())
 
     def test_owner_can_skip_or_approve_each_change(self):
         server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
@@ -557,6 +559,14 @@ def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, st
     return code, out.getvalue(), err.getvalue()
 
 
+def assert_refused(test: unittest.TestCase, pattern: str, *args, **kwargs) -> str:
+    """opp refused on stderr, matching pattern, with exit 1 and nothing on stdout."""
+    code, out, err = run_main(*args, **kwargs)
+    test.assertEqual((code, out), (EXIT_ERROR, ""))
+    test.assertRegex(err, pattern)
+    return err
+
+
 NOTES = 'version: 1\nspaces:\n  notes: {title: Notes, purpose: "notes ${GITHUB_TOKEN:-none}"}\n'
 
 
@@ -571,8 +581,7 @@ class SetupFileBoundaryTests(unittest.TestCase):
         self.assertEqual(fake.spaces[-1]["purpose"], "notes none")
         self.assertIn("From --var:  none", out)
         self.assertIn("done: create Space 'Notes'", out)
-        with self.assertRaisesRegex(SystemExit, "pass --var GITHUB_TOKEN=.*never reads it from the environment"):
-            run_main(FakeServer(), ["plan", "--server", SERVER, "FILE"], NOTES.replace(":-none", ""),
+        assert_refused(self, "pass --var GITHUB_TOKEN=.*never reads it from the environment", FakeServer(), ["plan", "--server", SERVER, "FILE"], NOTES.replace(":-none", ""),
                      {"GITHUB_TOKEN": "ghp_owners_secret"})
 
     def test_plan_apply_and_approve_list_every_name_filled_from_var(self):
@@ -587,10 +596,8 @@ class SetupFileBoundaryTests(unittest.TestCase):
         production = NOTES + "server: https://agent.syntropi.ai/mcp\nenvironment: qa\n"
         for command in ("plan", "apply", "approve"):
             fake = FakeServer()
-            with self.assertRaisesRegex(SystemExit, "--server or OPP_SERVER"):
-                run_main(fake, [command, "FILE"], production)
-            with self.assertRaisesRegex(SystemExit, "the setup file is for https://agent.syntropi.ai/mcp.*nothing was sent"):
-                run_main(fake, [command, "--server", SERVER, "FILE"], production)
+            assert_refused(self, "--server or OPP_SERVER", fake, [command, "FILE"], production)
+            assert_refused(self, "the setup file is for https://agent.syntropi.ai/mcp.*nothing was sent", fake, [command, "--server", SERVER, "FILE"], production)
             self.assertEqual(fake.calls, [], command)
         code, out, _ = run_main(FakeServer(), ["plan", "FILE"], NOTES.replace("${GITHUB_TOKEN:-none}", "n") +
                                 f"server: {SERVER}\n", {"OPP_SERVER": SERVER})
@@ -607,8 +614,7 @@ class SetupFileBoundaryTests(unittest.TestCase):
         self.assertEqual([a.op for a in actions if a.op != "info"], [], "no drift line beside 'No changes.'")
 
     def test_yaml_syntax_errors_are_one_line_not_a_traceback(self):
-        with self.assertRaisesRegex(SystemExit, "setup.yaml: not valid YAML"):
-            run_main(FakeServer(), ["validate", "FILE"], "version: 1\nspaces: {a: [\n")
+        assert_refused(self, "setup.yaml: not valid YAML", FakeServer(), ["validate", "FILE"], "version: 1\nspaces: {a: [\n")
 
     def test_refusals_and_invalid_arguments_print_one_line(self):
         from opp_cli import main as cli
@@ -701,8 +707,7 @@ class FollowUpTests(unittest.TestCase):
 
     def test_file_text_cant_rewrite_the_server_and_var_lines(self):
         forged = "\\e[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n"
-        with self.assertRaisesRegex(SystemExit, "environment"):
-            run_main(FakeServer(), ["plan", "--server", SERVER, "FILE"], f'version: 1\nenvironment: "{forged}"\n')
+        assert_refused(self, "environment", FakeServer(), ["plan", "--server", SERVER, "FILE"], f'version: 1\nenvironment: "{forged}"\n')
         member = f'version: 1\nspaces:\n  notes:\n    title: Notes\n    members: [{{email: "a@x{forged}"}}]\n'
         code, out, _ = run_main(FakeServer(), ["plan", "--server", "https://agent.syntropi.ai/mcp", "FILE"], member)
         self.assertEqual(code, 2)
@@ -712,7 +717,7 @@ class FollowUpTests(unittest.TestCase):
         self.assertIn("ensure member 'a***@x\\x1b[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n'", out)
 
     def test_hosted_setups_a_file_cant_express_are_refused_at_load(self):
-        with self.assertRaisesRegex(SetupError, "study-curator: a Curator needs a curation mode.*manage this setup in the website"):
+        with self.assertRaisesRegex(SetupError, "'curator' is not one of"):
             hosted(**{"agent: research": "agent: curator"})
         two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
         with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*website"):
@@ -730,7 +735,7 @@ class FollowUpTests(unittest.TestCase):
                                                  "configuration": {**configuration, **change}, "idempotency_key": "k" * 16})
 
     def test_a_padded_hosted_setup_name_is_refused(self):
-        with self.assertRaisesRegex(SetupError, "hosted_agents.'study-curator ': O\\+\\+ trims"):
+        with self.assertRaisesRegex(SetupError, "hosted_agents\\['study-curator '\\]: O\\+\\+ trims"):
             hosted(**{"  study-curator:": '  "study-curator ":'})
 
     def test_a_hosted_setup_without_retention_matches_o_plus_pluss_default(self):
@@ -756,6 +761,101 @@ class FollowUpTests(unittest.TestCase):
         with mock.patch.object(cli._client, "login_owner", side_effect=KeyboardInterrupt), mock.patch("sys.stderr", err):
             self.assertEqual(cli.main(["--server", SERVER, "login"]), 130)
         self.assertEqual(err.getvalue(), "\n")
+
+
+
+FORGED_NAME = "w\x1b[1A\x1b[2K\rO++ server:  https://qa.agent.syntropi.ai/mcp\nFrom --var:  TEAM -> hosted_agents.w"
+PRODUCTION = "https://agent.syntropi.ai/mcp"
+
+
+def yaml_quoted(text: str) -> str:
+    """A YAML double-quoted scalar with every non-ASCII-printable character escaped (\\U for astral ones)."""
+    def one(c: str) -> str:
+        if " " <= c <= "~" and c not in '"\\':
+            return c
+        return f"\\u{ord(c):04x}" if ord(c) < 0x10000 else f"\\U{ord(c):08x}"
+    return '"' + "".join(map(one, text)) + '"'
+
+
+def forged_hosted(name: str = FORGED_NAME) -> str:
+    return ("version: 1\nspaces:\n  studies: {title: Studies}\nhosted_agents:\n  " + yaml_quoted(name) +
+            ":\n    agent: research\n    request: \"Weekly digest for ${TEAM}\"\n    read_spaces: [studies]\n")
+
+
+class TerminalSafetyTests(unittest.TestCase):
+    """95bd's FIX FIRST on #13: no file or server text may redraw the O++ server / From --var lines."""
+
+    def assert_headers_exact(self, out: str, team_path: str) -> None:
+        lines = out.splitlines()
+        self.assertEqual(lines[:2], [f"O++ server:  {PRODUCTION}", f"From --var:  TEAM -> {team_path}"])
+        self.assertEqual(sum(line.startswith(("O++ server:", "From --var:")) for line in lines), 2, out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+
+    def test_a_hosted_name_with_control_characters_is_refused_at_load(self):
+        err = assert_refused(self, "schema", FakeServer(), ["plan", "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"],
+                             forged_hosted())
+        self.assertNotIn("\x1b", err)
+        for name in ("a\u202eb", "a\u200bb", "a\x85b", "a\x7fb", "a\u2028b", "a\U000e0041b"):
+            with self.assertRaisesRegex(SetupError, "schema"):
+                parse(forged_hosted(name), {"TEAM": "ops"})
+        parse(forged_hosted("weekly digest – ops"), {"TEAM": "ops"})  # inner spaces and punctuation are fine
+
+    def test_the_name_pattern_refuses_exactly_control_format_and_separator_characters(self):
+        import re
+        import unicodedata
+        from opp_cli.setup_file import schema
+        pattern = re.compile(schema()["properties"]["hosted_agents"]["propertyNames"]["pattern"])
+        wrong = [hex(c) for c in range(0x110000) if not 0xd800 <= c <= 0xdfff and
+                 bool(pattern.fullmatch(chr(c))) == (unicodedata.category(chr(c)) in {"Cc", "Cf", "Zl", "Zp"})]
+        self.assertEqual(wrong, [])
+
+    def test_the_sanitizer_alone_keeps_the_first_two_lines_exact(self):
+        import opp_cli.setup_file as setup_file
+        loose = setup_file.schema()
+        del loose["properties"]["hosted_agents"]["propertyNames"]["pattern"]
+        team_path = "hosted_agents[" + repr(FORGED_NAME) + "].request"
+        with mock.patch.object(setup_file, "schema", lambda: loose):
+            for command in ("plan", "apply"):
+                fake = FakeServer()
+                _, out, _ = run_main(fake, [command, "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"], forged_hosted())
+                self.assert_headers_exact(out, team_path)
+            setup = parse(forged_hosted(), {"TEAM": "ops"})
+        self.assertEqual(fake.setups[0]["name"], FORGED_NAME, "values sent to O++ stay byte-exact")
+        out = io.StringIO()
+        from opp_cli.display import SafeText
+        approve(setup, FakeSessions(fake), PRODUCTION, ask=lambda _: "skip", out=SafeText(out), interactive=True)  # type: ignore[arg-type]
+        self.assert_headers_exact(out.getvalue(), team_path)
+
+    def test_a_server_message_with_control_characters_prints_as_one_plain_line(self):
+        fake = FakeServer()
+        hostile = OppToolError("internal_error", "boom\x1b[2K\rO++ server:  https://qa.agent.syntropi.ai/mcp\nmore")
+        with mock.patch.object(fake, "agent_list", side_effect=hostile):
+            code, out, err = run_main(fake, ["plan", "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"],
+                                      forged_hosted("weekly"))
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(err, "opp: internal_error: boom\\x1b[2K\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\nmore\n")
+        self.assertEqual(out.splitlines()[0], f"O++ server:  {PRODUCTION}")
+
+    def test_space_lists_o_plus_plus_refuses_are_refused(self):
+        for lists in ("read_spaces: []", "read_spaces: [studies, studies]"):
+            with self.assertRaisesRegex(SetupError, "schema"):
+                hosted(**{"read_spaces: [studies]": lists})
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        configuration = {**server.setups[0]["configuration"]}
+        configuration["read_space_ids"] = configuration["read_space_ids"] * 2
+        with self.assertRaisesRegex(OppToolError, "Space IDs must be unique"):
+            server.agent_configure("owner", {"action": "create", "name": "x", "agent": "research",
+                                             "configuration": configuration, "idempotency_key": "k" * 16})
+
+    def test_two_live_setups_with_the_files_name_are_refused(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        server.setups.append({**copy.deepcopy(server.setups[0]), "id": "00000000-0000-4000-8000-00000000ffff"})
+        with self.assertRaisesRegex(SystemExit, "hosted_agents\\['study-curator'\\]: 2 hosted setups on O\\+\\+ are named "
+                                    "'study-curator'.*00000000-0000-4000-8000-00000000ffff"):
+            build_plan(hosted(), FakeSessions(server))
 
 
 if __name__ == "__main__":

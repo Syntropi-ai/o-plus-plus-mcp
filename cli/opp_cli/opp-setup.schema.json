@@ -29,9 +29,13 @@
       "additionalProperties": { "$ref": "#/$defs/linkedAgent" }
     },
     "hosted_agents": {
-      "description": "O++ internal agent setups (Curator, Support, Research, Orchestrator), keyed by setup name.",
+      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; manage them in the website.",
       "type": "object",
-      "propertyNames": { "type": "string", "minLength": 1, "maxLength": 100 },
+      "propertyNames": {
+        "description": "No control, format (bidi, zero-width) or line-separator characters (Unicode Cc, Cf, Zl, Zp), so a name can't redraw the terminal.",
+        "type": "string", "minLength": 1, "maxLength": 100,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f­؀-؅؜۝܏࢐-࢑࣢᠎​-‏ -‮⁠-⁤⁦-⁯﻿￹-￻\\U000110bd\\U000110cd\\U00013430-\\U0001343f\\U0001bca0-\\U0001bca3\\U0001d173-\\U0001d17a\\U000e0001\\U000e0020-\\U000e007f]+$"
+      },
       "additionalProperties": { "$ref": "#/$defs/hostedAgent" }
     }
   },
@@ -132,15 +136,15 @@
       "additionalProperties": false,
       "required": ["agent", "request", "read_spaces"],
       "properties": {
-        "agent": { "enum": ["curator", "support", "research", "orchestrator"] },
+        "agent": { "enum": ["support", "research", "orchestrator"] },
         "request": { "type": "string", "minLength": 1, "maxLength": 32000 },
-        "read_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
-        "write_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
+        "read_spaces": { "type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" } },
+        "write_spaces": { "type": "array", "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" } },
         "destination_space": { "$ref": "#/$defs/key" },
         "retention": { "enum": ["session", "findings", "delete"] },
         "post_spaces": {
           "description": "Private Spaces the agent may post discussion replies in.",
-          "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" }
+          "type": "array", "maxItems": 25, "uniqueItems": true, "items": { "$ref": "#/$defs/key" }
         },
         "timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
         "continuation": {

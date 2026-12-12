@@ -18,6 +18,7 @@ from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from ._client import OppAuthError, OppTools
+from .display import plain
 from .setup_file import Setup
 
 # Dependency order. Apply runs phases in this order; within a phase, file order.
@@ -182,7 +183,15 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
     pricing: dict[str, Any] = {}
     if setup.hosted_agents:
         listing = owner.agent_list()
-        setups = {s["name"]: dict(s) for s in listing.get("setups", [])}
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for live_setup in listing.get("setups", []):
+            by_name.setdefault(live_setup["name"], []).append(dict(live_setup))
+        for name in setup.hosted_agents:
+            if len(by_name.get(name, [])) > 1:
+                raise SystemExit(f"hosted_agents[{name!r}]: {len(by_name[name])} hosted setups on O++ are named {name!r} "
+                                 f"({', '.join(repr(s['id']) for s in by_name[name])}); delete or rename the extras so "
+                                 "the name identifies one setup")
+        setups = {name: copies[0] for name, copies in by_name.items()}
         pricing = dict(listing["pricing"])
 
     registrations: dict[str, str | None] = {}
@@ -311,7 +320,7 @@ def _stored_discussion(discussion: dict[str, Any] | None) -> dict[str, Any] | No
     return full if any(full.values()) else None
 
 
-def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str, Any]:
+def stored_configuration(configuration: dict[str, Any]) -> dict[str, Any]:
     """The whole configuration as O++ stores it (normalizePrivateAgentConfiguration): defaults filled, destination
     inferred. An update replaces the whole configuration, so every field is compared, including ones the file can't set."""
     stored = {
@@ -320,21 +329,20 @@ def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str,
         "write_space_ids": list(configuration.get("write_space_ids") or []),
         "destination_space_id": configuration.get("destination_space_id"),
         "retention": configuration.get("retention") or "delete",
-        "curator": configuration.get("curator"),
         "public_research_queries": list(configuration.get("public_research_queries") or []),
         "cross_space_disclosure": list(configuration.get("cross_space_disclosure") or []),
         "discussion": _stored_discussion(configuration.get("discussion")),
         "timeout_seconds": configuration.get("timeout_seconds", 900),
     }
-    if (stored["destination_space_id"] is None and (agent == "curator" or stored["retention"] != "delete")
+    if (stored["destination_space_id"] is None and stored["retention"] != "delete"
             and len(stored["write_space_ids"]) == 1):
         stored["destination_space_id"] = stored["write_space_ids"][0]
     return stored
 
 
-def configuration_changes(agent: str, desired: dict[str, Any], current: dict[str, Any]) -> list[str]:
+def configuration_changes(desired: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """One live -> new line per field that differs; empty when the stored configurations are equal."""
-    wanted, live = stored_configuration(agent, desired), stored_configuration(agent, current)
+    wanted, live = stored_configuration(desired), stored_configuration(current)
     return [change_line(name, live[name], wanted[name]) for name in wanted if live[name] != wanted[name]]
 
 
@@ -361,7 +369,7 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                                            f"hosted setup {name!r} is a {current.get('agent')} setup; the file says "
                                            f"{declared['agent']}. Delete it or use a new name"))
                 continue
-            changes = configuration_changes(declared["agent"], desired_now, current.get("configuration") or {})
+            changes = configuration_changes(desired_now, current.get("configuration") or {})
             if changes:
                 live_subscription = current.get("subscription") or {}
                 effect = ("O++ turns its enabled continuation off and cancels its running Task, if any, until the owner "
@@ -584,8 +592,8 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    names = "; ".join(f"{name} -> {', '.join(paths)}" for name, paths in setup.variables.items()) or "none"
-    return f"O++ server:  {server}\nFrom --var:  {names}"
+    names = "; ".join(f"{name} -> {', '.join(map(plain, paths))}" for name, paths in setup.variables.items()) or "none"
+    return f"O++ server:  {plain(server)}\nFrom --var:  {names}"
 
 
 def render(plan: Plan) -> str:

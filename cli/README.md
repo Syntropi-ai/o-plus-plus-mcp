@@ -80,12 +80,20 @@ it under their own sign-in, so:
 - O++ trims leading and trailing whitespace from a request and a purpose, so
   opp does too (a YAML `|` block's last newline is not a change). A padded title,
   hosted setup name or rate card is refused, because it would never match.
-- `environment` is a plain key (`qa`), and file text is printed quoted, so it
-  can't redraw the server lines with terminal escapes.
-- A hosted setup needs settings a file can't hold when it is a Curator (a
-  curation mode) or writes or posts in a Space other than the one it reads
-  (cross-Space disclosure consent). opp refuses those entries: manage them in
-  the website.
+- Nothing a file or a server reply says can redraw your terminal. Everything
+  opp prints shows control, format (bidi, zero-width) and line-separator
+  characters as escapes such as `\x1b`. Values inside a line, such as a hosted
+  setup name in `From --var:`, also show newlines that way, so the first two
+  lines are always the real ones. `environment` is a plain key (`qa`), and
+  hosted setup names can't contain those characters. What opp sends to O++ is
+  never changed.
+- A Curator isn't in the schema: it needs a curation mode a file can't hold.
+  A hosted setup that writes or posts in a Space other than the one it reads
+  needs cross-Space disclosure consent, which a file can't hold either, so opp
+  refuses it. Manage either kind in the website.
+- A hosted setup's `read_spaces` needs at least one Space, and none of its
+  Space lists may repeat one, as O++ requires. If O++ has two or more setups
+  with the file's name, opp stops and names them, as it does for Spaces.
 
 **Deleting lines stops nothing for grants, continuations or members.** apply
 and approve change only what the file mentions. To stop spending, keep the entry

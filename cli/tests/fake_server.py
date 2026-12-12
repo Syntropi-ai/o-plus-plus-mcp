@@ -47,6 +47,9 @@ def refuse(message: str) -> OppToolError:
 
 def check_binding(agent: str, c: dict[str, Any]) -> None:
     """The checks of O++'s validatePrivateAgentTaskBinding that a setup file can reach."""
+    for ids in (c["read_space_ids"], c["write_space_ids"], (c.get("discussion") or {}).get("private_post_space_ids", [])):
+        if len(ids) != len(set(ids)):
+            raise refuse("Space IDs must be unique.")
     reads, writes = set(c["read_space_ids"]), set(c["write_space_ids"])
     posts = set((c.get("discussion") or {}).get("private_post_space_ids", []))
     if not reads:

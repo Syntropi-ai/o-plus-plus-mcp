@@ -149,12 +149,12 @@ class EventRunner:
     """
 
     def __init__(self, name: str, transport: ToolTransport, command: str, events: list[str], cursor_path: Path,
-                 out: TextIO = sys.stderr, run: Callable[..., Any] = subprocess.run,
+                 out: TextIO | None = None, run: Callable[..., Any] = subprocess.run,
                  clock: Callable[[], float] = time.time, stop_on_error: bool = False, skip_failed: bool = False,
                  sleep: Callable[[float], None] = time.sleep):
         # O++ refuses a repeated name in one pull, so each is kept once, in order.
         self.name, self.transport, self.command, self.events = name, transport, command, list(dict.fromkeys(events))
-        self.cursor_path, self.out, self.run, self.clock, self.sleep = cursor_path, out, run, clock, sleep
+        self.cursor_path, self.out, self.run, self.clock, self.sleep = cursor_path, out or sys.stderr, run, clock, sleep
         self.stop_on_error, self.skip_failed = stop_on_error, skip_failed
         self.renew_at: dict[str, float] = {}
 
