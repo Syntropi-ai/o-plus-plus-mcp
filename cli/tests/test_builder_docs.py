@@ -2,8 +2,7 @@
 
 Each ```sh block that runs opp starts with `# as: agent`, `# as: person` or
 `# as: owner`, and its commands run with only that role's sign-ins:
-- **agent:** its own agent sign-ins, no owner sign-in, and no terminal (stdin
-  gives EOF);
+- **agent:** its own agent sign-ins, no owner sign-in, and no terminal;
 - **person:** an interactive terminal, as the agent's OS user (types the claim
   code);
 - **owner:** the owner's sign-in only; no agent is signed in under the owner's
@@ -174,6 +173,7 @@ class DocumentedCommandsRun(unittest.TestCase):
                                   lambda auth, login_hint=None: {"verification_uri": "https://claim.example/x"}), \
                 mock.patch.object(AgentCredentialAuth, "complete_claim", complete_claim), \
                 mock.patch("builtins.input", terminal_input), \
+                mock.patch.object(cli, "_has_terminal", lambda: role == "person"), \
                 mock.patch.object(cli._client, "agent_transport", agent_transport), \
                 mock.patch.object(agent_module, "EventRunner", RecordingRunner), \
                 mock.patch.object(agent_module, "serve_stdio", serve_scripted_stdio), \
@@ -213,10 +213,15 @@ class DocumentedCommandsRun(unittest.TestCase):
         self.assertEqual(ran, expected, "\n\n".join(f"[{r}] opp {shlex.join(a)} -> {c}\n{o}" for r, a, c, o in results))
 
     def assert_owner_side_left_only_follows(self, output: str) -> None:
-        unresolved = [line.strip() for line in output.splitlines() if line.strip().startswith(("- ", "x "))]
-        self.assertTrue(unresolved)
-        for line in unresolved:
-            self.assertIn("has no working sign-in here, so its follows can't be resolved", line)
+        """Nothing unresolved or in conflict; each agent's follows are left to it, with the command it runs."""
+        self.assertEqual([line for line in output.splitlines() if line.strip().startswith(("- ", "x "))], [])
+        for name in ("kit", "study-agent"):
+            self.assertIn(f"follows left for the agent: {name!r} isn't signed in here, so it runs "
+                          f"`opp apply --as-agent {name} <setup file>`", output)
+
+    def assert_agents_set_their_own_follows(self) -> None:
+        self.assertEqual(len(self.fake.follows["kit"]), 1, "kit set its own follow")
+        self.assertEqual(len(self.fake.follows["study-agent"]), 1, "study-agent set its own follow")
 
     def test_builder_guide_commands_run_in_order_as_their_role(self) -> None:
         results = self.run_documented(BUILDER)
@@ -225,10 +230,11 @@ class DocumentedCommandsRun(unittest.TestCase):
             ("person", "agent login", 0), ("person", "agent login", 0),
             ("owner", "login", 0),
             ("agent", "validate", 0),
-            ("owner", "plan", 1),  # changes, plus each agent's follows: not signed in under the owner's user
-            ("owner", "apply", 1),
+            ("owner", "plan", 2),  # changes; each agent's follows are left to it, which isn't a failure
+            ("owner", "apply", 3),  # the grant waits for approve
             ("owner", "approve", 0),
-            ("agent", "<python follows>", 0),
+            ("agent", "apply", 0), ("agent", "apply", 0),  # --as-agent kit, then study-agent
+            ("agent", "<python follows>", 0),  # the from-code route: the follow is already set
             ("agent", "agent run", 0),
             ("agent", "agent run", FAILING_COMMAND_STATUS),  # --once --stop-on-error: the command's status
             ("agent", "agent run", 0),  # --once --skip-failed: exits 0 though the command failed
@@ -237,7 +243,7 @@ class DocumentedCommandsRun(unittest.TestCase):
         apply_output = next(output for role, argv, _, output in results if argv[0] == "apply")
         self.assert_owner_side_left_only_follows(apply_output)
         self.assertIn("NOT sent", apply_output, "apply leaves the grant to the owner")
-        self.assertEqual(len(self.fake.follows["kit"]), 1, "the agent set its own follow")
+        self.assert_agents_set_their_own_follows()
         self.assertIn("./handle-wake.sh", self.handled)
         self.assertEqual([reply["id"] for reply in self.mcp_replies], [1, 2])
         self.assertEqual(len(self.mcp_replies[1]["result"]["tools"]), len(TOOLS))
@@ -249,10 +255,11 @@ class DocumentedCommandsRun(unittest.TestCase):
             ("agent", "validate", 0),
             ("person", "agent login", 0), ("person", "agent login", 0),
             ("owner", "login", 0),
-            ("owner", "plan", 1),
-            ("owner", "apply", 1),
+            ("owner", "plan", 2),
+            ("owner", "apply", 3),
             ("owner", "approve", 0),
-            ("owner", "plan", 1),
+            ("owner", "plan", 0),
+            ("agent", "apply", 0), ("agent", "apply", 0),
             ("agent", "<python follows>", 0),
             ("agent", "agent run", 0),
             ("agent", "agent mcp", 0),
@@ -260,7 +267,7 @@ class DocumentedCommandsRun(unittest.TestCase):
         final_plan = [output for role, argv, _, output in results if argv[0] == "plan"][-1]
         self.assert_owner_side_left_only_follows(final_plan)
         self.assertNotIn("! ", final_plan, "the owner approved the grant")
-        self.assertEqual(len(self.fake.follows["kit"]), 1, "the agent set its own follow")
+        self.assert_agents_set_their_own_follows()
 
     def test_agent_cannot_run_the_owner_steps(self) -> None:
         """What the docs tell agents not to do: plan, apply or approve without the owner, or log in with no terminal."""

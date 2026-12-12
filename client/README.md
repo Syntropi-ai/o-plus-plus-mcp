@@ -12,7 +12,7 @@ nothing per tool is written by hand.
   the committed files differ from the generator output (run in CI).
 
 The current snapshot is QA's anonymous `tools/list` after Train 94
-(o_plus_plus #579, Space Events as tools), fetched 2026-12-12 05:44Z.
+(o_plus_plus #580, 7839c2e8, Space Events as tools), fetched 2026-12-12 05:44Z.
 
 Regenerate after every server release:
 
