@@ -474,13 +474,15 @@ describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)"
       await assert.rejects(device().token(), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_not_saved"
         && e.message.includes(device().store.file));
       assert.equal(await device().token(), "access-1"); // still unsaved, but used from memory
+      await assert.rejects(device().token({ forceRefresh: true })); // a second rotation while the disk still refuses
+      assert.equal(await device().token(), "access-2");
     } finally {
       CredentialStore.prototype.write = write;
     }
     assert.equal((await device().store.read())?.refresh_token, "refresh-0");
-    assert.equal(await device().token(), "access-1"); // the save is retried and now succeeds
-    assert.equal((await device().store.read())?.refresh_token, "refresh-1");
-    assert.equal(refreshes(), 1);
+    assert.equal(await device().token(), "access-2"); // the save is retried and now succeeds
+    assert.equal((await device().store.read())?.refresh_token, "refresh-2");
+    assert.equal(refreshes(), 2);
   });
 
   it("an agent adopts an assertion another process rotated instead of failing", async () => {

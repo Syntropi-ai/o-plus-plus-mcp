@@ -318,11 +318,14 @@ class AuthTests(Base):
             self.assertEqual(ctx.exception.code, "credentials_not_saved")
             self.assertIn(str(auth.store.path), ctx.exception.message)
             self.assertEqual(auth.token(), "access-1")  # still unsaved, but used from memory
+            with self.assertRaises(OppAuthError):  # a second rotation while the disk still refuses
+                auth.token(force_refresh=True)
+            self.assertEqual(auth.token(), "access-2")
         self.assertEqual(saved(auth.store)["refresh_token"], "refresh-0")
-        self.assertEqual(auth.token(), "access-1")  # the save is retried and now succeeds
-        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-1")
+        self.assertEqual(auth.token(), "access-2")  # the save is retried and now succeeds
+        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-2")
         refreshes = [r for r in self.state.token_requests if r["grant_type"] == "refresh_token"]
-        self.assertEqual(len(refreshes), 1)
+        self.assertEqual(len(refreshes), 2)
 
     def test_not_signed_in(self) -> None:
         with self.assertRaises(OppAuthError) as ctx:

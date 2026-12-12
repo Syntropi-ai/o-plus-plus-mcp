@@ -433,7 +433,9 @@ class DeviceCodeAuth(AuthProvider):
                 try:
                     self.store.write(record)
                 except OSError as exc:  # the server already rotated the token: losing this record signs us out
-                    _UNSAVED[self.store.path] = (refresh_token, record)
+                    # Keep the token the file still holds, even across several unsaved rotations.
+                    earlier = _UNSAVED.get(self.store.path)
+                    _UNSAVED[self.store.path] = (earlier[0] if earlier else refresh_token, record)
                     raise OppAuthError(
                         "credentials_not_saved",
                         f"The sign-in was renewed but could not be saved to {self.store.path} "

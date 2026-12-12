@@ -486,7 +486,8 @@ export class DeviceCodeAuth implements AuthProvider {
       try {
         await this.store.write(record);
       } catch (error: any) { // the server already rotated the token: losing this record signs us out
-        unsaved.set(this.store.file, { replaced: refreshToken, record });
+        // Keep the token the file still holds, even across several unsaved rotations.
+        unsaved.set(this.store.file, { replaced: unsaved.get(this.store.file)?.replaced ?? refreshToken, record });
         throw new OppAuthError("credentials_not_saved", `The sign-in was renewed but could not be saved to ${this.store.file} `
           + `(${error?.code ?? error}). This process keeps using it and retries the save on each call; if it exits first, sign in again.`);
       }
