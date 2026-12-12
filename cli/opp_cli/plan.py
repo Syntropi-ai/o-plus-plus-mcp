@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import secrets
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from ._client import OppAuthError, OppTools
-from .display import fit, plain
+from .display import plain
 from .setup_file import Setup
 
 # Dependency order. Apply runs phases in this order; within a phase, file order.
@@ -66,8 +65,9 @@ class Action:
     record: Callable[[Ids, dict[str, Any]], None] | None = None
     # live -> new lines: an update's changed fields, or an owner approval's heading then its terms
     lines: list[str] = field(default_factory=list)
-    # For a create O++ may refuse because a setup made with its key was deleted: the same create with a fresh key.
-    rebuild_after_delete: Callable[[Ids], dict[str, Any]] | None = None
+    # For a create O++ may refuse because a setup made with its key was deleted: the same create with the key of
+    # generation n (1, 2, ...). Deterministic, so overlapping applies send the same key and O++ replays one setup.
+    rebuild_after_delete: Callable[[Ids, int], dict[str, Any]] | None = None
     waits_for_apply: bool = False  # an owner approval for a setup whose configuration apply hasn't sent yet
     # For an owner approval: True while the live state still equals what the owner was shown.
     recheck: Callable[[OppTools], bool] | None = None
@@ -160,10 +160,11 @@ class LiveState:
     pricing: dict[str, Any] = field(default_factory=dict)  # agent_list's live pricing, read when hosted setups exist
 
 
-def read_state(setup: Setup, sessions: Sessions) -> LiveState:
-    owner = sessions.owner()
+def _read_spaces(setup: Setup, tools: OppTools
+                 ) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """The file's Spaces (by exact title) and channels as these tools see them: the owner's or an agent's own."""
     by_title: dict[str, list[dict[str, Any]]] = {}
-    for space in owner.iter_space_list(scope="private"):
+    for space in tools.iter_space_list(scope="private"):
         if not space.get("personal"):
             by_title.setdefault(space["title"], []).append(dict(space))
     spaces: dict[str, dict[str, Any]] = {}
@@ -177,10 +178,31 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
 
     channels: dict[tuple[str, str], dict[str, Any]] = {}
     for key, space in spaces.items():
-        live = {c["title"]: dict(c) for c in owner.iter_space_list_channels(space_id=space["space_id"])}
+        live = {c["title"]: dict(c) for c in tools.iter_space_list_channels(space_id=space["space_id"])}
         for channel_key, declared in setup.spaces[key].get("channels", {}).items():
             if declared["title"] in live:
                 channels[(key, channel_key)] = live[declared["title"]]
+    return spaces, channels
+
+
+def _read_agent(tools: OppTools, spaces: dict[str, dict[str, Any]], agent: dict[str, Any]
+                ) -> tuple[str | None, set[tuple[str, str | None]] | None]:
+    """An agent's registration and current follows, read with its own session; (None, None) if its sign-in failed."""
+    try:
+        registration = tools.space_get_actor().get("registration_id")
+    except OppAuthError:  # an expired sign-in can't vouch for the registration; treated as none
+        return None, None
+    current: set[tuple[str, str | None]] = set()
+    for space_id in {spaces[t["space"]]["space_id"] for t in agent.get("follows", []) if t["space"] in spaces}:
+        for row in tools.iter_space_list_follows(space_id=space_id):
+            if row.get("following") and row["level"] in ("space", "channel"):
+                current.add((row["space_id"], row.get("channel_id") if row["level"] == "channel" else None))
+    return registration, current
+
+
+def read_state(setup: Setup, sessions: Sessions) -> LiveState:
+    owner = sessions.owner()
+    spaces, channels = _read_spaces(setup, owner)
 
     setups: dict[str, dict[str, Any]] = {}
     pricing: dict[str, Any] = {}
@@ -201,20 +223,9 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
     follows: dict[str, set[tuple[str, str | None]]] = {}
     for name, agent in setup.agents.items():
         tools = sessions.agent(name)
-        if tools is None:
-            registrations[name] = None
-            continue
-        try:
-            registrations[name] = tools.space_get_actor().get("registration_id")
-        except OppAuthError:  # an expired sign-in can't vouch for the registration; treated as none
-            registrations[name] = None
-            continue
-        current: set[tuple[str, str | None]] = set()
-        for space_id in {spaces[t["space"]]["space_id"] for t in agent.get("follows", []) if t["space"] in spaces}:
-            for row in tools.iter_space_list_follows(space_id=space_id):
-                if row.get("following") and row["level"] in ("space", "channel"):
-                    current.add((row["space_id"], row.get("channel_id") if row["level"] == "channel" else None))
-        follows[name] = current
+        registrations[name], current = _read_agent(tools, spaces, agent) if tools is not None else (None, None)
+        if current is not None:
+            follows[name] = current
 
     grants: dict[str, dict[str, Any]] = {}
     if any("grant" in agent for agent in setup.agents.values()):
@@ -230,13 +241,58 @@ def build_plan(setup: Setup, sessions: Sessions) -> Plan:
     return diff(setup, read_state(setup, sessions))
 
 
+def build_agent_plan(setup: Setup, sessions: Sessions, name: str) -> Plan:
+    """An agent's own pass: only its follows, read and set with its own session. It never opens the owner's sign-in,
+    so the owner's and the agent's credentials don't have to share a config directory."""
+    agent = setup.agents.get(name)
+    if agent is None:
+        raise SystemExit(f"opp: the setup file has no agents.{plain(name)}")
+    tools = sessions.agent(name)
+    if tools is None:
+        raise SystemExit(f"opp: agent {name!r} is not signed in here; run `opp agent login {plain(name)}` as that agent")
+    spaces, channels = _read_spaces(setup, tools)
+    registration, current = _read_agent(tools, spaces, agent)
+    if current is None:
+        raise SystemExit(f"opp: agent {name!r}'s sign-in no longer works; run `opp agent login {plain(name)}` again")
+    live = LiveState(spaces, channels, {}, {}, {name: registration}, {name: current})
+    plan = Plan(setup)
+    _seed_ids(plan, live)
+    if _registration_conflict(plan, name, registration, agent.get("registration_id")):
+        return plan
+    ready = []
+    for target in agent.get("follows", []):
+        channel = target.get("channel")
+        missing = (target["space"] not in spaces or
+                   (channel not in (None, "general") and (target["space"], channel) not in channels))
+        if missing:
+            where = f"{target['space']}/{channel}" if channel else target["space"]
+            plan.actions.append(Action(FOLLOWS, f"follow:{name}:{where}", "blocked",
+                                       f"agent {name!r} can't see {where} on O++ yet; the owner runs opp apply first"))
+        else:
+            ready.append(target)
+    _diff_follows(plan, live, name, {**agent, "follows": ready})
+    return plan
+
+
+def _seed_ids(plan: Plan, live: LiveState) -> None:
+    for key, space in live.spaces.items():
+        plan.ids[f"space:{key}"] = space["space_id"]
+    for (space_key, channel_key), channel in live.channels.items():
+        plan.ids[f"channel:{space_key}:{channel_key}"] = channel["channel_id"]
+
+
+def _registration_conflict(plan: Plan, name: str, signed_in_as: str | None, declared: str | None) -> bool:
+    if signed_in_as is not None and declared is not None and signed_in_as != declared:
+        plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
+                                   f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
+                                   f"signed in as {plain(signed_in_as)}; fix the setup file"))
+        return True
+    return False
+
+
 def diff(setup: Setup, live: LiveState) -> Plan:
     plan = Plan(setup)
-    ids = plan.ids
-    for key, space in live.spaces.items():
-        ids[f"space:{key}"] = space["space_id"]
-    for (space_key, channel_key), channel in live.channels.items():
-        ids[f"channel:{space_key}:{channel_key}"] = channel["channel_id"]
+    _seed_ids(plan, live)
     _diff_spaces(plan, live)
     _diff_hosted(plan, live)
     _diff_agents(plan, live)
@@ -363,17 +419,17 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
                     "idempotency_key": idempotency_key(setup, f"hosted:{name}:create")},
-                rebuild_after_delete=lambda ids, name=name, declared=declared: {
+                rebuild_after_delete=lambda ids, generation, name=name, declared=declared: {
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
-                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{secrets.token_hex(8)}")},
+                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{generation}")},
                 record=lambda ids, result, name=name: ids.__setitem__(f"hosted:{name}", result["setup"])))
             reconfigured = True
         else:
             plan.ids[f"hosted:{name}"] = current
             if current.get("agent") != declared["agent"]:
                 plan.actions.append(Action(HOSTED, f"hosted:{name}", "conflict",
-                                           f"hosted setup {name!r} is a {current.get('agent')} setup; the file says "
+                                           f"hosted setup {name!r} is a {plain(current.get('agent'))} setup; the file says "
                                            f"{declared['agent']}. Delete it or use a new name"))
                 continue
             changes = configuration_changes(desired_now, current.get("configuration") or {})
@@ -418,7 +474,8 @@ def _live_continuation(current: dict[str, Any] | None, subscription: dict[str, A
         state = (f"disabled (reason {shown(subscription.get('disabled_reason'))}), "
                  f"{shown(subscription['committed_credits'])} Credits committed")
     return [f"  live continuation now: {state}",
-            f"  hosted {current['agent']} setup {current['name']!r}, id {current['id']}, live revision {current['revision']}"]
+            f"  hosted {plain(current['agent'])} setup {current['name']!r}, id {plain(current['id'])}, "
+            f"live revision {plain(current['revision'])}"]
 
 
 def _price_lines(pricing: dict[str, Any]) -> list[str]:
@@ -464,7 +521,7 @@ def _plan_enable(plan: Plan, live: LiveState, name: str, current: dict[str, Any]
     def build(ids: Ids) -> dict[str, Any]:
         live_setup = ids[f"hosted:{name}"]
         return {"action": "enable", "setup_id": live_setup["id"], "expected_revision": live_setup["revision"], **terms,
-                "idempotency_key": idempotency_key(plan.setup, f"{key}:enable:{live_setup['revision']}:"
+                "idempotency_key": idempotency_key(plan.setup, f"{key}:enable:{live_setup['id']}:{live_setup['revision']}:"
                                                                f"{json.dumps(terms, sort_keys=True)}")}
 
     plan.actions.append(Action(
@@ -480,7 +537,7 @@ def _plan_disable(plan: Plan, name: str, current: dict[str, Any], subscription: 
     def build(ids: Ids) -> dict[str, Any]:
         live_setup = ids[f"hosted:{name}"]
         return {"action": "disable", "setup_id": live_setup["id"], "expected_revision": live_setup["revision"],
-                "idempotency_key": idempotency_key(plan.setup, f"{key}:disable:{live_setup['revision']}")}
+                "idempotency_key": idempotency_key(plan.setup, f"{key}:disable:{live_setup['id']}:{live_setup['revision']}")}
 
     plan.actions.append(Action(APPROVALS, key, "approve", f"owner approval: disable hosted continuation for {name!r}",
                                tool="agent_configure", build=build,
@@ -492,16 +549,14 @@ def _diff_agents(plan: Plan, live: LiveState) -> None:
     for name, agent in plan.setup.agents.items():
         signed_in_as = live.registrations.get(name)
         declared = agent.get("registration_id")
-        if signed_in_as is not None and declared is not None and signed_in_as != declared:
-            plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
-                                       f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
-                                       f"signed in as {plain(signed_in_as)}; fix the setup file"))
+        if _registration_conflict(plan, name, signed_in_as, declared):
             continue
         if agent.get("follows"):
-            if signed_in_as is None:
-                plan.actions.append(Action(FOLLOWS, f"agent:{name}", "blocked",
-                                           f"agent {name!r} has no working sign-in here, so its follows can't be "
-                                           f"resolved; run `opp agent login {name}` as that agent, then run this again"))
+            if signed_in_as is None:  # the agent sets them itself, under its own sign-in
+                plan.actions.append(Action(FOLLOWS, f"agent:{name}", "info",
+                                           f"follows left for the agent: {name!r} isn't signed in here, so it runs "
+                                           f"`opp apply --as-agent {plain(name)} <setup file>` under its own sign-in, "
+                                           "with the same --var values"))
             else:
                 _diff_follows(plan, live, name, agent)
         for event in agent.get("events", []):
@@ -599,14 +654,14 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    # One line per name, cut to fit 80 columns, so a long path can't wrap into a second "O++ server:" row.
-    filled = [fit(f"From --var:  {name} -> {', '.join(map(plain, paths))}") for name, paths in setup.variables.items()]
+    # One line per (name, path), so every place a value lands is shown; the server is named again at the end.
+    filled = [f"From --var:  {name} -> {plain(path)}" for name, paths in setup.variables.items() for path in paths]
     return "\n".join([f"O++ server:  {plain(server)}", *(filled or ["From --var:  none"])])
 
 
-def render(plan: Plan) -> str:
+def render(plan: Plan, server: str | None = None) -> str:
     setup = plan.setup
-    lines = [f"opp plan: {setup.data.get('environment', 'setup')} (setup {setup.digest[:12]})"]
+    lines = [f"opp plan: {plain(setup.data.get('environment', 'setup'))} (setup {setup.digest[:12]})"]
     for action in plan.ordered():
         lines.append(f"  {_MARKS.get(action.op, '?')} {action.summary}")
         detail = action.lines[1:] if action.op == "approve" else action.lines  # an approval's first line is its heading
@@ -621,4 +676,6 @@ def render(plan: Plan) -> str:
     else:
         lines.append(f"{len(changes) - len(approvals)} change(s) to apply, {len(approvals)} for the owner to approve "
                      "with opp approve.")
+    if server is not None:  # named again where the owner reads the outcome, after any long body
+        lines[-1] += f" O++ server: {plain(server)}"
     return "\n".join(lines)

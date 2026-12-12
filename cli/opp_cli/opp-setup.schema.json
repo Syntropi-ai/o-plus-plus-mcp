@@ -29,21 +29,21 @@
       "additionalProperties": { "$ref": "#/$defs/linkedAgent" }
     },
     "hosted_agents": {
-      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; manage them in the website.",
+      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; set them up with agent_configure over your own MCP sign-in, with a curation mode.",
       "type": "object",
       "propertyNames": {
         "description": "No character that can move or reorder terminal text: C0 and C1 controls, DEL, and the bidi controls and line separators (U+061C, U+200E-U+200F, U+2028-U+202E, U+2066-U+2069). Joiners, tags and soft hyphens are allowed, as on O++.",
         "type": "string", "minLength": 1, "maxLength": 100,
-        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+$"
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])"
       },
       "additionalProperties": { "$ref": "#/$defs/hostedAgent" }
     }
   },
   "$defs": {
-    "key": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+    "key": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}(?![\\s\\S])" },
     "credits": {
       "description": "A Credit amount as a decimal string, up to 6 decimals.",
-      "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$", "maxLength": 24
+      "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?(?![\\s\\S])", "maxLength": 24
     },
     "space": {
       "type": "object",
@@ -90,7 +90,7 @@
       "required": ["space"],
       "properties": {
         "space": { "$ref": "#/$defs/key" },
-        "channel": { "description": "A channel key from this file, or general.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" }
+        "channel": { "description": "A channel key from this file, or general.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}(?![\\s\\S])" }
       }
     },
     "grant": {
@@ -110,7 +110,7 @@
       "properties": {
         "registration_id": {
           "description": "The agent's O++ registration, as `opp agent login <name>` prints it. Grants and revokes go to exactly this registration: the owner's `opp approve` never reads agent credentials, so this is how it knows which agent a grant is for. When the agent itself runs plan or apply, a different sign-in is a conflict.",
-          "type": "string", "maxLength": 256, "pattern": "^agent_reg_[A-Za-z0-9]+$"
+          "type": "string", "maxLength": 256, "pattern": "^agent_reg_[A-Za-z0-9]+(?![\\s\\S])"
         },
         "grant": { "$ref": "#/$defs/grant" },
         "follows": { "type": "array", "items": { "$ref": "#/$defs/target" } },
@@ -157,7 +157,7 @@
             "per_task_max_credits": { "$ref": "#/$defs/credits" },
             "total_commitment_max_credits": { "$ref": "#/$defs/credits" },
             "accepted_rate_card": { "type": "string", "minLength": 1, "maxLength": 512 },
-            "expires_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
+            "expires_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z(?![\\s\\S])" },
             "quiet_review_interval_seconds": { "type": "integer", "minimum": 60 }
           },
           "if": { "properties": { "enabled": { "const": true } } },

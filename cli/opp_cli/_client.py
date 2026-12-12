@@ -9,7 +9,8 @@ change, only this file changes.
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from typing import Any, Callable
 
 from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, DeviceCodeAuth, InputValidationError,
                         OppAuthError, OppError, OppToolError, OppTools, ToolTransport, Transport)
@@ -17,34 +18,15 @@ from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, 
 from . import __version__
 
 __all__ = ["PROTOCOL_VERSION", "InputValidationError", "OppAuthError", "OppError", "OppToolError", "OppTools", "ToolTransport", "Transport", "agent_transport",
-           "call_tool_raw", "check_arguments", "list_tools", "login_agent", "login_owner", "owner_transport", "server_host"]
+           "call_tool_raw", "check_arguments", "list_tools", "agent_status", "login_agent", "login_owner", "owner_transport", "server_host"]
 
-# TODO(o_plus_plus #579): call these through OppTools once #579 is live and in client/spec/tools-list.json.
-# SYN-300 contract (o_plus_plus #579, src/cloud/space-events-mcp.ts): Events as tools with pull delivery.
-# One owner for these names and argument shapes.
-EVENTS_SUBSCRIBE = "space_set_event_subscription"
-EVENTS_PULL = "space_pull_events"
-# 25 s is the server's maximum wait_ms for a pull (#579), so the CLI never asks for more.
+# Events go through the generated OppTools.space_set_event_subscription / space_pull_events (SYN-300), which
+# check arguments against the tool schema and mark both calls safe to retry.
+# 25 s is the server's maximum wait_ms for a pull, so the CLI never asks for more.
 EVENTS_PULL_WAIT_MS = 25_000
 # A held pull must not time out on the client first: wait_ms plus 10 s of headroom.
 EVENTS_PULL_CALL_TIMEOUT_SECONDS = EVENTS_PULL_WAIT_MS / 1000 + 10
 
-
-# Setting a subscription to the same state and pulling are both safe to repeat after an ambiguous failure.
-# This is a second retry rule beside the generated one, kept only until #579 is in client/spec/tools-list.json:
-# lead-c1's generator then retries a tool whose annotations say readOnlyHint or idempotentHint, which covers
-# both calls, and this constant goes with the TODO above.
-EVENTS_IDEMPOTENT = True
-
-
-def events_subscribe_arguments(name: str) -> dict[str, Any]:
-    """Subscribe (or renew) one event name with pull delivery."""
-    return {"name": name, "subscribed": True, "delivery": {"mode": "pull"}}
-
-
-def events_pull_arguments(names: list[str], cursor: str | None) -> dict[str, Any]:
-    """cursor null returns at once, reporting every active event as changed; then wait up to EVENTS_PULL_WAIT_MS."""
-    return {"names": list(names), "cursor": cursor, "wait_ms": 0 if cursor is None else EVENTS_PULL_WAIT_MS}
 
 
 def with_pull_timeout(transport: Transport) -> Transport:
@@ -72,9 +54,68 @@ def login_owner(server: str) -> None:
     DeviceCodeAuth(server, client_name="opp").login()
 
 
-def login_agent(server: str, name: str) -> dict[str, Any]:
-    """Register the agent if needed and have its person claim it; returns the client's status."""
-    return AgentCredentialAuth(server, agent_name=name).login()
+def agent_status(server: str, name: str) -> dict[str, Any]:
+    """The saved registration's status, read from disk only: nothing is sent."""
+    return AgentCredentialAuth(server, agent_name=name).status()
+
+
+def login_agent(server: str, name: str, *, replace: bool = False,
+                read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
+    """Register the agent if needed and have its person claim it; returns the client's status.
+    With replace, a saved registration is swapped for a new one only once that one is claimed (see _replace).
+    read_code reads the code from the claim page."""
+    auth = AgentCredentialAuth(server, agent_name=name)
+    leftover = _revoke_retired(_side(auth, "retired"))
+    if replace and leftover is not None:
+        raise OppAuthError("retired_not_revoked", f"An earlier --replace left {_side(auth, 'retired').store.path}, "
+                           f"whose registration could not be revoked ({leftover}); run --replace again to retry it.")
+    if replace and auth.has_credential():
+        return _replace(auth, read_code)
+    return auth.login(read_code=read_code)
+
+
+def _revoke_retired(retired: AgentCredentialAuth) -> str | None:
+    """Revoke a retired credential and delete it; None when there is none left. A failed revoke keeps the file
+    for the next run (an interrupted one, by Ctrl-C or kill, is simply still there)."""
+    if not retired.store.path.exists():
+        return None
+    if not (retired.store.read() or {}).get("revocation_endpoint"):
+        retired.store.path.unlink(missing_ok=True)  # nothing can revoke it, so keep no copy of the secret
+        return None
+    try:
+        retired.revoke()  # deletes the file once the provider has revoked it
+    except Exception as error:  # noqa: BLE001 - reported, and the file is kept for the next run
+        return getattr(error, "code", type(error).__name__)
+    return None
+
+
+def _side(auth: AgentCredentialAuth, label: str) -> AgentCredentialAuth:
+    """The same agent on a hidden file beside its credential (no agent name can start with a dot)."""
+    path = auth.store.path
+    return AgentCredentialAuth(auth.resource, agent_name=auth.agent_name,
+                               store=CredentialStore(path.with_name(f".{path.stem}.{label}.json")))
+
+
+def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+    """Register and claim the new registration in a side file while the working credential stays in place, then
+    move it over the credential in one rename and revoke the old registration (best effort). A claim the person
+    abandons leaves the working credential as it was; the next --replace resumes the side file's registration."""
+    pending, retired = _side(auth, "replacing"), _side(auth, "retired")
+    pending.login(read_code=read_code)
+    with auth.store.locked():
+        old = auth.store.read()
+        if old is not None:
+            retired.store.write(old)
+        os.replace(pending.store.path, auth.store.path)
+    replaced: dict[str, Any] = {"old_registration_id": ((old or {}).get("registration") or {}).get("id"),
+                                "revoke_error": None}
+    if old is not None:
+        if not old.get("revocation_endpoint"):
+            replaced["revoke_error"] = "no revocation endpoint"
+            retired.store.path.unlink(missing_ok=True)  # nothing can revoke it, so keep no copy of the secret
+        else:
+            replaced["revoke_error"] = _revoke_retired(retired)  # a failure keeps the file: the next login retries
+    return {**auth.status(), **replaced}
 
 
 def server_host(server: str) -> str:

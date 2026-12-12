@@ -16,8 +16,14 @@ from typing import Any, TextIO
 UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
+# Shown as nothing, though not Cf: combining grapheme joiner, Hangul fillers, Khmer inherent vowels, Mongolian
+# variation selectors, variation selectors, Braille blank. Escaped so two different values never look the same.
+INVISIBLE = frozenset({0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164,
+                       *range(0xFE00, 0xFE10), 0xFFA0, *range(0xE0100, 0xE01F0)})
+
+
 def is_unsafe(char: str) -> bool:
-    return unicodedata.category(char) in UNSAFE_CATEGORIES
+    return unicodedata.category(char) in UNSAFE_CATEGORIES or ord(char) in INVISIBLE
 
 
 def escape(text: str, keep: str = "") -> str:
@@ -28,17 +34,6 @@ def escape(text: str, keep: str = "") -> str:
 def plain(value: Any) -> str:
     """One value inside a line: newlines and tabs are escaped too, so it can't start a line of its own."""
     return escape(str(value))
-
-
-def fit(line: str, columns: int = 80) -> str:
-    """line cut to fit a terminal of this width (wide East Asian characters count 2), ending in an ellipsis."""
-    width, kept = 0, []
-    for char in line:
-        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-        if width > columns - 1:
-            return "".join(kept) + "…"
-        kept.append(char)
-    return line
 
 
 class SafeText:

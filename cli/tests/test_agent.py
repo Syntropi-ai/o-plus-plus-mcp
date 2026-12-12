@@ -336,6 +336,14 @@ class EventRunnerTests(unittest.TestCase):
         self.assertTrue(waits and max(waits) <= 25_000, waits)
         self.assertIn(25_000, waits)
 
+    def test_events_go_through_the_generated_client_which_checks_names_before_sending(self):
+        from opp_client import InputValidationError
+        runner = EventRunner("kit", FakeTransport(self.server, "kit"), "true", ["spaces.no_such_event"], self.cursor,
+                             out=io.StringIO(), run=lambda *a, **k: Completed(0), clock=lambda: self.now)
+        with self.assertRaises(InputValidationError):
+            runner.poll_once()
+        self.assertEqual(self.server.calls, [], "nothing was sent")
+
     def test_events_calls_are_marked_safe_to_retry(self):
         self.runner().poll_once()
         flags = {flag for name, flag in self.server.idempotent_flags

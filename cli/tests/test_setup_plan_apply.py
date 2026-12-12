@@ -13,7 +13,6 @@ from unittest import mock
 
 from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK, apply
 from opp_cli.approve import approve
-from opp_cli.display import fit
 from opp_cli.plan import build_plan, idempotency_key, render
 from opp_cli.setup_file import SetupError, load, parse
 from opp_client import OppAuthError, OppToolError
@@ -104,14 +103,15 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("member@example.com", text)
         self.assertIn("m***@example.com", text)
 
-    def test_unsigned_agent_is_blocked_not_guessed(self):
+    def test_an_unsigned_agents_follows_are_left_for_it_not_guessed(self):
         server = FakeServer(signed_in_agents=("kit",))
         plan = build_plan(kit_setup(), FakeSessions(server))
-        blocked = [a for a in plan.actions if a.op == "blocked"]
-        self.assertEqual([a.key for a in blocked], ["agent:study-agent"])
-        self.assertIn("its follows can't be resolved", blocked[0].summary)
-        self.assertIn("opp agent login study-agent", blocked[0].summary)
-        self.assertIn("1 change(s) can't be resolved yet", render(plan))
+        self.assertEqual(plan.blocked, [])
+        left = [a for a in plan.actions if a.key == "agent:study-agent"]
+        self.assertEqual([a.op for a in left], ["info"])
+        self.assertIn("follows left for the agent", left[0].summary)
+        self.assertIn("opp apply --as-agent study-agent", left[0].summary)
+        self.assertFalse(any(a.actor == "study-agent" for a in plan.actions))
 
     def test_pii_free_mismatch_is_a_conflict_and_apply_writes_nothing(self):
         server = FakeServer.from_fixture("qa-wrong-pii.json", signed_in_agents=AGENTS)
@@ -316,11 +316,11 @@ class OwnerApprovalTests(unittest.TestCase):
         self.assertIn("the live grant changed after it was shown; run opp approve again", shown)
         self.assertFalse(any(tool == "agent_grant_set" for _, tool, _ in server.calls))
 
-    def test_an_expired_agent_sign_in_blocks_its_follows_for_plan_but_not_the_owners_grant(self):
+    def test_an_expired_agent_sign_in_leaves_its_follows_to_it_and_the_owners_grant_still_works(self):
         server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
         server.expired_sign_ins.add("study-agent")
         plan = build_plan(kit_setup(), FakeSessions(server))
-        self.assertIn("agent 'study-agent' has no working sign-in here, so its follows", render(plan))
+        self.assertIn("follows left for the agent: 'study-agent'", render(plan))
         server.expired_sign_ins.clear()
         self.assertEqual(run_approve(server)[0], EXIT_OK)
 
@@ -547,7 +547,8 @@ AGENT_GRANT = """agents:
 
 
 
-def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, str] | None = None) -> tuple[int, str, str]:
+def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, str] | None = None,
+             sessions=None) -> tuple[int, str, str]:
     """The real opp entry point on a setup file, with the fake standing in for whichever server it chose."""
     from opp_cli import main as cli
     out, err = io.StringIO(), io.StringIO()
@@ -555,7 +556,7 @@ def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, st
         path = Path(directory) / "setup.yaml"
         path.write_text(text)
         with mock.patch.dict(os.environ, {"OPP_SERVER": "", **(environ or {})}), \
-                mock.patch.object(cli, "LiveSessions", lambda server: FakeSessions(fake)), \
+                mock.patch.object(cli, "LiveSessions", lambda server: (sessions or FakeSessions)(fake)), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             code = cli.main([part if part != "FILE" else str(path) for part in argv])
     return code, out.getvalue(), err.getvalue()
@@ -722,7 +723,8 @@ class FollowUpTests(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, "'curator' is not one of"):
             hosted(**{"agent: research": "agent: curator"})
         two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
-        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*website"):
+        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*agent_configure over your own MCP "
+                                    "sign-in, with cross_space_disclosure"):
             hosted(**{"spaces:\n  studies: {title: Studies, pii_free: true}": two, "read_spaces: [studies]": "read_spaces: [studies, notes]"})
 
     def test_the_fake_refuses_what_o_plus_plus_refuses(self):
@@ -790,8 +792,7 @@ class TerminalSafetyTests(unittest.TestCase):
     def assert_headers_exact(self, out: str, team_path: str) -> None:
         lines = out.splitlines()
         self.assertEqual(lines[0], f"O++ server:  {PRODUCTION}")
-        self.assertEqual(lines[1], fit(f"From --var:  TEAM -> {team_path}"))
-        self.assertLessEqual(len(lines[1]), 80, "a long path can't wrap into a second row")
+        self.assertEqual(lines[1], f"From --var:  TEAM -> {team_path}")
         self.assertEqual(sum(line.startswith(("O++ server:", "From --var:")) for line in lines), 2, out)
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\r", out)
@@ -826,7 +827,7 @@ class TerminalSafetyTests(unittest.TestCase):
         import opp_cli.setup_file as setup_file
         loose = setup_file.schema()
         del loose["properties"]["hosted_agents"]["propertyNames"]["pattern"]
-        team_path = "hosted_agents[" + repr(FORGED_NAME) + "].request"
+        team_path = "hosted_agents[" + repr(FORGED_NAME[:40] + "…") + "].request"  # only the name is capped
         with mock.patch.object(setup_file, "schema", lambda: loose):
             for command in ("plan", "apply"):
                 fake = FakeServer()
@@ -874,6 +875,22 @@ class TerminalSafetyTests(unittest.TestCase):
 class RoundThreeTests(unittest.TestCase):
     """95bd's FIX FIRST round 3 on #13 (6a530df0)."""
 
+    def test_setups_that_need_no_disclosure_consent_load(self):
+        """O++ needs consent only for a read Space and a write/post Space that differ."""
+        two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
+        reads_both = {"spaces:\n  studies: {title: Studies, pii_free: true}": two,
+                      "read_spaces: [studies]": "read_spaces: [studies, notes]"}
+        read_only = hosted(**reads_both, **{"    write_spaces: [studies]\n    retention: findings\n": ""})
+        self.assertEqual(read_only.hosted_agents["study-curator"]["read_spaces"], ["studies", "notes"])
+        server = FakeServer()  # the fake applies O++'s consent rule, so this also shows O++ takes the setup
+        run_apply(server, setup=read_only)
+        run_approve(server, setup=read_only)
+        self.assertEqual(build_plan(read_only, FakeSessions(server)).changes, [])
+        one_space = hosted(**{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+        self.assertEqual(one_space.hosted_agents["study-curator"]["post_spaces"], ["studies"])
+        with self.assertRaisesRegex(SetupError, "reading \\['notes'\\].*cross_space_disclosure"):
+            hosted(**reads_both, **{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+
     def test_a_setup_deleted_in_the_website_is_created_again_from_the_same_file(self):
         server = FakeServer()
         run_apply(server, setup=hosted())
@@ -918,6 +935,318 @@ class RoundThreeTests(unittest.TestCase):
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("internal_error: boom\\nO++ server:", out)
         self.assertFalse(any(line.startswith("O++ server:") for line in out.splitlines()))
+
+
+
+class OwnerSignedOut(FakeSessions):
+    """An agent's own OS user: its sign-in is here, the owner's never is."""
+
+    def owner(self):
+        raise OppAuthError("not_signed_in", "No owner sign-in here.")
+
+
+KIT_VARS = ["--var", "KIT_QA_MEMBER_EMAIL=member@example.com", "--var", "STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent"]
+
+
+class AgentOwnFollowsTests(unittest.TestCase):
+    """95bd's #14 review: owner and agents keep separate config directories, and setup still finishes."""
+
+    def test_the_owners_apply_leaves_follows_to_agents_not_signed_in_there(self):
+        fake = FakeServer()  # no agent signed in under the owner's config directory
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        self.assertEqual(code, EXIT_APPROVALS_PENDING, out)  # per plan: the grant waits for the owner, nothing failed
+        self.assertIn("follows left for the agent: 'kit'", out)
+        self.assertIn("opp apply --as-agent study-agent", out)
+        self.assertFalse(any(tool == "space_set_follow" for _, tool, _ in fake.calls))
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        self.assertNotEqual(code, EXIT_ERROR, out)
+
+    def test_an_agent_sets_its_own_follows_without_the_owners_sign_in(self):
+        fake = FakeServer()
+        run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        fake.signed_in.update(AGENTS)
+        fake.calls.clear()
+        for name in AGENTS:
+            code, out, err = run_main(fake, ["apply", "--server", SERVER, "--as-agent", name, *KIT_VARS, "FILE"],
+                                      EXAMPLE.read_text(), sessions=OwnerSignedOut)
+            self.assertEqual(code, EXIT_OK, out + err)
+        self.assertNotIn("owner", {actor for actor, _, _ in fake.calls})
+        follows = [(actor, args["target"]["level"]) for actor, tool, args in fake.calls if tool == "space_set_follow"]
+        self.assertEqual(sorted({actor for actor, _ in follows}), sorted(AGENTS))
+        self.assertFalse(any(tool in ("agent_grant_set", "space_create", "space_add_member", "agent_configure")
+                             for _, tool, _ in fake.calls), "an agent pass sets follows only")
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_OK, out)
+
+    def test_an_agent_pass_before_the_owners_apply_says_what_is_missing(self):
+        fake = FakeServer(signed_in_agents=AGENTS)
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("can't see studies/studies on O++ yet; the owner runs opp apply first", out)
+        self.assertEqual(fake.writes(), [])
+
+    def test_an_agent_pass_for_an_agent_not_signed_in_is_one_line(self):
+        code, _, err = run_main(FakeServer(), ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit` as that agent\n")
+
+
+class FakeProvider:
+    """WorkOS agent registration as the real AgentCredentialAuth calls it: every request recorded."""
+    BASE = "https://auth.example.test"
+    META = {"issuer": BASE, "token_endpoint": f"{BASE}/token", "revocation_endpoint": f"{BASE}/revoke",
+            "agent_auth": {"identity_types_supported": ["anonymous"], "identity_endpoint": f"{BASE}/identity",
+                           "claim_endpoint": f"{BASE}/claim"}}
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.registered = 0
+
+    @staticmethod
+    def reply(status: int, body: dict):
+        from opp_client._http import HttpResponse
+        return HttpResponse(status, {}, json.dumps(body).encode())
+
+    def post_json(self, url, payload, **_):
+        self.calls.append((url, dict(payload)))
+        if url.endswith("/identity"):
+            self.registered += 1
+            n = self.registered
+            return self.reply(200, {"id": f"agent_reg_{n}", "identity": {"assertion": f"assertion-{n}"},
+                                    "claim": {"token": f"claim-{n}"}})
+        if url.endswith("/claim"):
+            return self.reply(200, {"attempt": {"verification_uri": f"{self.BASE}/claim/page"}})
+        if url.endswith("/claim/complete"):
+            if payload["user_code"] != "RIGHT":
+                return self.reply(400, {"error": "invalid_user_code", "error_description": "That code is wrong."})
+            n = payload["claim_token"].split("-")[1]
+            return self.reply(200, {"id": f"agent_reg_{n}", "identity": {
+                "assertion": f"assertion-{n}", "refresh_token": {"value": f"refresh-{n}"}}})
+        raise AssertionError(url)
+
+    def post_form(self, url, form, **_):
+        self.calls.append((url, dict(form)))
+        return self.reply(200, {})
+
+
+class AgentLoginTests(unittest.TestCase):
+    """The real AgentCredentialAuth and credential file; only the provider's HTTP is stubbed."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = Path(directory.name)
+        self.provider = FakeProvider()
+        from opp_client import auth
+        for patch in (mock.patch.dict(os.environ, {"OPP_CONFIG_DIR": str(self.config), "OPP_SERVER": ""}),
+                      mock.patch.object(auth, "discover", lambda resource: FakeProvider.META),
+                      mock.patch.object(auth._http, "post_json", self.provider.post_json),
+                      mock.patch.object(auth._http, "post_form", self.provider.post_form)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def credential(self) -> Path:
+        from opp_client import CredentialStore
+        return CredentialStore.for_resource(SERVER, "agent-kit").path
+
+    def login(self, argv, stdin, codes=()):
+        from opp_cli import main as cli
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", stdin), mock.patch("builtins.input", side_effect=list(codes)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main(["--server", SERVER, "agent", "login", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def claimed_kit(self) -> bytes:
+        tty = mock.Mock(isatty=lambda: True)
+        self.assertEqual(self.login(["kit"], tty, ["RIGHT"])[0], EXIT_OK)
+        self.provider.calls.clear()
+        return self.credential().read_bytes()
+
+    def assert_needs_terminal(self, result):
+        code, out, err = result
+        self.assertEqual((code, out), (EXIT_ERROR, ""))
+        self.assertEqual(err.splitlines(), ["opp: agent login needs an interactive terminal: the agent's person runs "
+                                            "it as the agent's OS user and types the code the claim page shows"])
+
+    def test_without_a_terminal_nothing_is_registered_or_started(self):
+        for stdin in (io.StringIO(""), None):  # a pipe, and a closed stdin (0<&-)
+            with self.subTest(stdin=stdin):
+                self.assert_needs_terminal(self.login(["kit"], stdin))
+                self.assertEqual(self.provider.calls, [])
+                self.assertFalse(self.credential().exists())
+
+    def test_replace_without_a_terminal_keeps_the_claimed_credential(self):
+        before = self.claimed_kit()
+        for stdin in (io.StringIO(""), None):
+            with self.subTest(stdin=stdin):
+                self.assert_needs_terminal(self.login(["kit", "--replace"], stdin))
+                self.assertEqual(self.provider.calls, [])
+                self.assertEqual(self.credential().read_bytes(), before)
+
+    def test_an_already_claimed_agent_needs_no_terminal(self):
+        self.claimed_kit()
+        code, out, _ = self.login(["kit"], io.StringIO(""))
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("agent_reg_1", out)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_end_of_input_at_the_code_prompt_is_one_line(self):
+        code, _, err = self.login(["kit"], mock.Mock(isatty=lambda: True), [EOFError])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(err.splitlines()[-1], "opp: claim abandoned; nothing changed. Run the same command again to resume.")
+        self.assertNotIn("Traceback", err)
+
+    def test_an_abandoned_replace_keeps_the_old_credential_and_the_next_one_finishes_it(self):
+        before = self.claimed_kit()
+        tty = mock.Mock(isatty=lambda: True)
+        for codes in ([EOFError], [KeyboardInterrupt], ["wrong"] * 3):
+            with self.subTest(codes=codes):
+                self.assertNotEqual(self.login(["kit", "--replace"], tty, codes)[0], EXIT_OK)
+                self.assertEqual(self.credential().read_bytes(), before)
+        self.assertEqual(self.provider.registered, 2, "every abandoned try resumed the same new registration")
+        code, out, _ = self.login(["kit", "--replace"], tty, ["RIGHT"])
+        self.assertEqual(code, EXIT_OK, out)
+        saved = json.loads(self.credential().read_text())
+        self.assertEqual((saved["registration"]["id"], saved["claimed"]), ("agent_reg_2", True))
+        self.assertEqual(self.provider.calls[-1], (f"{FakeProvider.BASE}/revoke",
+                                                   {"token": "refresh-1", "token_type_hint": "refresh_token"}))
+        self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"),
+                         ["agent-kit.json"], "no side copy of a secret is left")
+        self.assertIn("NEW registration", out)
+        self.assertIn("The old registration agent_reg_1 was revoked.", out)
+        self.assertIn("opp apply --as-agent kit <file>", out)
+        self.assertIn("agent_reg_2", out)
+
+    def test_a_failed_revoke_is_said_and_the_next_login_retries_it(self):
+        self.claimed_kit()
+        self.provider.post_form = lambda url, form, **_: FakeProvider.reply(503, {"error": "unavailable"})
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", self.provider.post_form):
+            code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("could NOT be revoked (unavailable)", out)
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        self.assertTrue(retired.exists(), "kept, so the old registration can still be revoked")
+        self.provider.calls.clear()
+        self.assertEqual(self.login(["kit"], io.StringIO(""))[0], EXIT_OK)  # any later login revokes it first
+        self.assertEqual(self.provider.calls, [(f"{FakeProvider.BASE}/revoke",
+                                                {"token": "refresh-1", "token_type_hint": "refresh_token"})])
+        self.assertFalse(retired.exists())
+
+
+class AgentNameTests(unittest.TestCase):
+    def test_an_empty_or_blank_agent_name_is_refused_before_anything(self):
+        class NoOwner(FakeSessions):
+            def owner(self):
+                raise AssertionError("the owner's sign-in was opened")
+
+        for command in ("plan", "apply"):
+            for name in ("", "  ", "Kit", "kit\n"):
+                with self.subTest(command=command, name=name):
+                    server = FakeServer()
+                    assert_refused(self, "^opp: agent name .* isn't one a setup file can name", server,
+                                   [command, "--server", SERVER, "--as-agent", name, "FILE"], NOTES,
+                                   {"GITHUB_TOKEN": "x"}, sessions=NoOwner)
+                    self.assertEqual(server.calls, [])
+        for argv in (["agent", "login", ""], ["agent", "mcp", " "], ["agent", "run", "", "--on-event", "true"]):
+            with self.subTest(argv=argv):
+                assert_refused(self, "^opp: agent name", FakeServer(), ["--server", SERVER, *argv], NOTES)
+
+
+class Pass2f6162Tests(unittest.TestCase):
+    """95bd's FIX FIRST at 2f6162a8 on #16: the NITs (items 1 and 2 are AgentLoginTests and AgentNameTests)."""
+
+    def test_past_the_recreate_cap_apply_says_the_keys_are_used_up(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        with mock.patch("opp_cli.apply.MAX_RECREATE_GENERATIONS", 1):
+            server.delete_setup(server.setups[0]["id"])
+            run_apply(server, setup=hosted())  # generation 1
+            server.delete_setup(server.setups[0]["id"])
+            out = io.StringIO()
+            code = apply(build_plan(hosted(), FakeSessions(server)), FakeSessions(server), "f", out)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("create keys for that setup are used up", out.getvalue())
+        self.assertIn("Rename the setup or change its settings", out.getvalue())
+        self.assertNotIn("run it again", out.getvalue())
+
+    def test_a_var_path_shows_an_escaped_hosted_name_as_the_plan_does(self):
+        text = HOSTED.replace("  study-curator:", '  "study-\\ud83d\\ude80":').replace(
+            "Curate finished studies into knowledge.", '"Curate for ${WHO}."')
+        setup = parse(text, {"WHO": "me"})
+        self.assertEqual(setup.variables, {"WHO": ("hosted_agents['study-\U0001f680'].request",)})
+
+
+class PassD5e81Tests(unittest.TestCase):
+    """95bd's PASS at d5e81ccc on #13: must-fixes and NITs carried here."""
+
+    def test_overlapping_applies_after_a_delete_leave_one_setup(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        server.delete_setup(server.setups[0]["id"])
+        # Both applies read before either creates, as two overlapping runs would.
+        first, second = (build_plan(hosted(), FakeSessions(server)) for _ in range(2))
+        self.assertNotEqual(apply(first, FakeSessions(server), "f", io.StringIO()), EXIT_ERROR)
+        self.assertNotEqual(apply(second, FakeSessions(server), "f", io.StringIO()), EXIT_ERROR)
+        self.assertEqual(len(server.setups), 1)
+        keys = [args["idempotency_key"] for _, tool, args in server.calls
+                if tool == "agent_configure" and args["action"] == "create"]
+        self.assertEqual(len(set(keys)), 2, "the original key, then generation 1, in both runs")
+        # A second delete walks on to generation 2, again the same for every run.
+        server.delete_setup(server.setups[0]["id"])
+        run_apply(server, setup=hosted())
+        run_apply(server, setup=hosted())
+        self.assertEqual(len(server.setups), 1)
+
+    def test_apply_approve_delete_apply_approve_converges(self):
+        server = FakeServer()
+        for _ in range(2):
+            run_apply(server, setup=hosted())
+            self.assertEqual(run_approve(server, setup=hosted())[0], EXIT_OK)
+            self.assertTrue(server.setups[0]["subscription"]["enabled"])
+            if not server.deleted_setups:
+                server.delete_setup(server.setups[0]["id"])
+        self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
+
+    def test_every_place_a_var_lands_is_listed_uncut(self):
+        text = ('version: 1\nspaces:\n  studies:\n    title: "Studies"\n    purpose: "Write to ${WHO}"\n'
+                '    members: [{email: "${WHO}"}]\n  lobby:\n    title: "A long lobby title for the whole team to meet in"\n'
+                '    purpose: "Ask ${WHO} anything"\n')
+        code, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, "--var", "WHO=m@example.com", "FILE"], text)
+        self.assertEqual(code, 2)
+        self.assertEqual([l for l in out.splitlines() if l.startswith("From --var:")],
+                         ["From --var:  WHO -> spaces.studies.purpose", "From --var:  WHO -> spaces.studies.members[0].email",
+                          "From --var:  WHO -> spaces.lobby.purpose"])
+        self.assertNotIn("…", out)
+        self.assertTrue(out.rstrip().endswith(f"O++ server: {SERVER}"), "the count line names the server again")
+
+    def test_the_approve_prompt_names_the_server(self):
+        prompts = []
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        run_approve(server, answer=lambda prompt: prompts.append(prompt) or "skip")
+        self.assertTrue(prompts)
+        self.assertTrue(all(f"to send exactly this to {SERVER}," in p for p in prompts))
+
+    def test_a_trailing_newline_doesnt_pass_a_pattern(self):
+        for text in ('version: 1\nenvironment: "qa\\n"\n', 'version: 1\nspaces: {"a\\n": {title: A}}\n',
+                     'version: 1\nagents: {k: {registration_id: "agent_reg_x\\n", grant: {per_task_max_credits: "1", '
+                     'monthly_commitment_max_credits: "1"}}}\n'):
+            with self.assertRaisesRegex(SetupError, "schema"):
+                parse(text, {})
+        self.assertEqual(parse('version: 1\nenvironment: qa\n', {}).data["environment"], "qa")
+
+    def test_a_lone_surrogate_from_var_is_one_line(self):
+        with self.assertRaisesRegex(SetupError, "lone surrogate"):
+            parse('version: 1\nspaces:\n  s: {title: S, purpose: "${P}"}\n', {"P": "bad \udcff byte"})
+
+    def test_invisible_characters_print_as_escapes(self):
+        from opp_cli.display import plain
+        for char in ("\u034f", "\ufe0f", "\u3164", "\u2800", "\u17b4"):
+            self.assertNotIn(char, plain(f"digest{char}"))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,11 @@ from .display import SafeText, plain
 from .apply import EXIT_ERROR, EXIT_OK
 
 EXIT_INTERRUPTED = 130  # the shell's convention for Ctrl-C
-from .setup_file import Setup, SetupError, load
+from .setup_file import Setup, SetupError, is_key, load
 
 if TYPE_CHECKING:
     from .agent import EventRunner
+    from .plan import Plan
 
 
 class LiveSessions:
@@ -80,8 +81,44 @@ def cmd_login(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+NEEDS_TERMINAL = ("opp: agent login needs an interactive terminal: the agent's person runs it as the agent's OS user "
+                  "and types the code the claim page shows")
+
+
+def _has_terminal() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()  # stdin is None when it was closed (0<&-)
+
+
+def _read_claim_code(prompt: str) -> str:
+    if not _has_terminal():
+        raise SystemExit(NEEDS_TERMINAL)
+    return input(prompt)
+
+
+def _check_agent_name(name: str) -> None:
+    if not is_key(name):
+        raise SystemExit(f"opp: agent name {name!r} isn't one a setup file can name: 1-63 lowercase letters, digits, "
+                         "- or _, starting with a letter or digit")
+
+
 def cmd_agent_login(args: argparse.Namespace) -> int:
-    status = _client.login_agent(_server(args), args.name)
+    server = _server(args)
+    # Before anything is registered or a claim started: without a terminal nobody can type the claim code.
+    if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
+        raise SystemExit(NEEDS_TERMINAL)
+    try:
+        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
+    except EOFError:  # end of input at the code prompt of a real terminal
+        raise SystemExit("opp: claim abandoned; nothing changed. Run the same command again to resume.") from None
+    if args.replace and status.get("old_registration_id"):
+        old = plain(status["old_registration_id"])
+        revoked = (f"The old registration {old} was revoked." if status.get("revoke_error") is None else
+                   f"The old registration {old} could NOT be revoked ({plain(status['revoke_error'])}); it keeps any "
+                   "grant until the owner revokes it.")
+        print(f"Agent {args.name!r} has a NEW registration. Put it in the setup file's --var for "
+              f"agents.{plain(args.name)}.registration_id, and the account owner approves its grant again with "
+              f"opp approve. {revoked} The new registration follows nothing yet: run opp apply --as-agent "
+              f"{plain(args.name)} <file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
@@ -138,14 +175,20 @@ def _run_events(runner: "EventRunner", once: bool) -> int:
     return EXIT_OK
 
 
+def _plan(args: argparse.Namespace, setup: Setup, sessions: LiveSessions) -> "Plan":
+    from .plan import build_agent_plan, build_plan
+
+    return build_agent_plan(setup, sessions, args.as_agent) if args.as_agent is not None else build_plan(setup, sessions)
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
-    from .plan import build_plan, context, render
+    from .plan import context, render
 
     setup = _load(args)
     server = _server(args, setup)
     print(context(setup, server))
-    plan = build_plan(setup, LiveSessions(server))
-    print(render(plan))
+    plan = _plan(args, setup, LiveSessions(server))
+    print(render(plan, server))
     if plan.conflicts or plan.blocked:
         return EXIT_ERROR
     return PLAN_EXIT_CHANGES if plan.changes else EXIT_OK
@@ -153,14 +196,14 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 def cmd_apply(args: argparse.Namespace) -> int:
     from .apply import apply
-    from .plan import build_plan, context, render
+    from .plan import context, render
 
     setup = _load(args)
     server = _server(args, setup)
     print(context(setup, server))
     sessions = LiveSessions(server)
-    plan = build_plan(setup, sessions)
-    print(render(plan))
+    plan = _plan(args, setup, sessions)
+    print(render(plan, server))
     return apply(plan, sessions, str(args.file))
 
 
@@ -198,6 +241,9 @@ def parser() -> argparse.ArgumentParser:
     agent = commands.add_parser("agent", help="linked agents").add_subparsers(dest="agent_command", required=True)
     login = agent.add_parser("login", parents=[with_server], help="sign a linked agent in and store its credential")
     login.add_argument("name")
+    login.add_argument("--replace", action="store_true",
+                       help="register anew; the saved one stays until the new one is claimed, then is revoked "
+                            "(needs a new owner approval)")
     login.set_defaults(run=cmd_agent_login)
     mcp = agent.add_parser("mcp", parents=[with_server], help="run a stdio MCP server that acts as this agent")
     mcp.add_argument("name")
@@ -222,6 +268,10 @@ def parser() -> argparse.ArgumentParser:
                                  "the account owner reviews and sends the setup file's grant and spending changes")):
         command = commands.add_parser(name, parents=[with_server], help=text)
         with_file(command)
+        if name in ("plan", "apply"):
+            command.add_argument("--as-agent", metavar="NAME",
+                                 help="only this agent's follows, read and set with its own sign-in; the owner's is "
+                                      "never opened")
         command.set_defaults(run=handler)
     return root
 
@@ -241,6 +291,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _main(argv: Sequence[str] | None) -> int:
     args = parser().parse_args(argv)
     try:
+        for name in (getattr(args, "name", None), getattr(args, "as_agent", None)):
+            if name is not None:  # "" too: an empty --as-agent must never fall through to the owner's plan
+                _check_agent_name(name)
         return args.run(args)
     except SystemExit as stop:  # opp's own one-line refusals, printed here so they pass through SafeText
         if isinstance(stop.code, str):

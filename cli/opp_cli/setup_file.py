@@ -49,11 +49,15 @@ class Setup:
         return self.data.get("hosted_agents", {})
 
 
+NAME_SHOWN = 40  # characters of a free-text key (a hosted setup name) shown in a path
+
+
 def _join(path: str, key: Any) -> str:
     """A file path for display: plain keys as .key, anything else (a hosted setup name) quoted as ['...']."""
     if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return f"{path}.{key}" if path else key
-    return f"{path}[{str(key)!r}]"
+    shown = str(key) if len(str(key)) <= NAME_SHOWN else str(key)[:NAME_SHOWN] + "…"
+    return f"{path}[{shown!r}]"
 
 
 def _join_surrogates(value: Any) -> Any:
@@ -120,6 +124,11 @@ def schema() -> dict[str, Any]:
     return json.loads(importlib.resources.files("opp_cli").joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8"))
 
 
+def is_key(text: str) -> bool:
+    """A setup-file key, as the schema defines it: what a linked agent's name must be to be named in a file."""
+    return jsonschema.Draft202012Validator(schema()["$defs"]["key"]).is_valid(text)
+
+
 def _check_references(data: dict[str, Any]) -> None:
     spaces = data.get("spaces", {})
 
@@ -162,13 +171,16 @@ def _check_references(data: dict[str, Any]) -> None:
 
 def _check_hosted_is_expressible(name: str, hosted: dict[str, Any]) -> None:
     """Refuse a hosted setup that needs consent to disclose one Space's content in another, which a setup file can't
-    hold: every apply would send an update O++ refuses. (Curator, which needs a curation mode, is outside the schema.)"""
+    hold: every apply would send an update O++ refuses. O++'s rule: every read Space x write/post Space pair whose
+    Spaces differ needs consent, so none is needed when the setup writes and posts nowhere, or reads exactly one Space
+    and writes and posts only there. (Curator, which needs a curation mode, is outside the schema.)"""
     reads = set(hosted["read_spaces"])
     for destination in [*hosted.get("write_spaces", []), *hosted.get("post_spaces", [])]:
         if reads - {destination}:
             raise SetupError(f"{_join('hosted_agents', name)}: writing or posting in {destination!r} while reading "
                              f"{sorted(reads - {destination})!r} needs cross-Space disclosure consent a setup file "
-                             f"can't express; manage this setup in the website")
+                             f"can't express; set it up with agent_configure over your own MCP sign-in, "
+                             f"with cross_space_disclosure")
 
 
 def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
@@ -179,9 +191,9 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
         raise SetupError(f"not valid YAML: {error}") from error
     if not isinstance(raw, dict):
         raise SetupError("a setup file is a YAML or JSON object")
-    raw = _join_surrogates(raw)
     used: dict[str, list[str]] = {}
-    data = _substitute(raw, variables or {}, used)
+    # Joined before substituting, so From --var paths show a hosted name as the plan does; and after, for --var values.
+    data = _join_surrogates(_substitute(_join_surrogates(raw), variables or {}, used))
     _trim_free_text(data)
     errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
     if errors:

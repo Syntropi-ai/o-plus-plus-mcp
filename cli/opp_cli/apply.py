@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import sys
-from typing import TextIO
+from typing import Any, TextIO
 
 from ._client import OppToolError
 from .display import plain
-from .plan import Plan, Sessions
+from .plan import Action, Plan, Sessions
 
 EXIT_OK, EXIT_ERROR, EXIT_APPROVALS_PENDING = 0, 1, 3
 SETUP_DELETED = "agent_setup_deleted"
+MAX_RECREATE_GENERATIONS = 20  # each one a setup deleted after being created from this same file
+
+
+def _send_recreating(tools: Any, action: Action, arguments: dict[str, Any], plan: Plan) -> dict[str, Any]:
+    """Send the action. O++ binds a create's key to the setup it made, even once deleted, so a create refused with
+    agent_setup_deleted goes again with generation 1, 2, ...: every apply of this file walks the same keys."""
+    assert action.tool is not None
+    generation = 0
+    while True:
+        try:
+            return getattr(tools, action.tool)(**arguments)
+        except OppToolError as error:
+            generation += 1
+            if (error.code != SETUP_DELETED or action.rebuild_after_delete is None
+                    or generation > MAX_RECREATE_GENERATIONS):
+                raise
+            arguments = action.rebuild_after_delete(plan.ids, generation)
 
 
 def apply(plan: Plan, sessions: Sessions, setup_path: str, out: TextIO | None = None) -> int:
@@ -31,16 +48,15 @@ def apply(plan: Plan, sessions: Sessions, setup_path: str, out: TextIO | None = 
         if tools is None:
             raise AssertionError(f"plan built {action.key} for agent {action.actor!r}, which has no sign-in")
         try:
-            try:
-                result = getattr(tools, action.tool)(**arguments)
-            except OppToolError as error:
-                if error.code != SETUP_DELETED or action.rebuild_after_delete is None:
-                    raise
-                # O++ keeps a deleted setup's key, so the same create is refused for good: create it once more anew.
-                result = getattr(tools, action.tool)(**action.rebuild_after_delete(plan.ids))
+            result = _send_recreating(tools, action, arguments, plan)
         except OppToolError as error:
             hint = " Run apply signed in as the account owner (opp login)." if error.code == "person_required" else ""
             print(f"x {action.summary}: {plain(error.code)}: {plain(error.message)}.{hint}", file=out)
+            if error.code == SETUP_DELETED and action.rebuild_after_delete is not None:
+                print(f"apply stopped after {changed} change(s): this file's {MAX_RECREATE_GENERATIONS + 1} create keys "
+                      "for that setup are used up (each made a setup that was then deleted). Rename the setup or change "
+                      "its settings to get new keys.", file=out)
+                return EXIT_ERROR
             print(f"apply stopped after {changed} change(s); run it again to continue.", file=out)
             return EXIT_ERROR
         if action.record is not None:

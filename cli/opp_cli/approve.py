@@ -89,7 +89,7 @@ def approve(setup: Setup, sessions: Sessions, server: str, ask: Callable[[str], 
             print(f"    x not sent: {plain(error)}", file=out)
             continue
         try:
-            answer = ask(f'    Type "{CONFIRM_WORD}" to send exactly this, anything else to skip: ').strip()
+            answer = ask(f'    Type "{CONFIRM_WORD}" to send exactly this to {plain(server)}, anything else to skip: ').strip()
         except (EOFError, KeyboardInterrupt):  # Ctrl-D or Ctrl-C: skip this one and everything after it
             answer = None
         if answer is None:
