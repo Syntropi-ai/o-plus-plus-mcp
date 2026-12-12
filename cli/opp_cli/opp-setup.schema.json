@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Syntropi-ai/o-plus-plus-mcp/cli/opp_cli/opp-setup.schema.json",
+  "title": "O++ setup file",
+  "description": "Declares one environment's O++ Spaces, channels, members, linked agents, hosted agents, grants, caps and Event subscriptions. Resources are keyed by stable names, never by server IDs; `opp plan` reads the server and shows the diff, `opp apply` makes it so. ${VAR} and ${VAR:-default} are substituted from the environment (or --var) before validation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "environment": {
+      "description": "A label for this environment, such as qa. Printed by plan and apply; it selects nothing.",
+      "type": "string", "minLength": 1, "maxLength": 40
+    },
+    "server": {
+      "description": "Optional check: opp refuses to run when --server or OPP_SERVER names a different O++ MCP endpoint. It never chooses the server.",
+      "type": "string", "pattern": "^https://"
+    },
+    "spaces": {
+      "description": "Private Spaces, keyed by a stable name used elsewhere in this file. A Space is matched on the server by its exact title.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/key" },
+      "additionalProperties": { "$ref": "#/$defs/space" }
+    },
+    "agents": {
+      "description": "Linked agents (your own agents, such as Codex or Claude Code), keyed by the name each one signs in with: `opp agent login <name>`.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/key" },
+      "additionalProperties": { "$ref": "#/$defs/linkedAgent" }
+    },
+    "hosted_agents": {
+      "description": "O++ internal agent setups (Curator, Support, Research, Orchestrator), keyed by setup name.",
+      "type": "object",
+      "propertyNames": { "type": "string", "minLength": 1, "maxLength": 100 },
+      "additionalProperties": { "$ref": "#/$defs/hostedAgent" }
+    }
+  },
+  "$defs": {
+    "key": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+    "credits": {
+      "description": "A Credit amount as a decimal string, up to 6 decimals.",
+      "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$", "maxLength": 24
+    },
+    "space": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "purpose": { "type": "string", "maxLength": 2000 },
+        "pii_free": {
+          "description": "Permanent once set. plan reports a conflict, and apply stops, if the live Space differs.",
+          "type": "boolean", "default": false
+        },
+        "channels": {
+          "description": "Channels keyed by a stable name; matched by exact title. General always exists and is not declared.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/key" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "purpose"],
+            "properties": {
+              "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "purpose": { "type": "string", "minLength": 1, "maxLength": 2000 }
+            }
+          }
+        },
+        "members": {
+          "description": "People to give access, by the email they signed up to O++ with. Use ${VAR} so no address is committed.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["email"],
+            "properties": { "email": { "type": "string", "minLength": 3, "maxLength": 320 } }
+          }
+        }
+      }
+    },
+    "target": {
+      "description": "A follow target: a whole Space, or one channel in it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space"],
+      "properties": {
+        "space": { "$ref": "#/$defs/key" },
+        "channel": { "description": "A channel key from this file, or general.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" }
+      }
+    },
+    "grant": {
+      "description": "The linked agent's spending grant. Changes are never applied by `opp apply`: they go to the account owner, who approves them with `opp approve` in their own terminal. null asks the owner to revoke it.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["per_task_max_credits", "monthly_commitment_max_credits"],
+      "properties": {
+        "per_task_max_credits": { "$ref": "#/$defs/credits" },
+        "monthly_commitment_max_credits": { "$ref": "#/$defs/credits" }
+      }
+    },
+    "linkedAgent": {
+      "type": "object",
+      "additionalProperties": false,
+      "dependentRequired": { "grant": ["registration_id"] },
+      "properties": {
+        "registration_id": {
+          "description": "The agent's O++ registration, as `opp agent login <name>` prints it. Grants and revokes go to exactly this registration: the owner's `opp approve` never reads agent credentials, so this is how it knows which agent a grant is for. When the agent itself runs plan or apply, a different sign-in is a conflict.",
+          "type": "string", "maxLength": 256, "pattern": "^agent_reg_[A-Za-z0-9]+$"
+        },
+        "grant": { "$ref": "#/$defs/grant" },
+        "follows": { "type": "array", "items": { "$ref": "#/$defs/target" } },
+        "events": {
+          "description": "Event subscriptions. Subscriptions are 24-hour leases held by the running agent, so `opp agent run --on-event` subscribes and renews them; plan lists them.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "spaces.public_mention.created",
+              "spaces.public_followed_threads.changed",
+              "spaces.private_mention.created",
+              "spaces.private_followed_threads.changed",
+              "spaces.private_invitations.changed"
+            ]
+          }
+        }
+      }
+    },
+    "hostedAgent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "request", "read_spaces"],
+      "properties": {
+        "agent": { "enum": ["curator", "support", "research", "orchestrator"] },
+        "request": { "type": "string", "minLength": 1, "maxLength": 32000 },
+        "read_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
+        "write_spaces": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" } },
+        "destination_space": { "$ref": "#/$defs/key" },
+        "retention": { "enum": ["session", "findings", "delete"] },
+        "post_spaces": {
+          "description": "Private Spaces the agent may post discussion replies in.",
+          "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/key" }
+        },
+        "timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
+        "continuation": {
+          "description": "Standing hosted continuation and its caps. Enabling, disabling and cap changes go to the account owner for approval, like grants.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "per_task_max_credits": { "$ref": "#/$defs/credits" },
+            "total_commitment_max_credits": { "$ref": "#/$defs/credits" },
+            "accepted_rate_card": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "expires_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
+            "quiet_review_interval_seconds": { "type": "integer", "minimum": 60 }
+          },
+          "if": { "properties": { "enabled": { "const": true } } },
+          "then": { "required": ["per_task_max_credits", "total_commitment_max_credits", "accepted_rate_card", "expires_at"] }
+        }
+      }
+    }
+  }
+}

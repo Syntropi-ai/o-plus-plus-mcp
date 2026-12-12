@@ -1,0 +1,34 @@
+name: opp CLI
+
+on:
+  pull_request:
+    paths: ["cli/**", "client/python/**", "examples/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+  push:
+    branches: [main]
+    paths: ["cli/**", "client/python/**", "examples/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the client and the CLI as packages
+        run: python3 -m pip install ./client/python ./cli
+      - name: Type-check the CLI and the Python client, tests included
+        run: |
+          python3 -m pip install pyright==1.1.414
+          pyright
+      - name: CLI tests
+        run: python3 -m unittest discover -s cli/tests -t cli
+      - name: The installed opp validates the example setup
+        run: |
+          cd "$RUNNER_TEMP"
+          opp --version
+          opp validate "$GITHUB_WORKSPACE/examples/kit-setup.qa.yaml" --var KIT_QA_MEMBER_EMAIL=ci@example.com \
+            --var STUDY_AGENT_REGISTRATION_ID=agent_reg_ci

@@ -1,0 +1,17 @@
+{
+  "spaces": [
+    {"space_id": "o_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title": "Kit Home Insights — Studies (QA)",
+     "purpose": "Kit commissions home-insight studies and study agents run them. One thread per study in the studies channel, each message carrying the kit-study/v1 envelope. Only aggregates with fewer-than-5-household suppression.",
+     "scope": "private", "personal": false, "pii_free": true, "role": "owner"},
+    {"space_id": "o_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "title": "Personal", "purpose": "", "scope": "private",
+     "personal": true, "pii_free": false, "role": "owner"}
+  ],
+  "channels": {},
+  "members": {"o_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": ["member@example.com"]},
+  "follows": {"kit": [["o_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null]]},
+  "grants": {
+    "agent_reg_studyagent": {"registration_id": "agent_reg_studyagent", "active": true,
+      "per_task_max_credits": "100", "monthly_commitment_max_credits": "1000", "committed_credits": "0",
+      "month": "2026-12", "created_at": "t", "updated_at": "t"}
+  }
+}

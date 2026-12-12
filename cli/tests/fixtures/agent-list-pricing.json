@@ -1,0 +1,78 @@
+{
+ "pricing": {
+  "markup_percent": 20,
+  "rate_card_id": "rc_test",
+  "available": true,
+  "cost_scope": "task",
+  "model_rate_card": null,
+  "compute_rate_card": {
+   "id": "cr_test",
+   "hostingScheduleId": "hs_test",
+   "region": "us-central1",
+   "cpuMilli": 1000,
+   "memoryMiB": 1024,
+   "maximumBillableSeconds": 3600,
+   "serviceMarkupBps": 2000
+  },
+  "presentation": {
+   "model_base_credits_per_million_tokens": {
+    "input": "300",
+    "cached_input": "30",
+    "cache_write_input": "375",
+    "output": "1500"
+   },
+   "web_base_credits_per_search": "1",
+   "compute_credits_per_minute": "0.5",
+   "compute_includes_markup": true,
+   "minimum_billable_compute_seconds": 60,
+   "finalization_grace_seconds": 30,
+   "default_runtime_seconds": 900,
+   "minimum_runtime_seconds": 60,
+   "maximum_runtime_seconds": 3600
+  },
+  "minimum_compute_hold_credits": "1",
+  "default_compute_hold_credits": "5",
+  "maximum_compute_hold_credits": "50",
+  "budget_guidance": {
+   "typical_charged_credits_min": "1",
+   "typical_charged_credits_max": "20",
+   "recommended_max_credits": "50",
+   "by_agent": {
+    "curator": {
+     "typical_charged_credits_min": "1",
+     "typical_charged_credits_max": "20",
+     "recommended_max_credits": "50"
+    },
+    "support": {
+     "typical_charged_credits_min": "1",
+     "typical_charged_credits_max": "20",
+     "recommended_max_credits": "50"
+    },
+    "research": {
+     "typical_charged_credits_min": "1",
+     "typical_charged_credits_max": "20",
+     "recommended_max_credits": "50"
+    },
+    "orchestrator": {
+     "typical_charged_credits_min": "1",
+     "typical_charged_credits_max": "20",
+     "recommended_max_credits": "50"
+    }
+   },
+   "public_research_hold_credits": null,
+   "public_research_recommended_max_credits": null,
+   "note": "test prices"
+  }
+ },
+ "retention": {
+  "temporary_ttl_seconds": 86400,
+  "workspace_conversation": "kept",
+  "disclosure": {
+   "delivery_window_seconds": 60,
+   "temporary_content": "t",
+   "saved_content": "s",
+   "remaining_metadata": "m",
+   "provider_and_backups": "p"
+  }
+ }
+}

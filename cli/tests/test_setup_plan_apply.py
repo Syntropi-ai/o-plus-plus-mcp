@@ -1,0 +1,698 @@
+"""opp plan / apply / approve against an in-memory O++ with the live server's tool contract."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK, apply
+from opp_cli.approve import approve
+from opp_cli.plan import build_plan, idempotency_key, render
+from opp_cli.setup_file import SetupError, load, parse
+from opp_client import OppAuthError
+
+from .fake_server import FakeServer, FakeSessions
+
+REPO = Path(__file__).resolve().parents[2]
+EXAMPLE = REPO / "examples" / "kit-setup.qa.yaml"
+VARIABLES = {"KIT_QA_MEMBER_EMAIL": "member@example.com", "STUDY_AGENT_REGISTRATION_ID": "agent_reg_studyagent"}
+SERVER = "https://qa.agent.syntropi.ai/mcp"
+AGENTS = ("kit", "study-agent")
+
+
+def kit_setup():
+    return load(EXAMPLE, VARIABLES)
+
+
+def run_apply(server: FakeServer, setup=None) -> tuple[int, str]:
+    sessions = FakeSessions(server)
+    out = io.StringIO()
+    code = apply(build_plan(setup or kit_setup(), sessions), sessions, "kit-setup.qa.yaml", out)
+    return code, out.getvalue()
+
+
+def run_approve(server: FakeServer, setup=None, answer=lambda prompt: "approve") -> tuple[int, str]:
+    """The owner runs opp approve on the setup file in their own terminal; it must never act as an agent."""
+    out = io.StringIO()
+    before = len(server.calls)
+    code = approve(setup or kit_setup(), FakeSessions(server), SERVER, ask=answer, out=out, interactive=True)
+    assert {actor for actor, _, _ in server.calls[before:]} <= {"owner"}, "approve opened an agent credential"
+    return code, out.getvalue()
+
+
+class SchemaTests(unittest.TestCase):
+    def test_example_matches_the_schema(self):
+        setup = kit_setup()
+        self.assertEqual(setup.data["environment"], "qa")
+        self.assertTrue(setup.spaces["studies"]["pii_free"])
+
+    def test_missing_variable_is_an_error_not_an_empty_string(self):
+        with self.assertRaisesRegex(SetupError, "KIT_QA_MEMBER_EMAIL"):
+            load(EXAMPLE, {})
+
+    def test_unknown_fields_and_bad_credits_are_refused(self):
+        with self.assertRaisesRegex(SetupError, "schema"):
+            parse("version: 1\nspaces: {a: {title: A, owner_id: x}}\n", {})
+        with self.assertRaisesRegex(SetupError, "schema"):
+            parse("version: 1\nagents: {a: {grant: {per_task_max_credits: '1e9', monthly_commitment_max_credits: '1'}}}\n", {})
+
+    def test_references_to_undeclared_spaces_are_refused(self):
+        with self.assertRaisesRegex(SetupError, "unknown space"):
+            parse("version: 1\nagents: {a: {follows: [{space: nope}]}}\n", {})
+
+    def test_enabled_continuation_needs_its_caps(self):
+        with self.assertRaisesRegex(SetupError, "schema"):
+            parse("version: 1\nspaces: {s: {title: S}}\nhosted_agents: {c: {agent: curator, request: r, "
+                  "read_spaces: [s], continuation: {enabled: true}}}\n", {})
+
+
+class PlanTests(unittest.TestCase):
+    def test_plan_from_nothing(self):
+        server = FakeServer(signed_in_agents=AGENTS)
+        plan = build_plan(kit_setup(), FakeSessions(server))
+        self.assertEqual(server.writes(), [], "plan is read-only")
+        ops = [(a.op, a.key) for a in plan.ordered()]
+        self.assertEqual(ops[:3], [("create", "space:studies"), ("create", "channel:studies:studies"),
+                                   ("ensure", "member:studies:m***@example.com")])
+        self.assertIn(("follow", "follow:kit:studies/studies"), ops)
+        self.assertIn(("approve", "grant:study-agent"), ops)
+        self.assertIn("1 for the owner to approve", render(plan))
+
+    def test_plan_on_a_partial_fixture_shows_only_the_gaps(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        plan = build_plan(kit_setup(), FakeSessions(server))
+        changes = [(a.op, a.key) for a in plan.changes]
+        self.assertEqual(changes, [
+            ("create", "channel:studies:studies"),
+            ("follow", "follow:kit:studies/studies"),   # kit follows the Space, not yet the channel
+            ("follow", "follow:study-agent:studies/studies"),
+            ("approve", "grant:study-agent"),            # live grant is 100 / 1000, the file says 100 / 2000
+        ])
+        grant = next(a for a in plan.actions if a.key == "grant:study-agent")
+        self.assertIn("monthly commitment ceiling: '1000' -> '2000'", "\n".join(grant.lines))
+
+    def test_personal_space_is_never_matched_and_emails_are_masked(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        text = render(build_plan(kit_setup(), FakeSessions(server)))
+        self.assertNotIn("member@example.com", text)
+        self.assertIn("m***@example.com", text)
+
+    def test_unsigned_agent_is_blocked_not_guessed(self):
+        server = FakeServer(signed_in_agents=("kit",))
+        plan = build_plan(kit_setup(), FakeSessions(server))
+        blocked = [a for a in plan.actions if a.op == "blocked"]
+        self.assertEqual([a.key for a in blocked], ["agent:study-agent"])
+        self.assertIn("its follows can't be resolved", blocked[0].summary)
+        self.assertIn("opp agent login study-agent", blocked[0].summary)
+        self.assertIn("1 change(s) can't be resolved yet", render(plan))
+
+    def test_pii_free_mismatch_is_a_conflict_and_apply_writes_nothing(self):
+        server = FakeServer.from_fixture("qa-wrong-pii.json", signed_in_agents=AGENTS)
+        code, out = run_apply(server)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("pii_free", out)
+        self.assertEqual(server.writes(), [])
+
+
+class ApplyTests(unittest.TestCase):
+    def test_apply_from_nothing_runs_in_dependency_order(self):
+        server = FakeServer(signed_in_agents=AGENTS)
+        code, _ = run_apply(server)
+        self.assertEqual(code, EXIT_APPROVALS_PENDING)
+        order = [tool for _, tool, _ in server.writes()]
+        self.assertEqual(order, ["space_create", "space_request_channel", "space_add_member",
+                                 "space_set_follow", "space_set_follow"])
+        space_id = server.spaces[0]["space_id"]
+        channel_id = server.channels[space_id][0]["channel_id"]
+        _, _, channel_args = server.writes()[1]
+        self.assertEqual(channel_args["space_id"], space_id, "the channel uses the Space created in this run")
+        follows = [(actor, args["target"]) for actor, tool, args in server.writes() if tool == "space_set_follow"]
+        self.assertEqual(follows, [("kit", {"level": "channel", "channel_id": channel_id}),
+                                   ("study-agent", {"level": "channel", "channel_id": channel_id})])
+        self.assertTrue(server.spaces[0]["pii_free"])
+
+    def test_second_apply_writes_nothing(self):
+        server = FakeServer(signed_in_agents=AGENTS)
+        run_apply(server)
+        server.calls.clear()
+        code, out = run_apply(server)
+        self.assertEqual(code, EXIT_APPROVALS_PENDING, "the grant still waits for the owner")
+        writes = [(tool, args) for _, tool, args in server.writes()]
+        # Membership can't be read by email, so apply re-sends it and the server confirms nothing changed.
+        self.assertEqual([tool for tool, _ in writes], ["space_add_member"])
+        self.assertIn("No changes.", out)
+
+    def test_after_the_owner_approves_a_rerun_is_a_no_op(self):
+        server = FakeServer(signed_in_agents=AGENTS)
+        run_apply(server)
+        run_approve(server)
+        server.calls.clear()
+        code, out = run_apply(server)
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("No changes.", out)
+        self.assertEqual({tool for _, tool, _ in server.writes()}, {"space_add_member"})
+
+    def test_idempotency_keys_are_stable_per_setup_and_resource(self):
+        setup = kit_setup()
+        self.assertEqual(idempotency_key(setup, "space:studies"), idempotency_key(kit_setup(), "space:studies"))
+        self.assertNotEqual(idempotency_key(setup, "space:studies"), idempotency_key(setup, "channel:studies:studies"))
+        self.assertTrue(8 <= len(idempotency_key(setup, "space:studies")) <= 200)
+
+    def test_a_retried_apply_replays_the_same_create(self):
+        server = FakeServer(signed_in_agents=AGENTS)
+        setup = kit_setup()
+        plan = build_plan(setup, FakeSessions(server))
+        create = next(a for a in plan.actions if a.key == "space:studies")
+        assert create.build is not None
+        first = create.build(plan.ids)
+        server.call("owner", "space_create", first)   # the first attempt landed but its answer was lost
+        server.spaces.clear()                           # ...and isn't listed yet
+        plan = build_plan(setup, FakeSessions(server))
+        build = next(a for a in plan.actions if a.key == "space:studies").build
+        assert build is not None
+        again = build(plan.ids)
+        self.assertEqual(first["idempotency_key"], again["idempotency_key"])
+
+
+REVOKE = ('grant:\n      per_task_max_credits: "100"\n      monthly_commitment_max_credits: "2000"', "grant: null")
+
+
+def kit_with(*replacements: tuple[str, str]):
+    text = EXAMPLE.read_text()
+    for old, new in replacements:
+        assert old in text, old
+        text = text.replace(old, new)
+    return parse(text, VARIABLES)
+
+
+class OwnerApprovalTests(unittest.TestCase):
+    def test_apply_sends_none_of_the_plans_owner_approvals(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        plan = build_plan(kit_setup(), FakeSessions(server))
+        owner_only = {(a.tool, json.dumps(a.build(plan.ids), sort_keys=True)) for a in plan.approvals
+                      if a.tool and a.build}
+        self.assertTrue(owner_only)
+        code, out = run_apply(server)
+        self.assertEqual(code, EXIT_APPROVALS_PENDING)
+        sent = {(tool, json.dumps(args, sort_keys=True)) for _, tool, args in server.calls}
+        self.assertFalse(owner_only & sent)
+        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "1000")
+        self.assertIn("opp approve kit-setup.qa.yaml", out)
+
+    def test_approve_refuses_without_an_interactive_terminal(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        out = io.StringIO()
+        code = approve(kit_setup(), FakeSessions(server), SERVER, ask=lambda _: "approve", out=out, interactive=False)
+        self.assertEqual((code, server.calls), (EXIT_ERROR, []))
+
+    def test_approve_names_the_server_and_the_signed_in_owner_first(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        _, shown = run_approve(server, answer=lambda _: "skip")
+        first = shown.splitlines()[:3]
+        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL, STUDY_AGENT_REGISTRATION_ID", "Signed in as 'Account Owner' <owner@example.com>"])
+
+    def test_the_readme_approve_command_parses(self):
+        import shlex
+        from opp_cli.main import parser
+        line = next(l for l in (REPO / "cli" / "README.md").read_text().splitlines() if l.startswith("opp approve --server"))
+        args = parser().parse_args(shlex.split(line)[1:])
+        self.assertEqual((args.command, args.server, args.file), ("approve", SERVER, "examples/kit-setup.qa.yaml"))
+        self.assertEqual(parser().parse_args(["--server", SERVER, "plan", "f.yaml"]).server, SERVER)
+
+    def test_approve_never_takes_the_server_from_the_setup_file(self):
+        from opp_cli import main as cli
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPP_SERVER": ""}):
+            path = Path(directory) / "setup.yaml"
+            path.write_text("version: 1\nserver: https://agent.syntropi.ai/mcp\n")
+            with mock.patch.object(cli, "LiveSessions") as sessions, self.assertRaises(SystemExit) as stop:
+                cli.main(["approve", str(path)])
+            sessions.assert_not_called()
+            self.assertIn("--server or OPP_SERVER", str(stop.exception))
+
+    def test_owner_can_skip_or_approve_each_change(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        run_approve(server, answer=lambda _: "yes")
+        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "1000", "only 'approve' approves")
+        self.assertEqual(run_approve(server)[0], EXIT_OK)
+        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "2000")
+        code, shown = run_approve(server)
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("Nothing for the owner to approve", shown)
+
+    def test_the_prompt_shows_the_agent_its_registration_and_every_term_live_and_new(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server.grants["agent_reg_studyagent"]["committed_credits"] = "12.5"
+        _, shown = run_approve(server, answer=lambda _: "skip")
+        for text in ("SET the spending grant of linked agent 'study-agent', registration agent_reg_studyagent "
+                     "(named in the setup file)",
+                     "per-Task maximum:           '100' -> '100'",
+                     "monthly commitment ceiling: '1000' -> '2000'",
+                     "committed this month:       '12.5'"):
+            self.assertIn(text, shown)
+
+    def test_the_grant_goes_to_the_named_registration_without_any_agent_sign_in(self):
+        """The owner's terminal has no agent credentials (another OS user or device): nothing changes."""
+        server = FakeServer.from_fixture("qa-partial.json")  # no agent is signed in here
+        code, shown = run_approve(server)
+        self.assertEqual(code, EXIT_OK, shown)
+        self.assertNotIn("opp agent login", shown)
+        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "2000")
+
+    def test_an_agent_signed_in_as_another_registration_is_a_conflict_for_plan_and_apply(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        setup = parse(EXAMPLE.read_text(), {**VARIABLES, "STUDY_AGENT_REGISTRATION_ID": "agent_reg_someoneelse"})
+        plan = build_plan(setup, FakeSessions(server))
+        self.assertIn("agent 'study-agent' here is signed in as agent_reg_studyagent", render(plan))
+        self.assertEqual(run_apply(server, setup=setup)[0], EXIT_ERROR)
+        self.assertEqual(server.writes(), [])
+
+    def test_a_grant_needs_a_registration_in_the_file(self):
+        with self.assertRaisesRegex(SetupError, "registration_id"):
+            parse(EXAMPLE.read_text().replace('    registration_id: "${STUDY_AGENT_REGISTRATION_ID}"\n', ""), VARIABLES)
+
+    def test_a_cap_cut_is_computed_live_and_sent_as_shown(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        cut = kit_with(('per_task_max_credits: "100"', 'per_task_max_credits: "10"'),
+                       ('monthly_commitment_max_credits: "2000"', 'monthly_commitment_max_credits: "500"'))
+        self.assertEqual(run_apply(server, setup=cut)[0], EXIT_APPROVALS_PENDING)
+        code, shown = run_approve(server, setup=cut)
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("monthly commitment ceiling: '1000' -> '500'", shown)
+        grant = server.grants["agent_reg_studyagent"]
+        self.assertEqual((grant["per_task_max_credits"], grant["monthly_commitment_max_credits"]), ("10", "500"))
+
+    def test_a_revoke_needs_no_agent_and_a_revoked_grant_reads_as_revoked(self):
+        server = FakeServer.from_fixture("qa-partial.json")
+        server.grants["agent_reg_studyagent"]["committed_credits"] = "7"
+        revoke = kit_with(REVOKE)
+        code, shown = run_approve(server, setup=revoke)
+        self.assertEqual(code, EXIT_OK, shown)
+        self.assertIn("REVOKE the spending grant of linked agent 'study-agent', registration agent_reg_studyagent", shown)
+        self.assertIn("per-Task maximum:           '100' -> revoked", shown)
+        self.assertFalse(server.grants["agent_reg_studyagent"]["active"])
+        _, shown = run_approve(server, answer=lambda _: "skip")  # the file grants again; the live grant is revoked
+        self.assertIn("per-Task maximum:           revoked -> '100'", shown)
+        self.assertIn("committed this month:       '7'", shown)
+
+    def test_a_grant_that_moves_after_it_was_shown_is_not_sent(self):
+        server = FakeServer.from_fixture("qa-partial.json")
+
+        def moved(_):
+            server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"] = "5000"
+            return "approve"
+
+        code, shown = run_approve(server, answer=moved)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("the live grant changed after it was shown; run opp approve again", shown)
+        self.assertFalse(any(tool == "agent_grant_set" for _, tool, _ in server.calls))
+
+    def test_an_expired_agent_sign_in_blocks_its_follows_for_plan_but_not_the_owners_grant(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server.expired_sign_ins.add("study-agent")
+        plan = build_plan(kit_setup(), FakeSessions(server))
+        self.assertIn("agent 'study-agent' has no working sign-in here, so its follows", render(plan))
+        server.expired_sign_ins.clear()
+        self.assertEqual(run_approve(server)[0], EXIT_OK)
+
+    def test_an_auth_error_prints_one_line_instead_of_a_traceback(self):
+        from opp_cli import main as cli
+        for code, message in (("unsupported_platform", "not supported on Windows yet"),
+                              ("not_signed_in", "The sign-in expired or was revoked; sign in again."),
+                              ("credentials_not_saved", "The new sign-in could not be saved.")):
+            err = io.StringIO()
+            with mock.patch.object(cli._client, "login_owner", side_effect=OppAuthError(code, message)), \
+                    mock.patch("sys.stderr", err):
+                exit_code = cli.main(["--server", SERVER, "login"])
+            self.assertEqual((exit_code, err.getvalue()), (EXIT_ERROR, f"opp: {code}: {message}\n"))
+
+
+HOSTED = """
+version: 1
+environment: qa
+spaces:
+  studies: {title: Studies, pii_free: true}
+hosted_agents:
+  study-curator:
+    agent: curator
+    request: Curate finished studies into knowledge.
+    read_spaces: [studies]
+    write_spaces: [studies]
+    retention: findings
+    continuation:
+      enabled: true
+      per_task_max_credits: "20"
+      total_commitment_max_credits: "200"
+      accepted_rate_card: rc_test
+      expires_at: "2026-12-31T00:00:00.000Z"
+"""
+
+
+def hosted(text=HOSTED, **replacements):
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return parse(text, {})
+
+
+class HostedAgentTests(unittest.TestCase):
+    def enabled(self, setup=None):
+        """A hosted continuation the owner enabled, that has since committed 35 Credits."""
+        server = FakeServer()
+        run_apply(server, setup=setup or hosted())
+        run_approve(server, setup=setup or hosted())
+        self.assertTrue(server.setups[0]["subscription"]["enabled"])
+        server.setups[0]["subscription"]["committed_credits"] = "35"
+        server.calls.clear()
+        return server
+
+    def configure_actions(self, server):
+        return [args["action"] for _, tool, args in server.calls if tool == "agent_configure"]
+
+    def test_hosted_setup_is_configured_and_its_caps_go_to_the_owner(self):
+        server = FakeServer()
+        code, _ = run_apply(server, setup=hosted())
+        self.assertEqual(code, EXIT_APPROVALS_PENDING)
+        self.assertEqual(self.configure_actions(server), ["create"])
+        self.assertEqual(server.calls[-1][2]["configuration"]["read_space_ids"], [server.spaces[0]["space_id"]])
+        self.assertFalse(server.setups[0].get("subscription", {}).get("enabled"))
+        code, _ = run_approve(server, setup=hosted())
+        self.assertEqual(code, 0)
+        self.assertTrue(server.setups[0]["subscription"]["enabled"])
+        server.calls.clear()
+        code, out = run_apply(server, setup=hosted())
+        self.assertEqual((code, server.writes()), (EXIT_OK, []))
+
+    def test_an_enable_waits_until_apply_has_sent_the_configuration(self):
+        server = FakeServer()
+        code, shown = run_approve(server, setup=hosted())
+        self.assertEqual(code, 1)
+        self.assertIn("run opp apply, then opp approve", shown)
+        self.assertEqual(server.writes(), [])
+
+    def test_the_full_live_configuration_and_prices_are_shown(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        _, shown = run_approve(server, setup=hosted(), answer=lambda _: "skip")
+        for text in ("ENABLE hosted continuation of 'study-curator'", "live continuation now: never enabled", "live revision 1",
+                     "per-Task maximum:           off -> '20'", "total commitment ceiling:   off -> '200'",
+                     "accepted rate card:         off -> 'rc_test'", "'2026-12-31T00:00:00.000Z'",
+                     "quiet review interval (s):  off -> off", '"timeout_seconds": 900',
+                     "live prices on rate card 'rc_test':", "compute, Credits per minute:            '0.5'",
+                     "'output': '1500'", "markup:                                 20 %",
+                     "compute price includes the markup:      True"):
+            self.assertIn(text, shown)
+
+    def test_a_configuration_change_after_the_prompt_is_refused_by_its_revision(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+
+        def change_underneath(_):
+            server.setups[0]["revision"] += 1
+            server.setups[0]["configuration"]["request"] = "Something else entirely."
+            return "approve"
+
+        code, shown = run_approve(server, setup=hosted(), answer=change_underneath)
+        self.assertEqual(code, 1)
+        self.assertIn("agent_setup_changed", shown)
+        self.assertFalse(server.setups[0].get("subscription", {}).get("enabled"))
+
+    def test_a_rate_card_that_is_not_live_is_not_resolved_and_cannot_forge_a_line(self):
+        forged = "rc_test\\n  per-Task maximum:           1 Credits"
+        server = FakeServer()
+        run_apply(server, setup=hosted(rc_test=f'"{forged}"'))
+        code, shown = run_approve(server, setup=hosted(rc_test=f'"{forged}"'))
+        self.assertEqual(code, 1)
+        self.assertIn("rate card 'rc_test\\n  per-Task maximum:           1 Credits' is not the live rate card 'rc_test'", shown)
+        self.assertNotIn("\n  per-Task maximum:           1 Credits", shown)
+        server.pricing["rate_card_id"] = "rc_next"
+        code, shown = run_approve(server, setup=hosted())
+        self.assertEqual(code, 1)
+        self.assertIn("rate card 'rc_test' is not the live rate card 'rc_next'", shown)
+        self.assertNotIn("enable", self.configure_actions(server))
+
+    def test_lower_caps_or_an_earlier_expiry_on_an_enabled_continuation_go_to_the_owner(self):
+        server = self.enabled()
+        lowered = hosted(**{'per_task_max_credits: "20"': 'per_task_max_credits: "5"', '"200"': '"50"',
+                            "2026-12-31": "2026-12-20"})
+        self.assertIn("change hosted continuation for 'study-curator' at 5", render(build_plan(lowered, FakeSessions(server))))
+        code, _ = run_apply(server, setup=lowered)
+        self.assertEqual((code, server.writes()), (EXIT_APPROVALS_PENDING, []))
+        code, shown = run_approve(server, setup=lowered)
+        self.assertEqual(code, 0)
+        for text in ("CHANGE hosted continuation", "enabled, '35' Credits committed",
+                     "note: this restarts the continuation's schedule: O++ checks at once and re-anchors quiet review",
+                     "per-Task maximum:           '20' -> '5'", "total commitment ceiling:   '200' -> '50'",
+                     "expires at:                 '2026-12-31T00:00:00.000Z' -> '2026-12-20T00:00:00.000Z'"):
+            self.assertIn(text, shown)
+        live = server.setups[0]["subscription"]
+        self.assertEqual((live["per_task_max_credits"], live["total_commitment_max_credits"], live["expires_at"]),
+                         ("5", "50", "2026-12-20T00:00:00.000Z"))
+        server.calls.clear()
+        self.assertEqual((run_apply(server, setup=lowered)[0], server.writes()), (EXIT_OK, []))
+
+    def test_an_unchanged_enabled_continuation_is_not_sent_again(self):
+        server = self.enabled()
+        self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
+        code, shown = run_approve(server, setup=hosted(**{'"20"': '"20.0"'}))  # the same amount, written differently
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing for the owner to approve", shown)
+        self.assertEqual(server.writes(), [])
+
+    def test_removing_quiet_review_is_planned_and_sent(self):
+        with_quiet = HOSTED + "      quiet_review_interval_seconds: 3600\n"
+        server = self.enabled(hosted(with_quiet))
+        self.assertEqual(server.setups[0]["subscription"]["quiet_review_interval_seconds"], 3600)
+        plan = build_plan(hosted(), FakeSessions(server))
+        self.assertEqual([a.key for a in plan.approvals], ["hosted:study-curator:continuation"])
+        code, shown = run_approve(server, setup=hosted())
+        self.assertEqual(code, 0)
+        self.assertIn("quiet review interval (s):  3600 -> off", shown)
+        enable = next(args for _, tool, args in server.calls if tool == "agent_configure")
+        self.assertNotIn("quiet_review_interval_seconds", enable)
+        self.assertNotIn("quiet_review_interval_seconds", server.setups[0]["subscription"])
+
+    def test_a_running_task_fails_only_that_change_and_says_to_stop_it(self):
+        server = self.enabled(hosted(HOSTED + AGENT_GRANT))
+        server.signed_in.add("study-agent")
+        server.setups[0]["subscription"]["current_task_id"] = "task_running"
+        server.tasks["task_running"] = "running"
+        lowered = hosted(HOSTED + AGENT_GRANT.replace('"2000"', '"3000"'), **{'"200"': '"100"'})
+        code, shown = run_approve(server, setup=lowered)
+        self.assertEqual(code, 1)
+        self.assertIn("current Task is still running; stop that Task first, then run opp approve again", shown)
+        self.assertEqual(server.setups[0]["subscription"]["total_commitment_max_credits"], "200")
+        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "3000",
+                         "the grant in the same run was still sent")
+
+    def test_a_finished_task_does_not_block_a_change(self):
+        server = self.enabled()
+        server.setups[0]["subscription"]["current_task_id"] = "task_done"
+        server.tasks["task_done"] = "succeeded"
+        code, _ = run_approve(server, setup=hosted(**{'"200"': '"100"'}))
+        self.assertEqual(code, 0)
+        self.assertEqual(server.setups[0]["subscription"]["total_commitment_max_credits"], "100")
+
+    def test_a_total_below_committed_is_not_resolved_and_suggests_disabling(self):
+        server = self.enabled()  # 35 Credits committed
+        below = hosted(**{'"200"': '"30"'})
+        plan = build_plan(below, FakeSessions(server))
+        self.assertEqual([a.op for a in plan.actions if a.key.startswith("hosted:study-curator:")], ["blocked"])
+        self.assertIn("set continuation.enabled: false and run opp approve", render(plan))
+        code, shown = run_approve(server, setup=below)
+        self.assertEqual(code, 1)
+        self.assertEqual(server.writes(), [])
+        self.assertNotIn("already committed", render(build_plan(hosted(**{'"200"': '"40"'}), FakeSessions(server))))
+
+    def test_disabling_stops_the_continuation(self):
+        server = self.enabled()
+        off = hosted(**{"enabled: true": "enabled: false"})
+        code, shown = run_approve(server, setup=off)
+        self.assertEqual(code, 0)
+        self.assertIn("DISABLE hosted continuation of 'study-curator'", shown)
+        self.assertIn("note: disabling also cancels the continuation's running Task, if there is one", shown)
+        self.assertFalse(server.setups[0].get("subscription", {}).get("enabled"))
+
+    def test_changing_the_request_updates_then_needs_a_new_approval(self):
+        server = self.enabled()
+        changed = hosted(**{"Curate finished": "Curate delivered"})
+        warning = "O++ turns its enabled continuation off and cancels its running Task, if any, until the owner approves it again"
+        self.assertIn(warning, render(build_plan(changed, FakeSessions(server))))
+        code, out = run_apply(server, setup=changed)
+        self.assertEqual(code, EXIT_APPROVALS_PENDING)
+        self.assertIn(f"done: update hosted setup 'study-curator' configuration ({warning})", out)
+        self.assertEqual(self.configure_actions(server), ["update"])
+        self.assertFalse(server.setups[0]["subscription"]["enabled"])
+        code, shown = run_approve(server, setup=changed)
+        self.assertEqual(code, 0)
+        self.assertIn("note: this restarts the continuation's schedule", shown)
+        self.assertTrue(server.setups[0]["subscription"]["enabled"])
+
+
+AGENT_GRANT = """agents:
+  study-agent:
+    registration_id: agent_reg_studyagent
+    grant:
+      per_task_max_credits: "100"
+      monthly_commitment_max_credits: "2000"
+"""
+
+
+
+def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, str] | None = None) -> tuple[int, str, str]:
+    """The real opp entry point on a setup file, with the fake standing in for whichever server it chose."""
+    from opp_cli import main as cli
+    out, err = io.StringIO(), io.StringIO()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "setup.yaml"
+        path.write_text(text)
+        with mock.patch.dict(os.environ, {"OPP_SERVER": "", **(environ or {})}), \
+                mock.patch.object(cli, "LiveSessions", lambda server: FakeSessions(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main([part if part != "FILE" else str(path) for part in argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+NOTES = 'version: 1\nspaces:\n  notes: {title: Notes, purpose: "notes ${GITHUB_TOKEN:-none}"}\n'
+
+
+class SetupFileBoundaryTests(unittest.TestCase):
+    """An agent may write the setup file; the owner runs it under their own sign-in."""
+
+    def test_the_owners_environment_never_reaches_the_server(self):
+        fake = FakeServer()
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, "FILE"], NOTES, {"GITHUB_TOKEN": "ghp_owners_secret"})
+        self.assertEqual(code, EXIT_OK)
+        self.assertNotIn("ghp_owners_secret", json.dumps(fake.calls))
+        self.assertEqual(fake.spaces[-1]["purpose"], "notes none")
+        self.assertIn("From --var:  none", out)
+        self.assertIn("done: create Space 'Notes'", out)
+        with self.assertRaisesRegex(SystemExit, "pass --var GITHUB_TOKEN=.*never reads it from the environment"):
+            run_main(FakeServer(), ["plan", "--server", SERVER, "FILE"], NOTES.replace(":-none", ""),
+                     {"GITHUB_TOKEN": "ghp_owners_secret"})
+
+    def test_plan_apply_and_approve_list_every_name_filled_from_var(self):
+        named = ["--var", "GITHUB_TOKEN=public-note", "--var", "UNUSED=x"]
+        for command in ("plan", "apply"):
+            _, out, _ = run_main(FakeServer(), [command, "--server", SERVER, *named, "FILE"], NOTES)
+            self.assertEqual(out.splitlines()[:2], [f"O++ server:  {SERVER}", "From --var:  GITHUB_TOKEN"], command)
+        _, shown = run_approve(FakeServer(), setup=parse(NOTES, {"GITHUB_TOKEN": "public-note"}))
+        self.assertEqual(shown.splitlines()[1], "From --var:  GITHUB_TOKEN")
+
+    def test_the_server_comes_only_from_the_command_line_and_a_different_one_in_the_file_is_refused(self):
+        production = NOTES + "server: https://agent.syntropi.ai/mcp\nenvironment: qa\n"
+        for command in ("plan", "apply", "approve"):
+            fake = FakeServer()
+            with self.assertRaisesRegex(SystemExit, "--server or OPP_SERVER"):
+                run_main(fake, [command, "FILE"], production)
+            with self.assertRaisesRegex(SystemExit, "the setup file is for https://agent.syntropi.ai/mcp.*nothing was sent"):
+                run_main(fake, [command, "--server", SERVER, "FILE"], production)
+            self.assertEqual(fake.calls, [], command)
+        code, out, _ = run_main(FakeServer(), ["plan", "FILE"], NOTES.replace("${GITHUB_TOKEN:-none}", "n") +
+                                f"server: {SERVER}\n", {"OPP_SERVER": SERVER})
+        self.assertEqual((code, out.splitlines()[0]), (2, f"O++ server:  {SERVER}"))
+
+    def test_a_padded_title_is_refused_and_a_block_scalar_purpose_never_drifts(self):
+        with self.assertRaisesRegex(SetupError, "spaces.notes.title: O\\+\\+ trims"):
+            parse("version: 1\nspaces:\n  notes: {title: 'Notes '}\n", {})
+        text = "version: 1\nspaces:\n  notes:\n    title: Notes\n    purpose: |\n      Long notes.\n      Kept here.\n"
+        fake = FakeServer()
+        run_apply(fake, setup=parse(text, {}))
+        self.assertEqual(fake.spaces[-1]["purpose"], "Long notes.\nKept here.")
+        self.assertIn("No changes.", render(build_plan(parse(text, {}), FakeSessions(fake))))
+
+    def test_yaml_syntax_errors_are_one_line_not_a_traceback(self):
+        with self.assertRaisesRegex(SystemExit, "setup.yaml: not valid YAML"):
+            run_main(FakeServer(), ["validate", "FILE"], "version: 1\nspaces: {a: [\n")
+
+    def test_refusals_and_invalid_arguments_print_one_line(self):
+        from opp_cli import main as cli
+        from opp_cli._client import InputValidationError, OppToolError
+        from opp_client import OppTransportError
+        unsafe = "~/.config/opp/credentials/qa must be yours with mode 0700; fix it or set OPP_CONFIG_DIR."
+        for error, line in ((OppToolError("internal_error", "Try again."), "opp: internal_error: Try again.\n"),
+                            (OppTransportError("outcome_unknown", "Connection cut. The request may have run, so it was "
+                                               "not repeated."), "opp: outcome_unknown: Connection cut. The request may "
+                                                                 "have run, so it was not repeated.\n"),
+                            (OppAuthError("credentials_dir_unsafe", unsafe), f"opp: credentials_dir_unsafe: {unsafe}\n"),
+                            (InputValidationError("space_create", "title", "too long"),
+                             "opp: invalid_request: space_create: title: too long\n")):
+            err = io.StringIO()
+            with mock.patch.object(cli._client, "login_owner", side_effect=error), mock.patch("sys.stderr", err):
+                self.assertEqual(cli.main(["--server", SERVER, "login"]), EXIT_ERROR)
+            self.assertEqual(err.getvalue(), line)
+
+
+class HostedConfigurationTests(unittest.TestCase):
+    """O++ trims request and replaces the whole configuration on update; the plan compares what O++ stores."""
+
+    def enabled(self, setup):
+        server = FakeServer()
+        run_apply(server, setup=setup)
+        self.assertEqual(run_approve(server, setup=setup)[0], EXIT_OK)
+        self.assertTrue(server.setups[0]["subscription"]["enabled"])
+        server.calls.clear()
+        return server
+
+    def test_a_block_scalar_request_matches_after_apply_and_never_cancels_the_task(self):
+        block = hosted(**{"request: Curate finished studies into knowledge.":
+                          "request: |\n      Curate finished studies into knowledge.\n      Post a summary.\n"})
+        server = self.enabled(block)
+        self.assertEqual(server.setups[0]["configuration"]["request"],
+                         "Curate finished studies into knowledge.\nPost a summary.")
+        for _ in range(3):
+            self.assertEqual(run_apply(server, setup=block)[0], EXIT_OK)
+            _, shown = run_approve(server, setup=block)
+            self.assertIn("Nothing for the owner to approve", shown)
+        self.assertEqual(server.writes(), [])
+        self.assertTrue(server.setups[0]["subscription"]["enabled"])
+
+    def test_removing_post_spaces_revokes_them_with_a_per_field_diff(self):
+        posting = hosted(**{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+        server = self.enabled(posting)
+        studies = server.spaces[0]["space_id"]
+        self.assertEqual(server.setups[0]["configuration"]["discussion"]["private_post_space_ids"], [studies])
+        shown = render(build_plan(hosted(), FakeSessions(server)))
+        self.assertIn(f"~ update hosted setup 'study-curator' configuration (O++ turns its enabled continuation off", shown)
+        self.assertIn(f"discussion:                 {{'private_post_space_ids': ['{studies}'], ", shown)
+        self.assertIn("-> off", shown)
+        run_apply(server, setup=hosted())
+        self.assertNotIn("discussion", server.setups[0]["configuration"])
+        self.assertEqual(run_approve(server, setup=hosted())[0], EXIT_OK)
+        self.assertIn("No changes.", render(build_plan(hosted(), FakeSessions(server))))
+
+    def test_an_owner_setting_the_file_cant_express_shows_before_an_update_would_clear_it(self):
+        server = self.enabled(hosted())
+        server.setups[0]["configuration"]["public_research_queries"] = ["agent memory benchmarks"]
+        shown = render(build_plan(hosted(), FakeSessions(server)))
+        self.assertIn("public_research_queries:    ['agent memory benchmarks'] -> []", shown)
+
+    def test_an_inferred_destination_is_not_a_change(self):
+        server = self.enabled(hosted())
+        self.assertEqual(server.setups[0]["configuration"]["destination_space_id"], server.spaces[0]["space_id"])
+        self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
+
+
+class ApproveExitTests(unittest.TestCase):
+    def test_a_skipped_change_leaves_approve_unfinished(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        code, shown = run_approve(server, answer=lambda _: "skip")
+        self.assertEqual(code, EXIT_APPROVALS_PENDING)
+        self.assertIn("change(s) skipped; they are still waiting", shown)
+
+    def test_ctrl_d_at_the_prompt_skips_the_rest_without_a_traceback(self):
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+
+        def eof(_):
+            raise EOFError
+
+        code, shown = run_approve(server, answer=eof)
+        self.assertEqual((code, server.writes()), (EXIT_APPROVALS_PENDING, []))
+        self.assertIn("skipped, with every change after it", shown)
+
+
+if __name__ == "__main__":
+    unittest.main()

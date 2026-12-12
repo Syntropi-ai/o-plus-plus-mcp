@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opp-cli"
+version = "0.1.0"
+description = "opp: O++ agent sign-in, stdio MCP proxy, event runner and setup-file plan/apply"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+dependencies = ["opp-client~=0.1", "PyYAML>=6", "jsonschema>=4.18"]
+
+[project.scripts]
+opp = "opp_cli.main:main"
+
+[tool.setuptools]
+packages = ["opp_cli"]
+
+[tool.setuptools.package-data]
+opp_cli = ["opp-setup.schema.json"]

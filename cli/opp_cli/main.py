@@ -1,0 +1,225 @@
+"""The `opp` command line."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import Sequence
+
+from . import __version__, _client
+from .apply import EXIT_ERROR, EXIT_OK
+from .setup_file import Setup, SetupError, load
+
+
+class LiveSessions:
+    """Typed tools as the owner and as each linked agent, each session opened once per run."""
+
+    def __init__(self, server: str):
+        self.server = server
+        self._owner: _client.OppTools | None = None
+        self._agents: dict[str, _client.OppTools | None] = {}
+
+    def owner(self) -> _client.OppTools:
+        if self._owner is None:
+            self._owner = _client.OppTools(_client.owner_transport(self.server))
+        return self._owner
+
+    def agent(self, name: str) -> _client.OppTools | None:
+        if name not in self._agents:
+            transport = _client.agent_transport(self.server, name)
+            self._agents[name] = None if transport is None else _client.OppTools(transport)
+        return self._agents[name]
+
+
+PLAN_EXIT_CHANGES = 2
+
+
+def _server(args: argparse.Namespace, setup: Setup | None = None) -> str:
+    """Only --server or OPP_SERVER: a setup file may be agent-written, so it never picks where the owner acts."""
+    server = args.server or os.environ.get("OPP_SERVER")
+    if not server:
+        raise SystemExit("opp: name the O++ server with --server or OPP_SERVER (never taken from a setup file)")
+    named = setup.data.get("server") if setup else None
+    if named and named.rstrip("/") != server.rstrip("/"):
+        raise SystemExit(f"opp: the setup file is for {named}, but the server you chose is {server}; nothing was sent")
+    return server
+
+
+def _variables(pairs: Sequence[str]) -> dict[str, str]:
+    """--var values only; the environment is never read, so it can't leak into server-side text."""
+    variables: dict[str, str] = {}
+    for pair in pairs:
+        name, separator, value = pair.partition("=")
+        if not separator:
+            raise SystemExit(f"opp: --var takes NAME=VALUE, got {pair!r}")
+        variables[name] = value
+    return variables
+
+
+def _load(args: argparse.Namespace) -> Setup:
+    try:
+        return load(args.file, _variables(args.var))
+    except SetupError as error:
+        raise SystemExit(f"opp: {args.file}: {error}") from error
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    _client.login_owner(_server(args))
+    print("Signed in as the account owner.")
+    print("This sign-in is stored in your opp config directory. Any agent running as this same OS user can read it\n"
+          "and act as you, including approving its own grants. Run opp login and opp approve as a separate OS user,\n"
+          "or on a separate device, from your agents.")
+    return EXIT_OK
+
+
+def cmd_agent_login(args: argparse.Namespace) -> int:
+    status = _client.login_agent(_server(args), args.name)
+    state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
+    print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
+    print(f"Its registration is {status.get('registration_id')}: name it as agents.{args.name}.registration_id in a "
+          "setup file that gives it a grant.")
+    return EXIT_OK
+
+
+def cmd_agent_mcp(args: argparse.Namespace) -> int:
+    from .agent import serve_stdio
+
+    transport = _client.agent_transport(_server(args), args.name)
+    if transport is None:
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+    serve_stdio(args.name, transport)
+    return EXIT_OK
+
+
+def cmd_agent_run(args: argparse.Namespace) -> int:
+    from .agent import CommandFailed, EventRunner, cursor_path
+
+    events = list(args.event)
+    setup = _load(args) if args.file else None
+    if setup is not None and not events:
+        events = list(setup.agents.get(args.name, {}).get("events", []))
+    if not events:
+        raise SystemExit("opp: name events with --event, or a setup file listing this agent's events")
+    server = _server(args, setup)
+    transport = _client.agent_transport(server, args.name)
+    if transport is None:
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+    runner = EventRunner(args.name, transport, args.on_event, events, cursor_path(server, args.name, events),
+                         stop_on_error=args.stop_on_error, skip_failed=args.skip_failed)
+    if args.once:
+        try:
+            runner.poll_once()
+        except CommandFailed as failure:
+            print(f"opp: {failure}; the cursor was kept", file=sys.stderr)
+            return EXIT_ERROR
+        return EXIT_OK
+    try:
+        runner.run_forever()
+    except KeyboardInterrupt:
+        return 130
+    return EXIT_OK
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    from .plan import build_plan, context, render
+
+    setup = _load(args)
+    server = _server(args, setup)
+    print(context(setup, server))
+    plan = build_plan(setup, LiveSessions(server))
+    print(render(plan))
+    if plan.conflicts or plan.blocked:
+        return EXIT_ERROR
+    return PLAN_EXIT_CHANGES if plan.changes else EXIT_OK
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    from .apply import apply
+    from .plan import build_plan, context, render
+
+    setup = _load(args)
+    server = _server(args, setup)
+    print(context(setup, server))
+    sessions = LiveSessions(server)
+    plan = build_plan(setup, sessions)
+    print(render(plan))
+    return apply(plan, sessions, str(args.file))
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    from .approve import approve
+
+    setup = _load(args)
+    server = _server(args, setup)
+    return approve(setup, LiveSessions(server), server)
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    setup = _load(args)
+    print(f"{args.file}: valid (setup {setup.digest[:12]})")
+    return EXIT_OK
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(prog="opp", description="O++ from the command line.")
+    root.add_argument("--version", action="version", version=f"opp {__version__}")
+    server_help = "O++ MCP endpoint, such as https://qa.agent.syntropi.ai/mcp (or OPP_SERVER)"
+    root.add_argument("--server", help=server_help)
+    # Every command also takes --server after its name; SUPPRESS keeps a root --server when it's absent there.
+    with_server = argparse.ArgumentParser(add_help=False)
+    with_server.add_argument("--server", default=argparse.SUPPRESS, help=server_help)
+    commands = root.add_subparsers(dest="command", required=True)
+
+    def with_file(command: argparse.ArgumentParser) -> None:
+        command.add_argument("file", help="setup file (YAML or JSON)")
+        command.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
+                             help="set a ${NAME} used in the setup file")
+
+    commands.add_parser("login", parents=[with_server], help="sign in as the account owner (device code)").set_defaults(run=cmd_login)
+
+    agent = commands.add_parser("agent", help="linked agents").add_subparsers(dest="agent_command", required=True)
+    login = agent.add_parser("login", parents=[with_server], help="sign a linked agent in and store its credential")
+    login.add_argument("name")
+    login.set_defaults(run=cmd_agent_login)
+    mcp = agent.add_parser("mcp", parents=[with_server], help="run a stdio MCP server that acts as this agent")
+    mcp.add_argument("name")
+    mcp.set_defaults(run=cmd_agent_mcp)
+    run = agent.add_parser("run", parents=[with_server], help="wait for O++ Events and run a command for each (event JSON on stdin)")
+    run.add_argument("name")
+    run.add_argument("--on-event", required=True, metavar="CMD",
+                     help='shell command per event, such as "claude -p ..." or "codex exec resume ..."')
+    run.add_argument("--event", action="append", default=[], help="event name; repeat for more")
+    run.add_argument("--setup", dest="file", help="take this agent's events from a setup file")
+    run.add_argument("--var", action="append", default=[], metavar="NAME=VALUE")
+    run.add_argument("--once", action="store_true", help="one long poll, then exit")
+    run.add_argument("--stop-on-error", action="store_true", help="exit when the command fails")
+    run.add_argument("--skip-failed", action="store_true",
+                     help="move past a page whose command failed (default: keep the cursor and retry with backoff)")
+    run.set_defaults(run=cmd_agent_run)
+
+    for name, handler, text in (("plan", cmd_plan, "show what apply would change"),
+                                ("apply", cmd_apply, "make O++ match the setup file"),
+                                ("validate", cmd_validate, "check a setup file against the schema"),
+                                ("approve", cmd_approve,
+                                 "the account owner reviews and sends the setup file's grant and spending changes")):
+        command = commands.add_parser(name, parents=[with_server], help=text)
+        with_file(command)
+        command.set_defaults(run=handler)
+    return root
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return args.run(args)
+    except _client.OppError as error:  # not signed in, expired, unsupported_platform (Windows), or refused by O++
+        print(f"opp: {error.code}: {error.message}", file=sys.stderr)
+        return EXIT_ERROR
+    except _client.InputValidationError as error:  # nothing was sent
+        print(f"opp: invalid_request: {error}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

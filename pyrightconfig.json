@@ -1,0 +1,7 @@
+{
+  "include": ["cli", "client/python"],
+  "exclude": ["**/__pycache__", "**/build"],
+  "extraPaths": ["client/python", "cli"],
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "standard"
+}
