@@ -598,17 +598,27 @@ class AgentCredentialAuth(AuthProvider):
     def revoke(self) -> None:
         """Revoke the whole registration at the provider, then forget it locally."""
         with self._lock, self.store.locked():
-            saved = self._load()
-            identity = saved["registration"].get("identity") or {}
-            refresh = (identity.get("refresh_token") or {}).get("value")
-            form = ({"token": refresh, "token_type_hint": "refresh_token"} if refresh else
-                    {"token": identity["assertion"], "token_type_hint": "identity_assertion"})
-            resp = _http.post_form(saved["revocation_endpoint"], form)
-            if resp.status != 200:
-                _auth_response(resp, "Revocation")
-                raise OppAuthError(f"http_{resp.status}", f"Revocation returned HTTP {resp.status}.")
+            self.revoke_registration(self._load())
             self.store.delete()
             self._access = None
+
+    @staticmethod
+    def revoke_registration(record: Mapping[str, Any]) -> None:
+        """Revoke the registration a saved record holds, at the provider; no file is read, locked or changed.
+        The one place the revocation request is built. Raises OppAuthError ``not_revocable`` for a record that
+        names no revocation endpoint or holds no token, and the provider's refusal as it answered."""
+        registration = record.get("registration")
+        identity = (registration.get("identity") if isinstance(registration, Mapping) else None) or {}
+        refresh = (identity.get("refresh_token") or {}).get("value")
+        token = refresh or identity.get("assertion")
+        endpoint = record.get("revocation_endpoint")
+        if not endpoint or not token:
+            raise OppAuthError("not_revocable", "The saved registration names no revocation endpoint or token.")
+        resp = _http.post_form(endpoint, {"token": token,
+                                          "token_type_hint": "refresh_token" if refresh else "identity_assertion"})
+        if resp.status != 200:
+            _auth_response(resp, "Revocation")
+            raise OppAuthError(f"http_{resp.status}", f"Revocation returned HTTP {resp.status}.")
 
     def _refresh_assertion(self, saved: Dict[str, Any]) -> Dict[str, Any]:
         refresh = ((saved["registration"].get("identity") or {}).get("refresh_token") or {}).get("value")
