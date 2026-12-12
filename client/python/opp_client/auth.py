@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Tuple
 
 from . import _http
-from .errors import OppAuthError, OppTransportError
+from .errors import OppAuthError, OppError, OppTransportError
 
 
 
@@ -598,8 +598,9 @@ class AgentCredentialAuth(AuthProvider):
     @staticmethod
     def revoke_registration(record: Any) -> None:
         """Revoke the registration a saved record holds, at the provider; no file is read, locked or changed.
-        The one place the revocation request is built. Any 2xx is success. Raises OppAuthError ``not_revocable``
-        when nothing was sent (no https revocation endpoint or no token, or a malformed record), OppTransportError
+        The one place the revocation request is built. Any 2xx is success. Raises only OppError (Ctrl-C aside):
+        OppAuthError ``not_revocable`` when nothing was sent and nothing ever could be (no usable https
+        revocation endpoint, no token, a malformed record, or a request that can't be built), OppTransportError
         (retryable) for a network error, 408, 429 or 5xx, and OppAuthError with the provider's code otherwise."""
         registration = record.get("registration") if isinstance(record, Mapping) else None
         identity = registration.get("identity") if isinstance(registration, Mapping) else None
@@ -611,12 +612,23 @@ class AgentCredentialAuth(AuthProvider):
         if not isinstance(endpoint, str) or not endpoint or not isinstance(token, str) or not token:
             raise OppAuthError("not_revocable", "The saved registration names no revocation endpoint or token; "
                                                 "nothing was sent.")
-        try:  # never send a token anywhere but an https endpoint (or a local development server)
+        try:  # never send a token anywhere but an https endpoint (or a local development server) with a plain host
             require_https(endpoint, "The revocation endpoint")
-        except OppAuthError as exc:
-            raise OppAuthError("not_revocable", f"{exc.message}; nothing was sent.") from exc
-        resp = _http.post_form(endpoint, {"token": token,
-                                          "token_type_hint": "refresh_token" if refresh else "identity_assertion"})
+            parts = urllib.parse.urlsplit(endpoint)
+            if not parts.hostname or parts.username is not None or parts.password is not None:
+                raise OppAuthError("insecure_url", f"The revocation endpoint names no plain host: {endpoint}")
+            parts.port  # noqa: B018 - raises ValueError for a port that isn't a number
+        except (OppAuthError, ValueError) as exc:
+            raise OppAuthError("not_revocable", f"The revocation endpoint can't be used ({exc}); nothing was "
+                                                "sent.") from exc
+        try:
+            resp = _http.post_form(endpoint, {"token": token,
+                                              "token_type_hint": "refresh_token" if refresh else "identity_assertion"})
+        except OppError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the request couldn't be built (e.g. a host http.client can't encode)
+            raise OppAuthError("not_revocable", f"The revocation request couldn't be sent ({type(exc).__name__}); "
+                                                "nothing was sent.") from exc
         if 200 <= resp.status < 300:
             return
         if resp.status == 408:  # the provider timed the request out: like 429 and 5xx, it may yet succeed

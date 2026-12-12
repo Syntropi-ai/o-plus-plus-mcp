@@ -711,7 +711,13 @@ class ClientContractTests(Base):
         self.assertEqual(self.state.revoke_requests[-1], {"token": "an-assertion",
                                                           "token_type_hint": "identity_assertion"})
         for record in ({**saved, "revocation_endpoint": None}, {**saved, "revocation_endpoint": "nonsense"},
-                       {**saved, "revocation_endpoint": "http://auth.example.test/revoke"}, ["not", "a", "record"],
+                       {**saved, "revocation_endpoint": "http://auth.example.test/revoke"},
+                       {**unclaimed, "revocation_endpoint": "http://auth.example.test/revoke"},
+                       {**saved, "revocation_endpoint": "https://[bad/revoke"},
+                       {**saved, "revocation_endpoint": "https://user:pw@auth.example.test/revoke"},
+                       {**saved, "revocation_endpoint": "https:///revoke"},
+                       {**saved, "revocation_endpoint": "https://auth.example.test:port/revoke"},
+                       {**saved, "revocation_endpoint": "https://\u0130.example/revoke"}, ["not", "a", "record"],
                        {**saved, "registration": {**registration, "identity": "not a mapping"}},
                        {**saved, "registration": {**registration, "identity": {"refresh_token": "flat"}}}):
             with self.subTest(record=record), self.assertRaises(OppAuthError) as ctx:
