@@ -555,7 +555,8 @@ def _diff_agents(plan: Plan, live: LiveState) -> None:
             if signed_in_as is None:  # the agent sets them itself, under its own sign-in
                 plan.actions.append(Action(FOLLOWS, f"agent:{name}", "info",
                                            f"follows left for the agent: {name!r} isn't signed in here, so it runs "
-                                           f"`opp apply --as-agent {plain(name)} <setup file>` under its own sign-in"))
+                                           f"`opp apply --as-agent {plain(name)} <setup file>` under its own sign-in, "
+                                           "with the same --var values"))
             else:
                 _diff_follows(plan, live, name, agent)
         for event in agent.get("events", []):

@@ -1097,7 +1097,7 @@ class AgentLoginTests(unittest.TestCase):
     def test_end_of_input_at_the_code_prompt_is_one_line(self):
         code, _, err = self.login(["kit"], mock.Mock(isatty=lambda: True), [EOFError])
         self.assertEqual(code, EXIT_ERROR)
-        self.assertIn("opp: agent login needs an interactive terminal", err)
+        self.assertEqual(err.splitlines()[-1], "opp: claim abandoned; nothing changed. Run the same command again to resume.")
         self.assertNotIn("Traceback", err)
 
     def test_an_abandoned_replace_keeps_the_old_credential_and_the_next_one_finishes_it(self):
@@ -1121,7 +1121,7 @@ class AgentLoginTests(unittest.TestCase):
         self.assertIn("opp apply --as-agent kit <file>", out)
         self.assertIn("agent_reg_2", out)
 
-    def test_a_failed_revoke_is_said_and_leaves_no_copy(self):
+    def test_a_failed_revoke_is_said_and_the_next_login_retries_it(self):
         self.claimed_kit()
         self.provider.post_form = lambda url, form, **_: FakeProvider.reply(503, {"error": "unavailable"})
         from opp_client import auth
@@ -1129,8 +1129,13 @@ class AgentLoginTests(unittest.TestCase):
             code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"])
         self.assertEqual(code, EXIT_OK)
         self.assertIn("could NOT be revoked (unavailable)", out)
-        self.assertEqual([p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"],
-                         ["agent-kit.json"])
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        self.assertTrue(retired.exists(), "kept, so the old registration can still be revoked")
+        self.provider.calls.clear()
+        self.assertEqual(self.login(["kit"], io.StringIO(""))[0], EXIT_OK)  # any later login revokes it first
+        self.assertEqual(self.provider.calls, [(f"{FakeProvider.BASE}/revoke",
+                                                {"token": "refresh-1", "token_type_hint": "refresh_token"})])
+        self.assertFalse(retired.exists())
 
 
 class AgentNameTests(unittest.TestCase):
@@ -1166,7 +1171,7 @@ class Pass2f6162Tests(unittest.TestCase):
             code = apply(build_plan(hosted(), FakeSessions(server)), FakeSessions(server), "f", out)
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("create keys for that setup are used up", out.getvalue())
-        self.assertIn("Rename the setup or change the file", out.getvalue())
+        self.assertIn("Rename the setup or change its settings", out.getvalue())
         self.assertNotIn("run it again", out.getvalue())
 
     def test_a_var_path_shows_an_escaped_hosted_name_as_the_plan_does(self):

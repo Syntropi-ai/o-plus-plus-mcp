@@ -108,8 +108,8 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
         raise SystemExit(NEEDS_TERMINAL)
     try:
         status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
-    except EOFError:
-        raise SystemExit(NEEDS_TERMINAL) from None
+    except EOFError:  # end of input at the code prompt of a real terminal
+        raise SystemExit("opp: claim abandoned; nothing changed. Run the same command again to resume.") from None
     if args.replace and status.get("old_registration_id"):
         old = plain(status["old_registration_id"])
         revoked = (f"The old registration {old} was revoked." if status.get("revoke_error") is None else
@@ -242,7 +242,8 @@ def parser() -> argparse.ArgumentParser:
     login = agent.add_parser("login", parents=[with_server], help="sign a linked agent in and store its credential")
     login.add_argument("name")
     login.add_argument("--replace", action="store_true",
-                       help="discard the saved registration and register anew (needs a new owner approval)")
+                       help="register anew; the saved one stays until the new one is claimed, then is revoked "
+                            "(needs a new owner approval)")
     login.set_defaults(run=cmd_agent_login)
     mcp = agent.add_parser("mcp", parents=[with_server], help="run a stdio MCP server that acts as this agent")
     mcp.add_argument("name")

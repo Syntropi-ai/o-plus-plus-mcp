@@ -196,8 +196,6 @@ class DocumentedCommandsRun(unittest.TestCase):
                         code = cli.main(argv)
                     except SystemExit as stop:  # --version and --stop-on-error exit; argparse exits 2
                         code = stop.code if isinstance(stop.code, int) else 1
-                    except EOFError:  # `opp agent login` with no terminal to type the claim code into
-                        code = 1
                 results.append((role, argv, code, out.getvalue() + err.getvalue()))
         self.fake = fake
         self.mcp_replies = [json.loads(line) for line in mcp_output.getvalue().splitlines()]
@@ -286,11 +284,9 @@ class DocumentedCommandsRun(unittest.TestCase):
                             mock.patch.object(AgentCredentialAuth, "start_claim",
                                               lambda auth, login_hint=None: {"verification_uri": "https://claim.example/x"}), \
                             mock.patch("builtins.input", side_effect=EOFError), \
+                            mock.patch.object(cli, "_has_terminal", lambda: False), \
                             mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-                        try:
-                            code = cli.main(argv)
-                        except (SystemExit, EOFError):  # agent login has no terminal: it fails (a traceback today)
-                            code = 1
+                        code = cli.main(argv)
                     self.assertEqual(code, 1, out.getvalue())
                     self.assertEqual(fake.writes(), [], "nothing is sent")
 

@@ -66,16 +66,19 @@ no owner sign-in, they exit 1 with `not_signed_in` and send nothing.
 
 **Follows are the exception to "the owner applies".**
 - **What the owner sees:** an agent not signed in under the owner's config
-  directory gets one plain line in plan and apply, `follows left for the agent:
-  '<name>' isn't signed in here, so it runs `opp apply --as-agent <name> <setup
-  file>` under its own sign-in`. It isn't a change or a failure, so plan and
-  apply exit as usual (0, 2 or 3).
+  directory gets one unmarked line in plan and apply: "follows left for the
+  agent: '<name>' isn't signed in here, so it runs `opp apply --as-agent
+  <name> <setup file>` under its own sign-in, with the same --var values". It
+  isn't a change or a failure, so plan and apply exit as usual (0, 2 or 3).
 - **What the agent does:** after the owner's apply, it runs `opp apply
   --as-agent <name>` as its own OS user (see
   [Follows](#follows-set-by-the-agent)). That reads and sets only that agent's
   follows, with its own sign-in, and never opens the owner's.
+- **A `-` or `x` line is a real problem** now; the line says what fixes it.
 - **Don't** run `opp agent login` as the owner's user to set follows. That
-  registers a second identity, and apply then stops on the registration check.
+  registers a second identity: apply then sets that identity's follows, not
+  the agent's, or stops with an `x` conflict when the file names the agent's
+  registration.
 
 **Values.**
 - `${NAME}` and `${NAME:-default}` in the file are filled only from
@@ -217,6 +220,8 @@ lines left are:
 - `~` for a purpose apply can't change;
 - one "follows left for the agent" line per agent.
 
+Plan then exits 0.
+
 ### Follows, set by the agent
 
 Each agent sets its own follows, as itself, **after the owner's apply** has
@@ -323,7 +328,7 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 | --- | --- | --- | --- |
 | `outcome_unknown` | Anyone | A write may have run, but the answer was lost, and the call wasn't safe to repeat (no `idempotency_key`, not read-only or idempotent). `retryable` is false. | Read the state first, then repeat only if it didn't happen. Send writes with `idempotency_key=new_idempotency_key()` so the client can retry them itself. |
 | `credentials_not_saved` | Anyone | A sign-in or renewed credential couldn't be written (for example a full disk). It names the file. The client library keeps the credential in memory and retries the save on its next calls. `opp` commands exit 1. | Free the space or fix the directory, then run the command again. If the renewed credential was lost: the owner runs `opp login` again; for an agent, its person runs `opp agent login <name> --replace` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)), then the owner approves the new registration and the agent runs `opp apply --as-agent <name>` again. |
-| `not_signed_in` | The owner, and an agent that runs plan or apply | No owner sign-in, or it expired or was revoked. | The owner runs `opp login` as the owner's own OS user. An agent hands plan and apply to the owner instead. |
+| `not_signed_in` | The owner, and an agent that runs plan or apply | No owner sign-in, or it expired or was revoked. | The owner runs `opp login` as the owner's own OS user. An agent hands plan and apply to the owner, and sets its own follows with `opp apply --as-agent <name>`. |
 | `not_registered` | An agent | No agent identity is saved for this name on this server. | The person runs `opp agent login <name>` in an interactive terminal as the agent's OS user. |
 | `expired_assertion` | An agent | The agent identity expired and couldn't be refreshed. | Its person runs `opp agent login <name> --replace` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)). That gives a new registration: a new `--var` value, a new owner approval, and `opp apply --as-agent <name>` again. |
 | `unsupported_platform` | Anyone | Saved sign-ins aren't supported on this OS (Windows). Nothing was saved. | Use Linux or macOS. From Python code, `StaticTokenAuth` works anywhere. |

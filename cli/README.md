@@ -16,8 +16,8 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
 | Command | Who |
 | --- | --- |
 | `opp login` | You, the account owner (device code: open the link, confirm the code). |
-| `opp agent login <name>` | A linked agent, run by its person in an interactive terminal as the agent's OS user: it registers, prints a claim link, and the person types the code the claim page shows. Without a terminal it stops with one `opp:` line before registering or starting a claim (an already-claimed agent needs none: it just prints its registration). The name must be one a setup file can name: lowercase letters, digits, `-` and `_`. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
-| `opp agent login <name> --replace` | Registers the agent anew, for a lost, leaked or revoked registration. The working credential stays in place until the new registration is claimed, then the new one replaces it in one rename and opp revokes the old one, saying whether that worked; an abandoned claim changes nothing, and the next `--replace` resumes it. The new `agent_reg_...` needs a new `--var` value in the setup file and a new owner approval, and follows nothing until `opp apply --as-agent <name>` runs again. |
+| `opp agent login <name>` | A linked agent, run by its person in an interactive terminal as the agent's OS user: it registers, prints a claim link, and the person types the code the claim page shows. Without a terminal it stops with one `opp:` line before registering or starting a claim (an already-claimed agent needs none: it just prints its registration). Every agent command (`agent login`, `agent mcp`, `agent run`, `--as-agent`) takes only a name a setup file can name: 1-63 lowercase letters, digits, `-` and `_`, starting with a letter or digit. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
+| `opp agent login <name> --replace` | Registers the agent anew, for a lost, leaked or revoked registration. The working credential stays in place until the new registration is claimed, then the new one replaces it in one rename and opp revokes the old one, saying whether that worked; an abandoned claim changes nothing but leaves a hidden side file beside the credential, which the next `--replace` resumes. A retired credential left by an interrupted revoke is revoked first by the next `agent login`. The new `agent_reg_...` needs a new `--var` value in the setup file and a new owner approval, and follows nothing until `opp apply --as-agent <name>` runs again. |
 
 ## Run as an agent
 
@@ -93,7 +93,8 @@ it under their own sign-in, so:
   O++. What opp sends to O++ is never changed.
 - A hosted setup deleted in the website is created again by the next apply.
   O++ keeps a deleted setup's key, so apply tries generation 1, 2, ... of the
-  same key; applies that overlap send the same keys and make one setup.
+  same key, up to 20; applies that overlap send the same keys and make one
+  setup. Past that, apply says the file's keys are used up.
 - A Curator isn't in the schema: it needs a curation mode a file can't hold.
   A hosted setup that writes or posts in a Space it doesn't solely read needs
   cross-Space disclosure consent for each read Space and destination that

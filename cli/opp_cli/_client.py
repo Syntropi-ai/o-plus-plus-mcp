@@ -65,9 +65,28 @@ def login_agent(server: str, name: str, *, replace: bool = False,
     With replace, a saved registration is swapped for a new one only once that one is claimed (see _replace).
     read_code reads the code from the claim page."""
     auth = AgentCredentialAuth(server, agent_name=name)
+    leftover = _revoke_retired(_side(auth, "retired"))
+    if replace and leftover is not None:
+        raise OppAuthError("retired_not_revoked", f"An earlier --replace left {_side(auth, 'retired').store.path}, "
+                           f"whose registration could not be revoked ({leftover}); run --replace again to retry it.")
     if replace and auth.has_credential():
         return _replace(auth, read_code)
     return auth.login(read_code=read_code)
+
+
+def _revoke_retired(retired: AgentCredentialAuth) -> str | None:
+    """Revoke a retired credential and delete it; None when there is none left. A failed revoke keeps the file
+    for the next run (an interrupted one, by Ctrl-C or kill, is simply still there)."""
+    if not retired.store.path.exists():
+        return None
+    if not (retired.store.read() or {}).get("revocation_endpoint"):
+        retired.store.path.unlink(missing_ok=True)  # nothing can revoke it, so keep no copy of the secret
+        return None
+    try:
+        retired.revoke()  # deletes the file once the provider has revoked it
+    except Exception as error:  # noqa: BLE001 - reported, and the file is kept for the next run
+        return getattr(error, "code", type(error).__name__)
+    return None
 
 
 def _side(auth: AgentCredentialAuth, label: str) -> AgentCredentialAuth:
@@ -91,11 +110,11 @@ def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) 
     replaced: dict[str, Any] = {"old_registration_id": ((old or {}).get("registration") or {}).get("id"),
                                 "revoke_error": None}
     if old is not None:
-        try:
-            retired.revoke()  # deletes the retired copy once the provider has revoked it
-        except OppError as error:
-            replaced["revoke_error"] = error.code
-            retired.store.path.unlink(missing_ok=True)  # never leave a second copy of a secret behind
+        if not old.get("revocation_endpoint"):
+            replaced["revoke_error"] = "no revocation endpoint"
+            retired.store.path.unlink(missing_ok=True)  # nothing can revoke it, so keep no copy of the secret
+        else:
+            replaced["revoke_error"] = _revoke_retired(retired)  # a failure keeps the file: the next login retries
     return {**auth.status(), **replaced}
 
 
