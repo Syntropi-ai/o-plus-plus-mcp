@@ -11,11 +11,8 @@ nothing per tool is written by hand.
 - `client/gen/generate.py` — write the generated files; `--check` fails when
   the committed files differ from the generator output (run in CI).
 
-The current snapshot comes from o_plus_plus #578@b4537111 (closed output
-schemas, SYN-299) via `readLaunchToolContract()`, because #578 isn't on QA yet.
-**Don't refresh from QA until #578 is live there:** QA's older schemas would
-undo it. Once it is live, refresh from QA and confirm the only diff is the
-snapshot's provenance.
+The current snapshot is QA's anonymous `tools/list` after Train 93
+(o_plus_plus #578, closed output schemas), fetched 2026-12-12 04:07Z.
 
 Regenerate after every server release:
 
