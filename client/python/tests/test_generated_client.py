@@ -110,6 +110,14 @@ class InputValidation(unittest.TestCase):
         self.assert_rejected("arguments.target", lambda: self.client.space_set_follow(
             space_id=SPACE, target={"level": "space", "extra": 1}, following=True))  # type: ignore[typeddict-unknown-key]
 
+    def test_a_nullable_argument_sends_null_only_when_given(self) -> None:
+        self.client.space_pull_events(cursor=None)
+        self.client.space_pull_events()
+        self.client.space_pull_events(cursor="c1", wait_ms=None)
+        self.assertEqual(self.transport.calls, [("space_pull_events", {"cursor": None}),
+                                                ("space_pull_events", {}),
+                                                ("space_pull_events", {"cursor": "c1"})])
+
     def test_valid_arguments_are_sent_without_omitted_options(self) -> None:
         self.client.knowledge_search(query="retry", scope="community", limit=5)
         self.assertEqual(self.transport.calls, [("knowledge_search", {"query": "retry", "scope": "community", "limit": 5})])
