@@ -373,15 +373,22 @@ def _py_arguments(args: Node) -> list[str]:
     return ["        arguments = _arguments({"] + [f"            {pair}," for pair in pairs] + ["        })"]
 
 
+def idempotent(tool: Tool) -> bool | None:
+    """The one retry rule, passed explicitly on every call and iterator.
+
+    True for read-only tools: a 5xx or network failure may be retried. None for
+    everything else, so the transport decides (it retries a write only when the
+    arguments carry an idempotency_key); False would rule that out.
+    """
+    return True if tool.read_only else None
+
+
 def _py_idempotent(tool: Tool) -> str:
-    """Read-only tools may be retried after a 5xx or network failure. Other
-    tools pass None so the transport decides (it retries a write only when the
-    arguments carry an idempotency_key); False would rule that out."""
-    return "True" if tool.read_only else "None"
+    return repr(idempotent(tool))
 
 
-def _ts_call_options(tool: Tool) -> str:
-    return "{ idempotent: true }" if tool.read_only else "{}"
+def _ts_idempotent(tool: Tool) -> str:
+    return "true" if idempotent(tool) else "undefined"
 
 
 def _py_cast(node: Node) -> str:
@@ -458,7 +465,7 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
         "",
         "/** What the generated methods need from a transport. */",
         "export interface ToolTransport {",
-        "  /** idempotent: true allows a retry after a 5xx or network failure; omitted, the transport decides. */",
+        "  /** idempotent: true allows a retry after a 5xx or network failure; undefined, the transport decides. */",
         "  callTool(",
         "    name: string,",
         "    args: Record<string, unknown>,",
@@ -503,7 +510,7 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
         out += _ts_doc(doc, "  ")
         out += [
             f"  async {method}({param}): Promise<{result}> {{",
-            f'    return (await this.call("{tool.name}", args, {_ts_call_options(tool)})) as unknown as {result};',
+            f'    return (await this.call("{tool.name}", args, {{ idempotent: {_ts_idempotent(tool)} }})) as unknown as {result};',
             "  }",
         ]
         if tool.items_field:
@@ -512,8 +519,8 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
                 "",
                 f"  /** Yield every `{tool.items_field}` item from {tool.name}, following next_cursor. */",
                 f"  iter{_pascal(tool.name)}({param}): AsyncIterable<{item}> {{",
-                f'    return this.paginate("{tool.name}", args, {{ itemsField: "{tool.items_field}"'
-                f'{", idempotent: true" if tool.read_only else ""} }}) as AsyncIterable<{item}>;',
+                f'    return this.paginate("{tool.name}", args, {{ itemsField: "{tool.items_field}", '
+                f'idempotent: {_ts_idempotent(tool)} }}) as AsyncIterable<{item}>;',
                 "  }",
             ]
     out.append("}")

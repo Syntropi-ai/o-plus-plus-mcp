@@ -78,6 +78,20 @@ class SchemaMapping(unittest.TestCase):
         self.assertIn("def iter_demo_list(", generate.emit_py_tools(self.tools, "x"))
         self.assertIn("iterDemoList(args: T.DemoListArgs)", generate.emit_ts_tools(self.tools, "x"))
 
+    def test_retry_rule_is_explicit_on_calls_and_iterators(self) -> None:
+        # demo_list has no readOnlyHint: the transport decides by idempotency_key.
+        py, ts = generate.emit_py_tools(self.tools, "x"), generate.emit_ts_tools(self.tools, "x")
+        self.assertIn('self._call("demo_list", arguments, None)', py)
+        self.assertIn('items_field="items", idempotent=None', py)
+        self.assertIn('this.call("demo_list", args, { idempotent: undefined })', ts)
+        self.assertIn('{ itemsField: "items", idempotent: undefined }', ts)
+        read_only = generate.build_tools(
+            [{**tool("demo_list", {"type": "object", "properties": {"cursor": {"type": "string"}}},
+                     {"type": "object", "properties": {"items": {"type": "array"}, "next_cursor": {"type": "string"}}}),
+              "annotations": {"readOnlyHint": True}}], generate.Catalog())
+        self.assertIn('items_field="items", idempotent=True', generate.emit_py_tools(read_only, "x"))
+        self.assertIn('{ itemsField: "items", idempotent: true }', generate.emit_ts_tools(read_only, "x"))
+
     def test_paged_items_are_the_only_required_array(self) -> None:
         output = {"type": "object", "required": ["members", "next_cursor"], "properties": {
             "members": {"type": "array", "items": {"type": "string"}},

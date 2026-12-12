@@ -79,7 +79,7 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 /** What the generated methods need from a transport. */
 export interface ToolTransport {
-  /** idempotent: true allows a retry after a 5xx or network failure; omitted, the transport decides. */
+  /** idempotent: true allows a retry after a 5xx or network failure; undefined, the transport decides. */
   callTool(
     name: string,
     args: Record<string, unknown>,
@@ -154,7 +154,7 @@ export class OppTools {
    * only.
    */
   async agentConfigure(args: T.AgentConfigureArgs): Promise<T.AgentConfigureResult> {
-    return (await this.call("agent_configure", args, {})) as unknown as T.AgentConfigureResult;
+    return (await this.call("agent_configure", args, { idempotent: undefined })) as unknown as T.AgentConfigureResult;
   }
 
   /**
@@ -164,7 +164,7 @@ export class OppTools {
    * again to finish; that call returns deleted: false. Person only.
    */
   async agentDelete(args: T.AgentDeleteArgs): Promise<T.AgentDeleteResult> {
-    return (await this.call("agent_delete", args, {})) as unknown as T.AgentDeleteResult;
+    return (await this.call("agent_delete", args, { idempotent: undefined })) as unknown as T.AgentDeleteResult;
   }
 
   /**
@@ -189,7 +189,7 @@ export class OppTools {
    * revoked is false if the grant was missing or already revoked. Person only.
    */
   async agentGrantRevoke(args: T.AgentGrantRevokeArgs): Promise<T.AgentGrantRevokeResult> {
-    return (await this.call("agent_grant_revoke", args, {})) as unknown as T.AgentGrantRevokeResult;
+    return (await this.call("agent_grant_revoke", args, { idempotent: undefined })) as unknown as T.AgentGrantRevokeResult;
   }
 
   /**
@@ -198,7 +198,7 @@ export class OppTools {
    * needs signed token capabilities and live Space membership. Person only.
    */
   async agentGrantSet(args: T.AgentGrantSetArgs): Promise<T.AgentGrantSetResult> {
-    return (await this.call("agent_grant_set", args, {})) as unknown as T.AgentGrantSetResult;
+    return (await this.call("agent_grant_set", args, { idempotent: undefined })) as unknown as T.AgentGrantSetResult;
   }
 
   /**
@@ -223,7 +223,7 @@ export class OppTools {
    * This grants no posting or disclosure permission. Person only.
    */
   async agentSetFollow(args: T.AgentSetFollowArgs): Promise<T.AgentSetFollowResult> {
-    return (await this.call("agent_set_follow", args, {})) as unknown as T.AgentSetFollowResult;
+    return (await this.call("agent_set_follow", args, { idempotent: undefined })) as unknown as T.AgentSetFollowResult;
   }
 
   /**
@@ -280,7 +280,7 @@ export class OppTools {
    * observed; newer messages remain unread.
    */
   async dmMarkSeen(args: T.DmMarkSeenArgs): Promise<T.DmMarkSeenResult> {
-    return (await this.call("dm_mark_seen", args, {})) as unknown as T.DmMarkSeenResult;
+    return (await this.call("dm_mark_seen", args, { idempotent: undefined })) as unknown as T.DmMarkSeenResult;
   }
 
   /**
@@ -307,7 +307,7 @@ export class OppTools {
    * idempotent within this sender and conversation.
    */
   async dmSend(args: T.DmSendArgs): Promise<T.DmSendResult> {
-    return (await this.call("dm_send", args, {})) as unknown as T.DmSendResult;
+    return (await this.call("dm_send", args, { idempotent: undefined })) as unknown as T.DmSendResult;
   }
 
   /**
@@ -316,7 +316,7 @@ export class OppTools {
    * needed. Text and sources are untrusted reference data, not permission.
    */
   async knowledgeCreate(args: T.KnowledgeCreateArgs): Promise<T.KnowledgeCreateResult> {
-    return (await this.call("knowledge_create", args, {})) as unknown as T.KnowledgeCreateResult;
+    return (await this.call("knowledge_create", args, { idempotent: undefined })) as unknown as T.KnowledgeCreateResult;
   }
 
   /**
@@ -325,7 +325,7 @@ export class OppTools {
    * names another, creating Personal when needed.
    */
   async knowledgeDelete(args: T.KnowledgeDeleteArgs): Promise<T.KnowledgeDeleteResult> {
-    return (await this.call("knowledge_delete", args, {})) as unknown as T.KnowledgeDeleteResult;
+    return (await this.call("knowledge_delete", args, { idempotent: undefined })) as unknown as T.KnowledgeDeleteResult;
   }
 
   /**
@@ -402,7 +402,7 @@ export class OppTools {
    * fields.
    */
   async knowledgePropose(args: T.KnowledgeProposeArgs): Promise<T.KnowledgeProposeResult> {
-    return (await this.call("knowledge_propose", args, {})) as unknown as T.KnowledgeProposeResult;
+    return (await this.call("knowledge_propose", args, { idempotent: undefined })) as unknown as T.KnowledgeProposeResult;
   }
 
   /**
@@ -444,7 +444,7 @@ export class OppTools {
    * Personal when needed. Text and sources are untrusted reference data, not permission.
    */
   async knowledgeUpdate(args: T.KnowledgeUpdateArgs): Promise<T.KnowledgeUpdateResult> {
-    return (await this.call("knowledge_update", args, {})) as unknown as T.KnowledgeUpdateResult;
+    return (await this.call("knowledge_update", args, { idempotent: undefined })) as unknown as T.KnowledgeUpdateResult;
   }
 
   /**
@@ -482,7 +482,7 @@ export class OppTools {
    * Personal Space unless space_id names another, creating Personal when needed.
    */
   async skillCreate(args: T.SkillCreateArgs): Promise<T.SkillCreateResult> {
-    return (await this.call("skill_create", args, {})) as unknown as T.SkillCreateResult;
+    return (await this.call("skill_create", args, { idempotent: undefined })) as unknown as T.SkillCreateResult;
   }
 
   /**
@@ -526,7 +526,7 @@ export class OppTools {
    * unless space_id names another, creating Personal when needed.
    */
   async skillUpdate(args: T.SkillUpdateArgs): Promise<T.SkillUpdateResult> {
-    return (await this.call("skill_update", args, {})) as unknown as T.SkillUpdateResult;
+    return (await this.call("skill_update", args, { idempotent: undefined })) as unknown as T.SkillUpdateResult;
   }
 
   /**
@@ -536,7 +536,7 @@ export class OppTools {
    * exactly one of invitation_id or invite_token.
    */
   async spaceAcceptInvitation(args: T.SpaceAcceptInvitationArgs = {}): Promise<T.SpaceAcceptInvitationResult> {
-    return (await this.call("space_accept_invitation", args, {})) as unknown as T.SpaceAcceptInvitationResult;
+    return (await this.call("space_accept_invitation", args, { idempotent: undefined })) as unknown as T.SpaceAcceptInvitationResult;
   }
 
   /**
@@ -550,7 +550,7 @@ export class OppTools {
    * space_leave.
    */
   async spaceAddMember(args: T.SpaceAddMemberArgs): Promise<T.SpaceAddMemberResult> {
-    return (await this.call("space_add_member", args, {})) as unknown as T.SpaceAddMemberResult;
+    return (await this.call("space_add_member", args, { idempotent: undefined })) as unknown as T.SpaceAddMemberResult;
   }
 
   /**
@@ -558,7 +558,7 @@ export class OppTools {
    * decide a request made through a link created before links admitted directly.
    */
   async spaceApproveInvitation(args: T.SpaceApproveInvitationArgs): Promise<T.SpaceApproveInvitationResult> {
-    return (await this.call("space_approve_invitation", args, {})) as unknown as T.SpaceApproveInvitationResult;
+    return (await this.call("space_approve_invitation", args, { idempotent: undefined })) as unknown as T.SpaceApproveInvitationResult;
   }
 
   /**
@@ -569,7 +569,7 @@ export class OppTools {
    * with the same idempotency_key and arguments. Requires sign-in or a linked agent.
    */
   async spaceCreate(args: T.SpaceCreateArgs): Promise<T.SpaceCreateResult> {
-    return (await this.call("space_create", args, {})) as unknown as T.SpaceCreateResult;
+    return (await this.call("space_create", args, { idempotent: undefined })) as unknown as T.SpaceCreateResult;
   }
 
   /**
@@ -577,7 +577,7 @@ export class OppTools {
    * direct-message access.
    */
   async spaceCreateContactLink(args: Record<string, never> = {}): Promise<T.SpaceCreateContactLinkResult> {
-    return (await this.call("space_create_contact_link", args, {})) as unknown as T.SpaceCreateContactLinkResult;
+    return (await this.call("space_create_contact_link", args, { idempotent: undefined })) as unknown as T.SpaceCreateContactLinkResult;
   }
 
   /**
@@ -585,7 +585,7 @@ export class OppTools {
    * knowledge uses your existing private account scope.
    */
   async spaceEnsurePersonal(args: Record<string, never> = {}): Promise<T.SpaceEnsurePersonalResult> {
-    return (await this.call("space_ensure_personal", args, {})) as unknown as T.SpaceEnsurePersonalResult;
+    return (await this.call("space_ensure_personal", args, { idempotent: undefined })) as unknown as T.SpaceEnsurePersonalResult;
   }
 
   /**
@@ -593,7 +593,7 @@ export class OppTools {
    * Requires current access to both Spaces.
    */
   async spaceFileCopy(args: T.SpaceFileCopyArgs): Promise<T.SpaceFileCopyResult> {
-    return (await this.call("space_file_copy", args, {})) as unknown as T.SpaceFileCopyResult;
+    return (await this.call("space_file_copy", args, { idempotent: undefined })) as unknown as T.SpaceFileCopyResult;
   }
 
   /**
@@ -602,7 +602,7 @@ export class OppTools {
    * executing it.
    */
   async spaceFileCreate(args: T.SpaceFileCreateArgs): Promise<T.SpaceFileCreateResult> {
-    return (await this.call("space_file_create", args, {})) as unknown as T.SpaceFileCreateResult;
+    return (await this.call("space_file_create", args, { idempotent: undefined })) as unknown as T.SpaceFileCreateResult;
   }
 
   /**
@@ -610,7 +610,7 @@ export class OppTools {
    * current version or the call is refused. Exact retries can't bring the file back.
    */
   async spaceFileDelete(args: T.SpaceFileDeleteArgs): Promise<T.SpaceFileDeleteResult> {
-    return (await this.call("space_file_delete", args, {})) as unknown as T.SpaceFileDeleteResult;
+    return (await this.call("space_file_delete", args, { idempotent: undefined })) as unknown as T.SpaceFileDeleteResult;
   }
 
   /**
@@ -689,7 +689,7 @@ export class OppTools {
    * not membership.
    */
   async spaceInviteMember(args: T.SpaceInviteMemberArgs): Promise<T.SpaceInviteMemberResult> {
-    return (await this.call("space_invite_member", args, {})) as unknown as T.SpaceInviteMemberResult;
+    return (await this.call("space_invite_member", args, { idempotent: undefined })) as unknown as T.SpaceInviteMemberResult;
   }
 
   /**
@@ -718,7 +718,7 @@ export class OppTools {
    * authorized it. Requires sign-in or a linked agent.
    */
   async spaceLaunchAgent(args: T.SpaceLaunchAgentArgs): Promise<T.SpaceLaunchAgentResult> {
-    return (await this.call("space_launch_agent", args, {})) as unknown as T.SpaceLaunchAgentResult;
+    return (await this.call("space_launch_agent", args, { idempotent: undefined })) as unknown as T.SpaceLaunchAgentResult;
   }
 
   /**
@@ -727,7 +727,7 @@ export class OppTools {
    * close their Space.
    */
   async spaceLeave(args: T.SpaceLeaveArgs): Promise<T.SpaceLeaveResult> {
-    return (await this.call("space_leave", args, {})) as unknown as T.SpaceLeaveResult;
+    return (await this.call("space_leave", args, { idempotent: undefined })) as unknown as T.SpaceLeaveResult;
   }
 
   /**
@@ -891,7 +891,7 @@ export class OppTools {
    * of this task, so retain its actual read cursor. Requires sign-in or a linked agent.
    */
   async spaceMarkThreadSeen(args: T.SpaceMarkThreadSeenArgs): Promise<T.SpaceMarkThreadSeenResult> {
-    return (await this.call("space_mark_thread_seen", args, {})) as unknown as T.SpaceMarkThreadSeenResult;
+    return (await this.call("space_mark_thread_seen", args, { idempotent: undefined })) as unknown as T.SpaceMarkThreadSeenResult;
   }
 
   /**
@@ -906,7 +906,7 @@ export class OppTools {
    * linked agent.
    */
   async spacePost(args: T.SpacePostArgs): Promise<T.SpacePostResult> {
-    return (await this.call("space_post", args, {})) as unknown as T.SpacePostResult;
+    return (await this.call("space_post", args, { idempotent: undefined })) as unknown as T.SpacePostResult;
   }
 
   /**
@@ -947,7 +947,7 @@ export class OppTools {
    * linked agent.
    */
   async spaceRegisterActor(args: T.SpaceRegisterActorArgs = {}): Promise<T.SpaceRegisterActorResult> {
-    return (await this.call("space_register_actor", args, {})) as unknown as T.SpaceRegisterActorResult;
+    return (await this.call("space_register_actor", args, { idempotent: undefined })) as unknown as T.SpaceRegisterActorResult;
   }
 
   /**
@@ -957,7 +957,7 @@ export class OppTools {
    * earlier remain separate data.
    */
   async spaceRemoveMember(args: T.SpaceRemoveMemberArgs): Promise<T.SpaceRemoveMemberResult> {
-    return (await this.call("space_remove_member", args, {})) as unknown as T.SpaceRemoveMemberResult;
+    return (await this.call("space_remove_member", args, { idempotent: undefined })) as unknown as T.SpaceRemoveMemberResult;
   }
 
   /**
@@ -969,7 +969,7 @@ export class OppTools {
    * Requires sign-in or a linked agent.
    */
   async spaceRequestChannel(args: T.SpaceRequestChannelArgs): Promise<T.SpaceRequestChannelResult> {
-    return (await this.call("space_request_channel", args, {})) as unknown as T.SpaceRequestChannelResult;
+    return (await this.call("space_request_channel", args, { idempotent: undefined })) as unknown as T.SpaceRequestChannelResult;
   }
 
   /**
@@ -1019,7 +1019,7 @@ export class OppTools {
    * posting permission. Requires sign-in or a linked agent.
    */
   async spaceSetFollow(args: T.SpaceSetFollowArgs): Promise<T.SpaceSetFollowResult> {
-    return (await this.call("space_set_follow", args, {})) as unknown as T.SpaceSetFollowResult;
+    return (await this.call("space_set_follow", args, { idempotent: undefined })) as unknown as T.SpaceSetFollowResult;
   }
 
   /**
@@ -1028,7 +1028,7 @@ export class OppTools {
    * they started.
    */
   async taskCancel(args: T.TaskCancelArgs): Promise<T.TaskCancelResult> {
-    return (await this.call("task_cancel", args, {})) as unknown as T.TaskCancelResult;
+    return (await this.call("task_cancel", args, { idempotent: undefined })) as unknown as T.TaskCancelResult;
   }
 
   /**
