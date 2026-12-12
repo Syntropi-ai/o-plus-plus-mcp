@@ -92,6 +92,13 @@ class SchemaMapping(unittest.TestCase):
         self.assertIn('items_field="items", idempotent=True', generate.emit_py_tools(read_only, "x"))
         self.assertIn('{ itemsField: "items", idempotent: true }', generate.emit_ts_tools(read_only, "x"))
 
+    def test_idempotent_hint_writes_are_retried_like_reads(self) -> None:
+        upsert = {**tool("set_thing", {"type": "object", "properties": {"on": {"type": "boolean"}}}, {"type": "object"}),
+                  "annotations": {"readOnlyHint": False, "idempotentHint": True}}
+        built = generate.build_tools([upsert], generate.Catalog())
+        self.assertIn('self._call("set_thing", arguments, True)', generate.emit_py_tools(built, "x"))
+        self.assertIn('this.call("set_thing", args, { idempotent: true })', generate.emit_ts_tools(built, "x"))
+
     def test_paged_items_are_the_only_required_array(self) -> None:
         output = {"type": "object", "required": ["members", "next_cursor"], "properties": {
             "members": {"type": "array", "items": {"type": "string"}},

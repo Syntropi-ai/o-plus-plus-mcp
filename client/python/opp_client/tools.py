@@ -97,7 +97,7 @@ class ToolTransport(Protocol):
         next_field: str = "next_cursor",
         items_field: str | None = None,
         *,
-        idempotent: bool | None = True,
+        idempotent: bool | None = None,
     ) -> Iterator[Any]:
         """Yield items_field items page by page; the transport owns the stop rule."""
         ...

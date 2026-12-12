@@ -155,6 +155,7 @@ class Tool:
     name: str
     description: str
     read_only: bool
+    idempotent_hint: bool
     input_schema: dict[str, Any]
     args: Node
     result: Node
@@ -185,6 +186,7 @@ def build_tools(raw_tools: list[dict[str, Any]], catalog: Catalog) -> list[Tool]
             name=raw["name"],
             description=(raw.get("description") or raw.get("title") or "").strip(),
             read_only=bool((raw.get("annotations") or {}).get("readOnlyHint")),
+            idempotent_hint=bool((raw.get("annotations") or {}).get("idempotentHint")),
             input_schema=input_schema,
             args=args, result=result, items_field=items_field, item=item,
         ))
@@ -312,7 +314,7 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         '        next_field: str = "next_cursor",',
         "        items_field: str | None = None,",
         "        *,",
-        "        idempotent: bool | None = True,",
+        "        idempotent: bool | None = None,",
         "    ) -> Iterator[Any]:",
         '        """Yield items_field items page by page; the transport owns the stop rule."""',
         "        ...",
@@ -376,11 +378,13 @@ def _py_arguments(args: Node) -> list[str]:
 def idempotent(tool: Tool) -> bool | None:
     """The one retry rule, passed explicitly on every call and iterator.
 
-    True for read-only tools: a 5xx or network failure may be retried. None for
-    everything else, so the transport decides (it retries a write only when the
-    arguments carry an idempotency_key); False would rule that out.
+    True for read-only tools and for writes the server marks idempotentHint
+    (an upsert such as space_set_event_subscription): a 5xx or network failure
+    may be retried. None for everything else, so the transport decides (it
+    retries a write only when the arguments carry an idempotency_key); False
+    would rule that out.
     """
-    return True if tool.read_only else None
+    return True if tool.read_only or tool.idempotent_hint else None
 
 
 def _py_idempotent(tool: Tool) -> str:

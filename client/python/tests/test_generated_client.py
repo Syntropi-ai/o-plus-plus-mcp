@@ -12,7 +12,7 @@ from typing import Any
 CLIENT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CLIENT / "python"))
 
-from opp_client import TOOL_NAMES, InputValidationError, OppTools  # noqa: E402
+from opp_client import TOOL_NAMES, InputValidationError, OppTools, ToolTransport  # noqa: E402
 
 SNAPSHOT = json.loads((CLIENT / "spec" / "tools-list.json").read_text(encoding="utf-8"))["tools"]
 SPACE = "s_" + "0" * 32
@@ -34,7 +34,7 @@ class FakeTransport:
 
     def paginate(self, name: str, arguments: dict[str, Any], cursor_field: str = "cursor",
                  next_field: str = "next_cursor", items_field: str | None = None, *,
-                 idempotent: bool | None = True) -> Iterator[Any]:
+                 idempotent: bool | None = None) -> Iterator[Any]:
         self.paged.append((name, dict(arguments), items_field, idempotent))
         return iter(["item"])
 
@@ -124,6 +124,11 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(items, ["item"])
         self.assertEqual(transport.paged, [
             ("space_list_threads", {"space_id": SPACE, "channel_id": "general"}, "threads", True)])
+
+    def test_transport_protocol_leaves_paged_retries_to_the_transport(self) -> None:
+        # A paged call that omits idempotent must not be treated as retry-safe.
+        default = inspect.signature(ToolTransport.paginate).parameters["idempotent"].default
+        self.assertIsNone(default)
 
     def test_iterator_validates_before_the_first_call(self) -> None:
         transport = FakeTransport()
