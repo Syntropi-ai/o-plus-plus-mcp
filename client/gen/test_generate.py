@@ -126,10 +126,12 @@ class SchemaMapping(unittest.TestCase):
         generate.build_tools([tool("pair", {"type": "object"}, output)], catalog)
         self.assertEqual([n.name for n in catalog.objects][1:], ["PairResultEntryOption1", "PairResultEntryOption2"])
 
-    def test_nullable_input_stops_generation(self) -> None:
-        nullable = {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
-        with self.assertRaises(SystemExit):
-            generate.build_tools([tool("bad", nullable, {"type": "object"})], generate.Catalog())
+    def test_nullable_input_defaults_to_unset_and_keeps_an_explicit_null(self) -> None:
+        nullable = {"type": "object", "properties": {"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}
+        py = generate.emit_py_tools(generate.build_tools([tool("pull", nullable, {"type": "object"})],
+                                                         generate.Catalog()), "x")
+        self.assertIn("x: str | None | Unset = UNSET", py)
+        self.assertIn('nullable=("x",))', py)
 
 
 if __name__ == "__main__":

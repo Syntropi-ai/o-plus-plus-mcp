@@ -178,7 +178,6 @@ def build_tools(raw_tools: list[dict[str, Any]], catalog: Catalog) -> list[Tool]
         base = _pascal(raw["name"])
         input_schema = raw.get("inputSchema") or {"type": "object"}
         args = catalog.convert({**input_schema, "type": "object"}, base + "Args")
-        _reject_nullable_inputs(raw["name"], args)
         output_schema = raw.get("outputSchema")
         result = catalog.convert(output_schema, base + "Result") if output_schema else Node("map", item=Node("any"))
         items_field, item = _paging(input_schema, result)
@@ -193,13 +192,10 @@ def build_tools(raw_tools: list[dict[str, Any]], catalog: Catalog) -> list[Tool]
     return tools
 
 
-def _reject_nullable_inputs(tool: str, args: Node) -> None:
-    # Omitted optional arguments are passed as None and dropped before the
-    # call. An input that accepts an explicit null would need a sentinel.
-    for f in args.fields:
-        options = f.type.options if f.type.kind == "union" else [f.type]
-        if any(o.kind == "prim" and o.prim == "null" for o in options):
-            raise SystemExit(f"generate: {tool}.{f.name} accepts null; add an UNSET sentinel to the generator")
+def _nullable(f: Field) -> bool:
+    """The argument accepts an explicit null (space_pull_events' cursor: null starts over)."""
+    options = f.type.options if f.type.kind == "union" else [f.type]
+    return any(o.kind == "prim" and o.prim == "null" for o in options)
 
 
 def _paging(input_schema: dict[str, Any], result: Node) -> tuple[str | None, Node | None]:
@@ -286,6 +282,7 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
     out = ['"""One typed method per O++ tool."""'] + _header("#", digest) + [
         "from __future__ import annotations",
         "",
+        "import enum",
         "from collections.abc import Iterator",
         "from typing import Any, Literal, Protocol, cast",
         "",
@@ -319,8 +316,19 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         "        ...",
         "",
         "",
-        "def _arguments(values: dict[str, Any]) -> dict[str, Any]:",
-        "    return {key: value for key, value in values.items() if value is not None}",
+        "class Unset(enum.Enum):",
+        '    """The default of an argument that accepts null: UNSET omits it, None sends null."""',
+        "",
+        '    UNSET = "UNSET"',
+        "",
+        "",
+        "UNSET = Unset.UNSET",
+        "",
+        "",
+        "def _arguments(values: dict[str, Any], nullable: tuple[str, ...] = ()) -> dict[str, Any]:",
+        '    """Drop omitted arguments: UNSET, and None unless the argument accepts null."""',
+        "    return {key: value for key, value in values.items()",
+        "            if value is not UNSET and (value is not None or key in nullable)}",
         "",
         "",
         "class OppTools:",
@@ -368,10 +376,12 @@ def _py_def(name: str, params: list[str], returns: str) -> list[str]:
 
 def _py_arguments(args: Node) -> list[str]:
     pairs = [f'"{f.name}": {f.name}' for f in args.fields]
-    line = f"        arguments = _arguments({{{', '.join(pairs)}}})"
+    nullable = [f'"{f.name}"' for f in args.fields if _nullable(f)]
+    tail = f", nullable=({', '.join(nullable)},))" if nullable else ")"
+    line = f"        arguments = _arguments({{{', '.join(pairs)}}}{tail}"
     if len(line) <= 100:
         return [line]
-    return ["        arguments = _arguments({"] + [f"            {pair}," for pair in pairs] + ["        })"]
+    return ["        arguments = _arguments({"] + [f"            {pair}," for pair in pairs] + [f"        }}{tail}"]
 
 
 def idempotent(tool: Tool) -> bool | None:
@@ -400,7 +410,8 @@ def _py_cast(node: Node) -> str:
 
 def _py_params(args: Node) -> list[str]:
     required = [f"{f.name}: {py_type(f.type, 'm.')}" for f in args.fields if f.required]
-    optional = [f"{f.name}: {py_type(f.type, 'm.')} | None = None" for f in args.fields if not f.required]
+    optional = [f"{f.name}: {py_type(f.type, 'm.')} | Unset = UNSET" if _nullable(f)
+                else f"{f.name}: {py_type(f.type, 'm.')} | None = None" for f in args.fields if not f.required]
     return required + optional
 
 

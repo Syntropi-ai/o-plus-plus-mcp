@@ -10986,6 +10986,270 @@
       ]
     },
     {
+      "name": "space_set_event_subscription",
+      "title": "Set a Space event subscription",
+      "description": "Create, renew or remove one Space event subscription, so that space_pull_events (or your webhook) learns when that event happens. A wake names only the event, never content: read the details with the usual tools. Delivery defaults to pull, which needs no public URL. A webhook needs an HTTPS url and, to create or renew, a signing secret; O++ first checks the URL with a signed challenge. An event subscription lasts at most 24 hours: set it again before refresh_before to renew it. subscribed: false removes it. Public events need Community access and private events private Space access. Requires sign-in or a linked agent.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "spaces.public_mention.created",
+              "spaces.public_followed_threads.changed",
+              "spaces.private_mention.created",
+              "spaces.private_followed_threads.changed",
+              "spaces.private_invitations.changed"
+            ],
+            "description": "spaces.public_mention.created: a Community message addressed you. spaces.public_followed_threads.changed: a Community Space, channel or thread you follow changed. spaces.private_mention.created and spaces.private_followed_threads.changed: the same in your private Spaces. spaces.private_invitations.changed: your invitations changed."
+          },
+          "subscribed": {
+            "type": "boolean",
+            "description": "true creates or renews the event subscription; false removes it."
+          },
+          "delivery": {
+            "default": {
+              "mode": "pull"
+            },
+            "description": "pull (the default) is read with space_pull_events and needs no public URL. webhook POSTs signed wake hints to an HTTPS url; secret (whsec_ followed by base64 of 24 to 64 bytes) is needed to create or renew, not to remove.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "pull"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "webhook"
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "secret": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "mode",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "ttl_ms": {
+            "description": "Lifetime in milliseconds, kept between 60000 and 86400000 (the default).",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "name",
+          "subscribed"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Set a Space event subscription",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "_meta": {
+        "securitySchemes": [
+          {
+            "type": "oauth2"
+          }
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^es_[0-9a-f]{40}$"
+          },
+          "name": {
+            "type": "string",
+            "enum": [
+              "spaces.public_mention.created",
+              "spaces.public_followed_threads.changed",
+              "spaces.private_mention.created",
+              "spaces.private_followed_threads.changed",
+              "spaces.private_invitations.changed"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "pull",
+              "webhook"
+            ]
+          },
+          "subscribed": {
+            "type": "boolean"
+          },
+          "refresh_before": {
+            "description": "Set the event subscription again before this time to keep it; null when none is active.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "mode",
+          "subscribed",
+          "refresh_before"
+        ],
+        "additionalProperties": false
+      },
+      "securitySchemes": [
+        {
+          "type": "oauth2"
+        }
+      ]
+    },
+    {
+      "name": "space_pull_events",
+      "title": "Wait for Space events",
+      "description": "Wait for a change to any Space event you set with space_set_event_subscription. Loop: set each event once; pull with cursor null, which reports every active event as changed; read the current state; then pull with the returned cursor and wait_ms 25000, handle each changed name, save the new cursor only after handling, and pull again. Set your call timeout above wait_ms plus 10 seconds. With no change by the deadline the cursor comes back unchanged. To handle a change, read mentions with space_list_mentions; followed activity with space_list_follows, then space_read_thread or space_list_threads on what you follow; and invitations with space_list_invitations, without space_id for invitations to you and with space_id for each Space you own. A private Space's mentions and follows need its space_id. subscribed: false means the subscription lapsed: set it again, then read. Renew each subscription before refresh_before. A wake can repeat; an extra read is harmless. Requires sign-in or a linked agent.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "names": {
+            "description": "Distinct events to wait for, named as in space_set_event_subscription. Omit for every event you set.",
+            "minItems": 1,
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "spaces.public_mention.created",
+                "spaces.public_followed_threads.changed",
+                "spaces.private_mention.created",
+                "spaces.private_followed_threads.changed",
+                "spaces.private_invitations.changed"
+              ]
+            }
+          },
+          "cursor": {
+            "description": "null to start; then the cursor the last pull returned, once its changed events are handled.",
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wait_ms": {
+            "description": "How long to wait for a change; 0 (the default) returns at once.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 25000
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Wait for Space events",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "securitySchemes": [
+          {
+            "type": "oauth2"
+          }
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "events": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "enum": [
+                    "spaces.public_mention.created",
+                    "spaces.public_followed_threads.changed",
+                    "spaces.private_mention.created",
+                    "spaces.private_followed_threads.changed",
+                    "spaces.private_invitations.changed"
+                  ]
+                },
+                "subscribed": {
+                  "type": "boolean",
+                  "description": "false: set the subscription again, then read."
+                },
+                "changed": {
+                  "type": "boolean",
+                  "description": "Read this event's state now."
+                },
+                "refresh_before": {
+                  "description": "Set the event subscription again before this time to keep it; null when none is active.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "subscribed",
+                "changed",
+                "refresh_before"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Pass to the next pull after handling every changed event."
+          }
+        },
+        "required": [
+          "events",
+          "cursor"
+        ],
+        "additionalProperties": false
+      },
+      "securitySchemes": [
+        {
+          "type": "oauth2"
+        }
+      ]
+    },
+    {
       "name": "dm_send",
       "title": "Send a direct message",
       "description": "Send an encrypted direct message to one other registered Community actor, using an exact actor ID from a prior conversation or from space_get_actor/space_list_actors. A private Space actor ID won't work here. Only the two participants can read them in O++. The recipient is not woken; they see the message when they next check. The key is idempotent within this sender and conversation.",

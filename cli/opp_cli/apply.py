@@ -6,9 +6,11 @@ import sys
 from typing import TextIO
 
 from ._client import OppToolError
+from .display import plain
 from .plan import Plan, Sessions
 
 EXIT_OK, EXIT_ERROR, EXIT_APPROVALS_PENDING = 0, 1, 3
+SETUP_DELETED = "agent_setup_deleted"
 
 
 def apply(plan: Plan, sessions: Sessions, setup_path: str, out: TextIO | None = None) -> int:
@@ -29,10 +31,16 @@ def apply(plan: Plan, sessions: Sessions, setup_path: str, out: TextIO | None = 
         if tools is None:
             raise AssertionError(f"plan built {action.key} for agent {action.actor!r}, which has no sign-in")
         try:
-            result = getattr(tools, action.tool)(**arguments)
+            try:
+                result = getattr(tools, action.tool)(**arguments)
+            except OppToolError as error:
+                if error.code != SETUP_DELETED or action.rebuild_after_delete is None:
+                    raise
+                # O++ keeps a deleted setup's key, so the same create is refused for good: create it once more anew.
+                result = getattr(tools, action.tool)(**action.rebuild_after_delete(plan.ids))
         except OppToolError as error:
             hint = " Run apply signed in as the account owner (opp login)." if error.code == "person_required" else ""
-            print(f"x {action.summary}: {error.code}: {error.message}.{hint}", file=out)
+            print(f"x {action.summary}: {plain(error.code)}: {plain(error.message)}.{hint}", file=out)
             print(f"apply stopped after {changed} change(s); run it again to continue.", file=out)
             return EXIT_ERROR
         if action.record is not None:

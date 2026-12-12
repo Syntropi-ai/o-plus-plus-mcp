@@ -158,6 +158,11 @@ class DocumentedCommandsRun(unittest.TestCase):
         mcp_input = [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n",
                      json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"]
         mcp_output = io.StringIO()
+        real_serve_stdio = agent_module.serve_stdio
+
+        def serve_scripted_stdio(name: str, transport: Any, **_: Any) -> None:
+            real_serve_stdio(name, transport, stdin=mcp_input, stdout=mcp_output)
+
         with tempfile.TemporaryDirectory() as state, \
                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
                 mock.patch.object(cli, "LiveSessions", lambda server: sessions[role]), \
@@ -171,8 +176,7 @@ class DocumentedCommandsRun(unittest.TestCase):
                 mock.patch("builtins.input", terminal_input), \
                 mock.patch.object(cli._client, "agent_transport", agent_transport), \
                 mock.patch.object(agent_module, "EventRunner", RecordingRunner), \
-                mock.patch.object(agent_module, "serve_stdio",
-                                  functools.partial(agent_module.serve_stdio, stdin=mcp_input, stdout=mcp_output)), \
+                mock.patch.object(agent_module, "serve_stdio", serve_scripted_stdio), \
                 mock.patch.object(approve_module, "approve",
                                   functools.partial(approve_module.approve, ask=lambda prompt: "approve",
                                                     interactive=True)):

@@ -11,8 +11,8 @@ nothing per tool is written by hand.
 - `client/gen/generate.py` — write the generated files; `--check` fails when
   the committed files differ from the generator output (run in CI).
 
-The current snapshot is QA's anonymous `tools/list` after Train 93
-(o_plus_plus #578, closed output schemas), fetched 2026-12-12 04:07Z.
+The current snapshot is QA's anonymous `tools/list` after Train 94
+(o_plus_plus #579, Space Events as tools), fetched 2026-12-12 05:44Z.
 
 Regenerate after every server release:
 

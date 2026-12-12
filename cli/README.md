@@ -40,7 +40,8 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
     - `--stop-on-error` exits with the command's status.
     - `--once` makes a single pull.
   - **Where the cursor lives:** under `$XDG_STATE_HOME/opp/<server host>/agents/<name>/`,
-    one per set of `--event` names, so runners with different sets never share one.
+    one per set of `--event` names, so runners with different sets never share one. Only one runner at a
+    time may use a cursor; a second one with the same agent and events stops with one line.
 
 ## Set up an environment from a file
 
@@ -70,14 +71,37 @@ No server IDs appear in the file.
 it under their own sign-in, so:
 - `${VAR}` and `${VAR:-default}` are filled only from `--var NAME=VALUE`, never
   from the environment, so a file can't copy an environment secret into a Space
-  purpose or an agent's request. Every command prints the names it filled
-  (`From --var:`).
+  purpose or an agent's request. Every command prints each name it filled and
+  where it went (`From --var:  NAME -> spaces.notes.purpose`). Write `$${` for a
+  literal `${`.
 - The server comes only from `--server` or `OPP_SERVER`, and every command
   prints it first. The file's optional `server` is a check: opp refuses to run
   when it names a different server.
 - O++ trims leading and trailing whitespace from a request and a purpose, so
-  opp does too (a YAML `|` block's last newline is not a change). A padded title
-  or rate card is refused, because it would never match.
+  opp does too (a YAML `|` block's last newline is not a change). A padded title,
+  hosted setup name or rate card is refused, because it would never match.
+- Nothing a file or a server reply says can redraw your terminal. Everything
+  opp prints shows control, format (bidi, zero-width) and line-separator
+  characters as escapes such as `\x1b`. Values inside a line, such as a hosted
+  setup name in `From --var:`, also show newlines that way, and each
+  `From --var:` line is cut to 80 columns, so the server line is always the
+  real one. `environment` is a plain key (`qa`), and a hosted setup name can't
+  hold a character that moves or reorders terminal text (controls, DEL, bidi
+  controls, line separators); joiners, emoji and soft hyphens are fine, as on
+  O++. What opp sends to O++ is never changed.
+- A hosted setup deleted in the website is created again by the next apply.
+- A Curator isn't in the schema: it needs a curation mode a file can't hold.
+  A hosted setup that writes or posts in a Space other than the one it reads
+  needs cross-Space disclosure consent, which a file can't hold either, so opp
+  refuses it. Manage either kind in the website.
+- A hosted setup's `read_spaces` needs at least one Space, and none of its
+  Space lists may repeat one, as O++ requires. If O++ has two or more setups
+  with the file's name, opp stops and names them, as it does for Spaces.
+
+**Deleting lines stops nothing for grants, continuations or members.** apply
+and approve change only what the file mentions. To stop spending, keep the entry
+and write `grant: null` or `continuation: {enabled: false}`. Remove a member in
+O++ directly.
 
 **How apply behaves:**
 - **No local state:** it reads the server every time.
