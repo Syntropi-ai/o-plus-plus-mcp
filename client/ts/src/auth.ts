@@ -13,6 +13,7 @@
  * Credential files are per resource host, so QA and Production never share a token. Nothing here
  * prints or logs a secret.
  */
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -176,8 +177,18 @@ export function defaultConfigDir(): string {
  * credential name, and give concurrent processes distinct names. If a refresh is refused, the file is
  * re-read: when another process rotated the token meanwhile, the refresh is retried once with theirs;
  * otherwise the client reports signed-out and leaves the file as it is (it never writes a null token,
- * which could erase a peer's newer sign-in).
+ * which could erase a peer's newer sign-in). Instead it records the refused token's SHA-256 (never a
+ * copy) in `.<name>.node.json.refused`: while that matches the saved token the sign-in counts as
+ * signed out and no request is sent. A new sign-in replaces the token, so the marker stops matching.
  */
+const tokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
+
+/**
+ * A renewed sign-in whose save failed, per credential file: the refresh token it replaced, and the
+ * record. This process keeps using it and retries the save on each later call.
+ */
+const unsaved = new Map<string, { replaced: string; record: Json }>();
+
 export class CredentialStore {
   constructor(readonly file: string) {}
 
@@ -212,7 +223,27 @@ export class CredentialStore {
     await fs.rename(tmp, this.file);
   }
 
+  get refusedFile(): string {
+    return path.join(path.dirname(this.file), `.${path.basename(this.file)}.refused`);
+  }
+
+  async markRefused(refreshToken: string): Promise<void> {
+    await this.ensureDir();
+    await fs.writeFile(this.refusedFile, tokenHash(refreshToken), { mode: 0o600 });
+  }
+
+  /** True when `record`'s refresh token is the one the server last refused. */
+  async isRefused(record: Json | null): Promise<boolean> {
+    const token = record?.refresh_token;
+    if (!token) return false;
+    try { return (await fs.readFile(this.refusedFile, "utf8")) === tokenHash(token); } catch (error: any) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   async delete(): Promise<void> {
+    await fs.rm(this.refusedFile, { force: true });
     await fs.rm(this.file, { force: true });
   }
 }
@@ -362,67 +393,104 @@ export class DeviceCodeAuth implements AuthProvider {
   }
 
   private async save(meta: Json, clientId: string, tokens: Json, refreshToken: string | null): Promise<Json> {
-    const record = {
-      kind: "device", resource: this.resource, issuer: meta.issuer, token_endpoint: meta.token_endpoint,
-      client_id: clientId, refresh_token: tokens.refresh_token ?? refreshToken, access_token: tokens.access_token,
-      expires_at: this.clock.now() + Number(tokens.expires_in || 300) * 1000,
-    };
+    const record = this.record(meta, clientId, tokens, refreshToken);
     await this.store.write(record);
     return record;
   }
 
+  private record(meta: Json, clientId: string, tokens: Json, refreshToken: string | null): Json {
+    return {
+      kind: "device", resource: this.resource, issuer: meta.issuer, token_endpoint: meta.token_endpoint,
+      client_id: clientId, refresh_token: tokens.refresh_token ?? refreshToken, access_token: tokens.access_token,
+      expires_at: this.clock.now() + Number(tokens.expires_in || 300) * 1000,
+    };
+  }
+
   async status(): Promise<Json> {
-    const saved = (await this.store.read()) ?? {};
-    return { kind: "device", resource: this.resource, signed_in: Boolean(saved.refresh_token), credentials_file: this.store.file };
+    return { kind: "device", resource: this.resource, signed_in: await this.hasCredential(), credentials_file: this.store.file };
   }
 
   async hasCredential(): Promise<boolean> {
-    return Boolean((await this.store.read())?.refresh_token);
+    const saved = await this.store.read();
+    return Boolean(saved?.refresh_token) && !(await this.store.isRefused(saved));
   }
 
   /** Sign out. Runs after any refresh in flight, so the refresh can't write the sign-in back. */
   async logout(): Promise<void> {
-    await serialized(this.store.file, () => this.store.delete());
+    await serialized(this.store.file, async () => {
+      unsaved.delete(this.store.file);
+      await this.store.delete();
+    });
   }
 
-  private validAccess(saved: Json | null): string | null {
+  /** The saved sign-in, or this process's renewed one whose save failed (saving it again). */
+  private async current(): Promise<Json | null> {
+    const saved = await this.store.read();
+    const pending = unsaved.get(this.store.file);
+    if (!pending) return saved;
+    if (saved?.refresh_token !== pending.replaced) { // signed out or in again meanwhile: theirs wins
+      unsaved.delete(this.store.file);
+      return saved;
+    }
+    try {
+      await this.store.write(pending.record);
+      unsaved.delete(this.store.file);
+    } catch { /* keep using it from memory; the next call tries again */ }
+    return pending.record;
+  }
+
+  private async validAccess(saved: Json | null): Promise<string | null> {
     if (!saved || saved.kind !== "device") {
       throw new OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.");
+    }
+    if (await this.store.isRefused(saved)) { // known dead: don't send it again
+      throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
     }
     return saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS ? saved.access_token as string : null;
   }
 
   async token(options: TokenOptions = {}): Promise<string | null> {
     const forced = Boolean(options.forceRefresh);
-    if (!forced) {
-      const access = this.validAccess(await this.store.read());
+    if (!forced && !unsaved.has(this.store.file)) {
+      const access = await this.validAccess(await this.store.read());
       if (access) return access;
     }
     return singleFlight(this.store.file, forced, (force) => this.refresh(force));
   }
 
   private async refresh(forced: boolean): Promise<string> {
-    let current: Json = (await this.store.read()) ?? {};
-    const access = this.validAccess(current);
+    let current: Json = (await this.current()) ?? {};
+    const access = await this.validAccess(current);
     if (access && !forced) return access; // another caller refreshed while this one waited
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const refreshToken = current.refresh_token;
       if (!refreshToken) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
+      let tokens: Json;
       try {
-        const tokens = await authResponse(await postForm(current.token_endpoint, {
+        tokens = await authResponse(await postForm(current.token_endpoint, {
           grant_type: "refresh_token", refresh_token: refreshToken, client_id: current.client_id, resource: this.resource,
         }), "Token refresh");
-        return (await this.save(current, current.client_id, tokens, refreshToken)).access_token as string;
       } catch (error) {
         if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
+        unsaved.delete(this.store.file);
         const latest = (await this.store.read()) ?? {};
-        if (latest.refresh_token && latest.refresh_token !== refreshToken) {
+        if (latest.refresh_token && latest.refresh_token !== refreshToken && !(await this.store.isRefused(latest))) {
           current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
           continue;
         }
-        // Never write null here: a peer process may be renaming a newer sign-in into place right now.
+        // Only a hash marker: rewriting the file could erase a newer sign-in a peer is saving right now.
+        if (latest.refresh_token === refreshToken) await this.store.markRefused(refreshToken);
         throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
       }
+      const record = this.record(current, current.client_id, tokens, refreshToken);
+      try {
+        await this.store.write(record);
+      } catch (error: any) { // the server already rotated the token: losing this record signs us out
+        unsaved.set(this.store.file, { replaced: refreshToken, record });
+        throw new OppAuthError("credentials_not_saved", `The sign-in was renewed but could not be saved to ${this.store.file} `
+          + `(${error?.code ?? error}). This process keeps using it and retries the save on each call; if it exits first, sign in again.`);
+      }
+      return record.access_token as string;
     }
     throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
   }

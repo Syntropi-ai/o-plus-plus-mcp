@@ -46,6 +46,13 @@ def has_idempotency_key(arguments: Optional[Mapping[str, Any]]) -> bool:
     return isinstance(key, str) and key != ""
 
 
+def _repeatable(method: str, arguments: Optional[Mapping[str, Any]], idempotent: Optional[bool]) -> bool:
+    """Whether a request may be sent again after an ambiguous (5xx or network) failure."""
+    if idempotent is not None:
+        return idempotent
+    return method != "tools/call" or has_idempotency_key(arguments)
+
+
 def _retry_after_header(value: Optional[str]) -> Optional[float]:
     if not value:
         return None
@@ -106,7 +113,7 @@ class Transport:
         calls that carry a non-empty ``idempotency_key`` are repeated after an ambiguous failure.
         """
         args = dict(arguments or {})
-        safe = idempotent if idempotent is not None else has_idempotency_key(args)
+        safe = _repeatable("tools/call", args, idempotent)
         attempt = 0
         while True:
             attempt += 1
@@ -156,9 +163,7 @@ class Transport:
         ``idempotency_key`` in its arguments or ``idempotent=True``; other methods always.
         """
         params = dict(params or {})
-        if idempotent is None:
-            idempotent = method != "tools/call" or has_idempotency_key(params.get("arguments"))
-        return self._request(method, params, safe=idempotent)
+        return self._request(method, params, safe=_repeatable(method, params.get("arguments"), idempotent))
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Every tool the server advertises to this caller, following ``nextCursor``."""

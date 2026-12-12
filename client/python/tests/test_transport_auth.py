@@ -13,6 +13,7 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from typing import Any, Dict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_server import FakeOpp, FakeServer, fake_jwt  # noqa: E402
 from opp_client import (AgentCredentialAuth, CredentialStore, DeviceCodeAuth, OppAuthError,  # noqa: E402
                         OppToolError, OppTransportError, StaticTokenAuth, Transport)
+
+
+def saved(store: CredentialStore) -> Dict[str, Any]:
+    record = store.read()
+    assert record is not None, f"{store.path} is missing"
+    return record
 
 
 class Clock:
@@ -256,7 +263,7 @@ class AuthTests(Base):
         self.assertEqual(self.transport(auth).call_tool("t", {}), {"ok": True})
         refreshes = [r for r in self.state.token_requests if r["grant_type"] == "refresh_token"]
         self.assertEqual(len(refreshes), 1)
-        self.assertEqual(auth.store.read()["refresh_token"], "refresh-1")
+        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-1")
         self.assertEqual(self.state.calls[-1]["token"], "access-1")
 
     def test_refreshes_before_expiry_without_a_401(self) -> None:
@@ -284,6 +291,38 @@ class AuthTests(Base):
         with self.assertRaises(OppAuthError) as ctx:
             auth.token(force_refresh=True)
         self.assertEqual(ctx.exception.code, "not_signed_in")
+        # Recorded as refused (a hash, not a copy): signed out, and no request until a new sign-in.
+        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-0")
+        self.assertNotIn("refresh-0", auth.store.refused_path.read_text())
+        self.assertFalse(auth.has_credential())
+        self.assertFalse(auth.status()["signed_in"])
+        sent = len(self.state.token_requests)
+        with self.assertRaises(OppAuthError) as ctx:
+            auth.token()
+        self.assertEqual(ctx.exception.code, "not_signed_in")
+        self.assertEqual(len(self.state.token_requests), sent)
+        self.state.device_script = [{"access_token": "access-new", "refresh_token": "refresh-new"}]
+        auth.login()  # a new token no longer matches the marker
+        self.assertTrue(auth.has_credential())
+        self.assertEqual(auth.token(), "access-new")
+
+    def test_a_renewed_sign_in_that_cannot_be_saved_is_kept_and_saved_later(self) -> None:
+        from unittest import mock
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = self.device_auth()
+        auth.login()
+        self.clock.now += 290  # inside the expiry margin
+        with mock.patch.object(CredentialStore, "write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OppAuthError) as ctx:
+                auth.token()
+            self.assertEqual(ctx.exception.code, "credentials_not_saved")
+            self.assertIn(str(auth.store.path), ctx.exception.message)
+            self.assertEqual(auth.token(), "access-1")  # still unsaved, but used from memory
+        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-0")
+        self.assertEqual(auth.token(), "access-1")  # the save is retried and now succeeds
+        self.assertEqual(saved(auth.store)["refresh_token"], "refresh-1")
+        refreshes = [r for r in self.state.token_requests if r["grant_type"] == "refresh_token"]
+        self.assertEqual(len(refreshes), 1)
 
     def test_not_signed_in(self) -> None:
         with self.assertRaises(OppAuthError) as ctx:
@@ -314,9 +353,9 @@ class AuthTests(Base):
                                                    "refresh_token": {"value": "agent-refresh-0"}}},
                      "claimed": True})
         auth = AgentCredentialAuth(self.server.url, store=store, clock=self.clock.time)
-        self.assertTrue(auth.token().startswith("agent-access-"))
+        self.assertTrue(str(auth.token()).startswith("agent-access-"))
         self.assertEqual(self.state.identity_requests, [{"type": "refresh", "refresh_token": "agent-refresh-0"}])
-        self.assertEqual(store.read()["registration"]["identity"]["refresh_token"]["value"], "agent-refresh-1")
+        self.assertEqual(saved(store)["registration"]["identity"]["refresh_token"]["value"], "agent-refresh-1")
 
     def test_agent_with_an_expired_unrefreshable_assertion_must_register_again(self) -> None:
         store = CredentialStore.for_resource(self.server.url, "agent", Path(self.tmp.name))
@@ -362,7 +401,7 @@ class HardeningTests(Base):
             thread.join()
         self.assertEqual(errors, [])
         self.assertEqual(sorted(results), ["access-1", "access-2", "access-3"])  # serialized, each on the latest token
-        self.assertEqual(self.device_auth().store.read()["refresh_token"], "refresh-3")
+        self.assertEqual(saved(self.device_auth().store)["refresh_token"], "refresh-3")
 
     def test_a_refused_refresh_token_rotated_by_another_writer_is_not_forgotten(self) -> None:
         self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
@@ -373,10 +412,10 @@ class HardeningTests(Base):
 
         def other_writer(form) -> None:  # ... which another sign-in just saved, without the lock
             if form["refresh_token"] == "refresh-0":
-                store.write({**store.read(), "refresh_token": "refresh-1"})
+                store.write({**saved(store), "refresh_token": "refresh-1"})
         self.state.on_refresh = other_writer
         self.assertEqual(auth.token(force_refresh=True), "access-2")
-        self.assertEqual(store.read()["refresh_token"], "refresh-2")
+        self.assertEqual(saved(store)["refresh_token"], "refresh-2")
 
     def _hold_lock_in_another_process(self, store_path: Path, seconds: float, marker: Path):
         import subprocess
@@ -387,6 +426,7 @@ class HardeningTests(Base):
                 f"    time.sleep({seconds})\n"
                 f"    open({str(marker)!r}, 'w').write('done')\n")
         child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        assert child.stdout is not None
         self.addCleanup(child.stdout.close)
         self.assertEqual(child.stdout.readline().strip(), "ready")
         return child
@@ -433,8 +473,10 @@ class HardeningTests(Base):
                 errors.append(exc)
         thread = threading.Thread(target=run)
         thread.start()
+        deadline = time.monotonic() + 10
         while not self.state.token_requests or self.state.token_requests[-1]["grant_type"] != "refresh_token":
-            time.sleep(0.01)  # the refresh is now in flight, holding the lock
+            self.assertLess(time.monotonic(), deadline, "the background refresh never started")
+            time.sleep(0.01)  # wait until the refresh is in flight, holding the lock
         return thread, errors
 
     def test_logout_during_a_refresh_stays_logged_out(self) -> None:
@@ -455,7 +497,7 @@ class HardeningTests(Base):
         thread, _ = self._refresh_in_background()
         auth.login()
         thread.join()
-        self.assertEqual(auth.store.read()["refresh_token"], "fresh-refresh")
+        self.assertEqual(saved(auth.store)["refresh_token"], "fresh-refresh")
 
     def test_saved_credentials_refuse_windows(self) -> None:
         from unittest import mock

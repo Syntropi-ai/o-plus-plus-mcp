@@ -55,7 +55,7 @@ class _Handler(BaseHTTPRequestHandler):
     state: FakeOpp
     base: str
 
-    def log_message(self, *args: Any) -> None:  # keep test output quiet
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - the base class's name  # keep test output quiet
         pass
 
     def _send(self, status: int, body: Any = None, headers: Optional[Dict[str, str]] = None,
@@ -105,7 +105,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/oauth2/token":
             form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}
             s.token_requests.append(form)
-            grant = form.get("grant_type")
+            grant = form.get("grant_type") or ""
             if grant.endswith("device_code"):
                 step = s.device_script.pop(0)
                 if "status" in step:
@@ -149,7 +149,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
             s.identity_requests.append(body)
             n = len(s.identity_requests)
-            identity = {"assertion": fake_jwt(time.time() + s.assertion_ttl, f"reg-{n}")}
+            identity: Dict[str, Any] = {"assertion": fake_jwt(time.time() + s.assertion_ttl, f"reg-{n}")}
             if body["type"] == "refresh":
                 identity["refresh_token"] = {"value": f"agent-refresh-{n}"}
             return self._send(200, {"id": "reg_1", "identity": identity, "claim": {"token": "claim-secret"},

@@ -57,16 +57,17 @@ TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)
 
 - **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. Agent access tokens are kept only in memory. Nothing is printed except the sign-in URL and code.
 - **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
-- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again.
+- **Refresh:** tokens refresh before they expire, and once on a 401.
+  - **Refused refresh token:** you are asked to sign in again. The client records the refused token's SHA-256 (never a copy) in `.<file>.refused`. While it matches the saved token, `status()` and `has_credential()` / `hasCredential()` report signed out, and `token()` fails without contacting the server. A new sign-in replaces the token, so the marker no longer matches.
+  - **Renewed sign-in that can't be saved** (for example, a full disk): the call fails with `credentials_not_saved`, naming the file. The process keeps the renewed sign-in in memory, uses it, and retries the save on each later call. If the process exits before a save succeeds, sign in again.
 - **Concurrent use:**
   - **Python:**
     - Refresh, sign-in and sign-out take a kernel file lock (`flock`), so processes sharing a credential change it one at a time. The OS releases the lock if a process dies.
     - Reading a still-valid token takes no lock, so a slow refresh doesn't hold up API calls.
-    - A refused refresh token is cleared only if the file still holds it.
   - **Node:** has no kernel file lock.
     - Within one process, refresh, sign-in and sign-out for a credential run one at a time. Callers share one refresh, and a refresh after a 401 always runs anew.
     - Across processes there is no lock, so **use one Node process per credential name, and give concurrent Node processes distinct names** (`name` / `agentName`).
-    - If a refresh (sign-in or agent identity) is refused, the client re-reads the file. It retries once if another process rotated the token meanwhile, and otherwise reports signed-out without changing the file.
+    - If a refresh (sign-in or agent identity) is refused, the client re-reads the file. It retries once if another process rotated the token meanwhile, and otherwise reports signed out without changing the credential file (only the device sign-in writes the refused marker beside it).
 - **Retries:** backoff with jitter, sending identical arguments, so a write keeps its `idempotency_key`. Only these are retried:
   - tool errors the server marks `retryable`;
   - HTTP 429, honouring `Retry-After`;

@@ -452,6 +452,35 @@ describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)"
     fake.refreshCounter = 9; // the server no longer accepts refresh-0
     await assert.rejects(device().token({ forceRefresh: true }), (e: unknown) => e instanceof OppAuthError && e.code === "not_signed_in");
     assert.equal((await device().store.read())?.refresh_token, "refresh-0");
+    // Recorded as refused (a hash, not a copy): signed out, and no request until a new sign-in.
+    assert.ok(!(await fs.readFile(device().store.refusedFile, "utf8")).includes("refresh-0"));
+    assert.equal(await device().hasCredential(), false);
+    assert.equal((await device().status()).signed_in, false);
+    const sent = fake.tokenRequests.length;
+    await assert.rejects(device().token(), (e: unknown) => e instanceof OppAuthError && e.code === "not_signed_in");
+    assert.equal(fake.tokenRequests.length, sent);
+    fake.deviceScript.push({ access_token: "access-new", refresh_token: "refresh-new" });
+    await device().login(); // a new token no longer matches the marker
+    assert.equal(await device().hasCredential(), true);
+    assert.equal(await device().token(), "access-new");
+  });
+
+  it("a renewed sign-in that cannot be saved is kept in memory and saved on a later call", async () => {
+    await signIn();
+    clock.t += 290_000;
+    const write = CredentialStore.prototype.write;
+    CredentialStore.prototype.write = async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+    try {
+      await assert.rejects(device().token(), (e: unknown) => e instanceof OppAuthError && e.code === "credentials_not_saved"
+        && e.message.includes(device().store.file));
+      assert.equal(await device().token(), "access-1"); // still unsaved, but used from memory
+    } finally {
+      CredentialStore.prototype.write = write;
+    }
+    assert.equal((await device().store.read())?.refresh_token, "refresh-0");
+    assert.equal(await device().token(), "access-1"); // the save is retried and now succeeds
+    assert.equal((await device().store.read())?.refresh_token, "refresh-1");
+    assert.equal(refreshes(), 1);
   });
 
   it("an agent adopts an assertion another process rotated instead of failing", async () => {
