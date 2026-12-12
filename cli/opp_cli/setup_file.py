@@ -3,6 +3,7 @@
 `${NAME}` and `${NAME:-default}` are filled only from the values the person
 running opp passes with --var, never from the environment: an agent may write
 the file, and the environment of the owner who runs it can hold secrets.
+`$${` writes a literal `${`.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import jsonschema
 import yaml
 
 SCHEMA_RESOURCE = "opp-setup.schema.json"  # package data of opp_cli
-_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_VAR = re.compile(r"\$(\$)?\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
 class SetupError(Exception):
@@ -30,7 +31,8 @@ class SetupError(Exception):
 class Setup:
     data: dict[str, Any]
     digest: str  # sha256 of the substituted, canonical setup; seeds idempotency keys
-    variables: tuple[str, ...] = field(default=())  # names filled from --var, which every command lists
+    # Each name filled from --var, with the file paths it landed in; every command lists them.
+    variables: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def spaces(self) -> dict[str, dict[str, Any]]:
@@ -45,21 +47,23 @@ class Setup:
         return self.data.get("hosted_agents", {})
 
 
-def _substitute(value: Any, variables: Mapping[str, str], used: set[str]) -> Any:
+def _substitute(value: Any, variables: Mapping[str, str], used: dict[str, list[str]], path: str = "") -> Any:
     if isinstance(value, str):
         def replace(match: re.Match[str]) -> str:
-            name, default = match.group(1), match.group(2)
+            escaped, name, default = match.group(1), match.group(2), match.group(3)
+            if escaped:
+                return match.group(0)[1:]
             if name in variables:
-                used.add(name)
+                used.setdefault(name, []).append(path or "(root)")
                 return variables[name]
             if default is not None:
                 return default
             raise SetupError(f"${{{name}}} has no value; pass --var {name}=... (opp never reads it from the environment)")
         return _VAR.sub(replace, value)
     if isinstance(value, list):
-        return [_substitute(item, variables, used) for item in value]
+        return [_substitute(item, variables, used, f"{path}[{index}]") for index, item in enumerate(value)]
     if isinstance(value, dict):
-        return {key: _substitute(item, variables, used) for key, item in value.items()}
+        return {key: _substitute(item, variables, used, f"{path}.{key}" if path else str(key)) for key, item in value.items()}
     return value
 
 
@@ -74,13 +78,16 @@ def js_trim(text: str) -> str:
 
 def _trim_free_text(data: dict[str, Any]) -> None:
     """Trim what O++ trims before storing it, so a YAML block scalar's trailing newline never reads as a change."""
-    for space in data.get("spaces", {}).values():
+    def entries(container: Any) -> list[dict[str, Any]]:  # anything else is left for the schema check to name
+        return [entry for entry in container.values() if isinstance(entry, dict)] if isinstance(container, dict) else []
+
+    for space in entries(data.get("spaces")):
         if isinstance(space.get("purpose"), str):
             space["purpose"] = js_trim(space["purpose"])
-        for channel in space.get("channels", {}).values():
+        for channel in entries(space.get("channels")):
             if isinstance(channel.get("purpose"), str):
                 channel["purpose"] = js_trim(channel["purpose"])
-    for hosted in data.get("hosted_agents", {}).values():
+    for hosted in entries(data.get("hosted_agents")):
         if isinstance(hosted.get("request"), str):
             hosted["request"] = js_trim(hosted["request"])
 
@@ -111,12 +118,15 @@ def _check_references(data: dict[str, Any]) -> None:
     padded = [f"spaces.{key}.title" for key, space in spaces.items() if js_trim(space["title"]) != space["title"]]
     padded += [f"spaces.{key}.channels.{ckey}.title" for key, space in spaces.items()
                for ckey, channel in space.get("channels", {}).items() if js_trim(channel["title"]) != channel["title"]]
+    padded += [f"hosted_agents.{name!r}" for name in data.get("hosted_agents", {}) if js_trim(name) != name]
     padded += [f"hosted_agents.{name}.continuation.accepted_rate_card" for name, hosted in data.get("hosted_agents", {}).items()
                if js_trim(str(hosted.get("continuation", {}).get("accepted_rate_card", ""))) !=
                str(hosted.get("continuation", {}).get("accepted_rate_card", ""))]
     if padded:
         raise SetupError(f"{', '.join(padded)}: O++ trims leading and trailing spaces, so this would never match; "
                          "remove them")
+    for name, hosted in data.get("hosted_agents", {}).items():
+        _check_hosted_is_expressible(name, hosted)
     titles = [space["title"] for space in spaces.values()]
     if len(titles) != len(set(titles)):
         raise SetupError("two spaces share a title; titles identify Spaces on the server")
@@ -124,6 +134,20 @@ def _check_references(data: dict[str, Any]) -> None:
         channel_titles = [channel["title"] for channel in space.get("channels", {}).values()]
         if len(channel_titles) != len(set(channel_titles)):
             raise SetupError(f"spaces.{key}: two channels share a title")
+
+
+def _check_hosted_is_expressible(name: str, hosted: dict[str, Any]) -> None:
+    """Refuse a hosted setup O++ needs settings for that a setup file can't hold (a curation mode, or consent to
+    disclose one Space's content in another): every apply would send an update O++ refuses."""
+    manage = "manage this setup in the website"
+    if hosted["agent"] == "curator":
+        raise SetupError(f"hosted_agents.{name}: a Curator needs a curation mode a setup file can't express; {manage}")
+    reads = set(hosted["read_spaces"])
+    for destination in [*hosted.get("write_spaces", []), *hosted.get("post_spaces", [])]:
+        if reads - {destination}:
+            raise SetupError(f"hosted_agents.{name}: writing or posting in {destination!r} while reading "
+                             f"{sorted(reads - {destination})!r} needs cross-Space disclosure consent a setup file "
+                             f"can't express; {manage}")
 
 
 def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
@@ -134,7 +158,7 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
         raise SetupError(f"not valid YAML: {error}") from error
     if not isinstance(raw, dict):
         raise SetupError("a setup file is a YAML or JSON object")
-    used: set[str] = set()
+    used: dict[str, list[str]] = {}
     data = _substitute(raw, variables or {}, used)
     _trim_free_text(data)
     errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
@@ -143,7 +167,7 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
         raise SetupError("setup file does not match the schema:\n" + "\n".join(lines))
     _check_references(data)
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return Setup(data=data, digest=hashlib.sha256(canonical.encode("utf-8")).hexdigest(), variables=tuple(sorted(used)))
+    return Setup(data=data, digest=hashlib.sha256(canonical.encode("utf-8")).hexdigest(), variables={name: tuple(paths) for name, paths in sorted(used.items())})
 
 
 def load(path: str | Path, variables: Mapping[str, str] | None = None) -> Setup:

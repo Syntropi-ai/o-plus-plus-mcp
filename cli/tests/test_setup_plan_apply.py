@@ -14,7 +14,7 @@ from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK, apply
 from opp_cli.approve import approve
 from opp_cli.plan import build_plan, idempotency_key, render
 from opp_cli.setup_file import SetupError, load, parse
-from opp_client import OppAuthError
+from opp_client import OppAuthError, OppToolError
 
 from .fake_server import FakeServer, FakeSessions
 
@@ -214,7 +214,8 @@ class OwnerApprovalTests(unittest.TestCase):
         server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
         _, shown = run_approve(server, answer=lambda _: "skip")
         first = shown.splitlines()[:3]
-        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL, STUDY_AGENT_REGISTRATION_ID", "Signed in as 'Account Owner' <owner@example.com>"])
+        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL -> spaces.studies.members[0].email; "
+                                 "STUDY_AGENT_REGISTRATION_ID -> agents.study-agent.registration_id", "Signed in as 'Account Owner' <owner@example.com>"])
 
     def test_the_readme_approve_command_parses(self):
         import shlex
@@ -338,7 +339,7 @@ spaces:
   studies: {title: Studies, pii_free: true}
 hosted_agents:
   study-curator:
-    agent: curator
+    agent: research
     request: Curate finished studies into knowledge.
     read_spaces: [studies]
     write_spaces: [studies]
@@ -578,9 +579,9 @@ class SetupFileBoundaryTests(unittest.TestCase):
         named = ["--var", "GITHUB_TOKEN=public-note", "--var", "UNUSED=x"]
         for command in ("plan", "apply"):
             _, out, _ = run_main(FakeServer(), [command, "--server", SERVER, *named, "FILE"], NOTES)
-            self.assertEqual(out.splitlines()[:2], [f"O++ server:  {SERVER}", "From --var:  GITHUB_TOKEN"], command)
+            self.assertEqual(out.splitlines()[:2], [f"O++ server:  {SERVER}", "From --var:  GITHUB_TOKEN -> spaces.notes.purpose"], command)
         _, shown = run_approve(FakeServer(), setup=parse(NOTES, {"GITHUB_TOKEN": "public-note"}))
-        self.assertEqual(shown.splitlines()[1], "From --var:  GITHUB_TOKEN")
+        self.assertEqual(shown.splitlines()[1], "From --var:  GITHUB_TOKEN -> spaces.notes.purpose")
 
     def test_the_server_comes_only_from_the_command_line_and_a_different_one_in_the_file_is_refused(self):
         production = NOTES + "server: https://agent.syntropi.ai/mcp\nenvironment: qa\n"
@@ -602,7 +603,8 @@ class SetupFileBoundaryTests(unittest.TestCase):
         fake = FakeServer()
         run_apply(fake, setup=parse(text, {}))
         self.assertEqual(fake.spaces[-1]["purpose"], "Long notes.\nKept here.")
-        self.assertIn("No changes.", render(build_plan(parse(text, {}), FakeSessions(fake))))
+        actions = build_plan(parse(text, {}), FakeSessions(fake)).actions
+        self.assertEqual([a.op for a in actions if a.op != "info"], [], "no drift line beside 'No changes.'")
 
     def test_yaml_syntax_errors_are_one_line_not_a_traceback(self):
         with self.assertRaisesRegex(SystemExit, "setup.yaml: not valid YAML"):
@@ -692,6 +694,68 @@ class ApproveExitTests(unittest.TestCase):
         code, shown = run_approve(server, answer=eof)
         self.assertEqual((code, server.writes()), (EXIT_APPROVALS_PENDING, []))
         self.assertIn("skipped, with every change after it", shown)
+
+
+class FollowUpTests(unittest.TestCase):
+    """95bd's PASS at 09329782: fix-forward SHOULDs and NITs."""
+
+    def test_file_text_cant_rewrite_the_server_and_var_lines(self):
+        forged = "\\e[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n"
+        with self.assertRaisesRegex(SystemExit, "environment"):
+            run_main(FakeServer(), ["plan", "--server", SERVER, "FILE"], f'version: 1\nenvironment: "{forged}"\n')
+        member = f'version: 1\nspaces:\n  notes:\n    title: Notes\n    members: [{{email: "a@x{forged}"}}]\n'
+        code, out, _ = run_main(FakeServer(), ["plan", "--server", "https://agent.syntropi.ai/mcp", "FILE"], member)
+        self.assertEqual(code, 2)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith(("O++ server:", "From --var:"))],
+                         ["O++ server:  https://agent.syntropi.ai/mcp", "From --var:  none"])
+        self.assertIn("ensure member 'a***@x\\x1b[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n'", out)
+
+    def test_hosted_setups_a_file_cant_express_are_refused_at_load(self):
+        with self.assertRaisesRegex(SetupError, "study-curator: a Curator needs a curation mode.*manage this setup in the website"):
+            hosted(**{"agent: research": "agent: curator"})
+        two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
+        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*website"):
+            hosted(**{"spaces:\n  studies: {title: Studies, pii_free: true}": two, "read_spaces: [studies]": "read_spaces: [studies, notes]"})
+
+    def test_the_fake_refuses_what_o_plus_plus_refuses(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        configuration = dict(server.setups[0]["configuration"])
+        for agent, change, message in (("curator", {}, "Curator requires one curation mode"),
+                                       ("research", {"read_space_ids": ["o_" + "1" * 32, configuration["read_space_ids"][0]]},
+                                        "disclosure consent")):
+            with self.assertRaisesRegex(OppToolError, message):
+                server.agent_configure("owner", {"action": "create", "name": "x", "agent": agent,
+                                                 "configuration": {**configuration, **change}, "idempotency_key": "k" * 16})
+
+    def test_a_padded_hosted_setup_name_is_refused(self):
+        with self.assertRaisesRegex(SetupError, "hosted_agents.'study-curator ': O\\+\\+ trims"):
+            hosted(**{"  study-curator:": '  "study-curator ":'})
+
+    def test_a_hosted_setup_without_retention_matches_o_plus_pluss_default(self):
+        plain = hosted(**{"    write_spaces: [studies]\n    retention: findings\n": ""})
+        server = FakeServer()
+        run_apply(server, setup=plain)
+        self.assertEqual(server.setups[0]["configuration"]["retention"], "delete")
+        run_approve(server, setup=plain)
+        self.assertEqual(build_plan(plain, FakeSessions(server)).changes, [])
+
+    def test_wrong_container_types_are_one_line_schema_errors(self):
+        for text in ("version: 1\nhosted_agents:\n", "version: 1\nspaces: []\n", "version: 1\nspaces: {a: [1]}\n"):
+            with self.assertRaisesRegex(SetupError, "schema"):
+                parse(text, {})
+
+    def test_a_doubled_dollar_writes_a_literal_placeholder(self):
+        setup = parse('version: 1\nspaces:\n  s: {title: S, purpose: "costs $${PRICE} each"}\n', {"PRICE": "5"})
+        self.assertEqual((setup.spaces["s"]["purpose"], setup.variables), ("costs ${PRICE} each", {}))
+
+    def test_ctrl_c_anywhere_exits_130_without_a_traceback(self):
+        from opp_cli import main as cli
+        err = io.StringIO()
+        with mock.patch.object(cli._client, "login_owner", side_effect=KeyboardInterrupt), mock.patch("sys.stderr", err):
+            self.assertEqual(cli.main(["--server", SERVER, "login"]), 130)
+        self.assertEqual(err.getvalue(), "\n")
 
 
 if __name__ == "__main__":

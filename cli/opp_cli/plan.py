@@ -280,7 +280,7 @@ def _diff_spaces(plan: Plan, live: LiveState) -> None:
             email = member["email"]
             plan.actions.append(Action(
                 MEMBERS, f"member:{key}:{mask_email(email)}", "ensure",
-                f"ensure member {mask_email(email)} in {declared['title']!r} (O++ lists members without emails, "
+                f"ensure member {mask_email(email)!r} in {declared['title']!r} (O++ lists members without emails, "
                 "so apply re-sends this; the server reports created: false when nothing changes)",
                 tool="space_add_member",
                 build=lambda ids, key=key, email=email: {"space_id": ids[f"space:{key}"], "email": email}))
@@ -584,7 +584,7 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    names = ", ".join(setup.variables) or "none"
+    names = "; ".join(f"{name} -> {', '.join(paths)}" for name, paths in setup.variables.items()) or "none"
     return f"O++ server:  {server}\nFrom --var:  {names}"
 
 

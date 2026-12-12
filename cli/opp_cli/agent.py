@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import tempfile
 import subprocess
 import sys
 import time
@@ -93,6 +95,23 @@ def state_dir(server: str, name: str) -> Path:
     return base / "opp" / server_host(server) / "agents" / name
 
 
+class CursorBusy(Exception):
+    """Another runner holds this agent's cursor for the same event set."""
+
+
+def lock_cursor(path: Path) -> TextIO:
+    """Hold an exclusive lock on this cursor for the life of the runner: two runners sharing one cursor would each
+    save over the other and hide wakes. Keep the returned file open; closing it (or exiting) releases the lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(path.with_name(path.name + ".lock"), "a", encoding="utf-8")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise CursorBusy(f"another opp agent run already uses this agent's cursor for these events ({path})") from None
+    return lock
+
+
 def cursor_path(server: str, name: str, events: Iterable[str]) -> Path:
     """One cursor per event set: a cursor holds only the events it pulled, so runners with different --event sets
     must never share one (each would invalidate the other's and fire handlers on wakes that never happened)."""
@@ -133,7 +152,8 @@ class EventRunner:
                  out: TextIO = sys.stderr, run: Callable[..., Any] = subprocess.run,
                  clock: Callable[[], float] = time.time, stop_on_error: bool = False, skip_failed: bool = False,
                  sleep: Callable[[float], None] = time.sleep):
-        self.name, self.transport, self.command, self.events = name, transport, command, events
+        # O++ refuses a repeated name in one pull, so each is kept once, in order.
+        self.name, self.transport, self.command, self.events = name, transport, command, list(dict.fromkeys(events))
         self.cursor_path, self.out, self.run, self.clock, self.sleep = cursor_path, out, run, clock, sleep
         self.stop_on_error, self.skip_failed = stop_on_error, skip_failed
         self.renew_at: dict[str, float] = {}
@@ -163,9 +183,10 @@ class EventRunner:
         if cursor is None:
             return
         self.cursor_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.cursor_path.with_suffix(".tmp")
-        temporary.write_text(cursor, encoding="utf-8")
-        temporary.replace(self.cursor_path)
+        handle, temporary = tempfile.mkstemp(dir=self.cursor_path.parent, prefix=self.cursor_path.name + ".")
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(cursor)
+        os.replace(temporary, self.cursor_path)
 
     def _handle(self, event: dict[str, Any], catch_up: bool) -> bool:
         wake = {**event, "agent": self.name, "catch_up": catch_up}

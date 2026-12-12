@@ -40,7 +40,8 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
     - `--stop-on-error` exits with the command's status.
     - `--once` makes a single pull.
   - **Where the cursor lives:** under `$XDG_STATE_HOME/opp/<server host>/agents/<name>/`,
-    one per set of `--event` names, so runners with different sets never share one.
+    one per set of `--event` names, so runners with different sets never share one. Only one runner at a
+    time may use a cursor; a second one with the same agent and events stops with one line.
 
 ## Set up an environment from a file
 
@@ -70,14 +71,26 @@ No server IDs appear in the file.
 it under their own sign-in, so:
 - `${VAR}` and `${VAR:-default}` are filled only from `--var NAME=VALUE`, never
   from the environment, so a file can't copy an environment secret into a Space
-  purpose or an agent's request. Every command prints the names it filled
-  (`From --var:`).
+  purpose or an agent's request. Every command prints each name it filled and
+  where it went (`From --var:  NAME -> spaces.notes.purpose`). Write `$${` for a
+  literal `${`.
 - The server comes only from `--server` or `OPP_SERVER`, and every command
   prints it first. The file's optional `server` is a check: opp refuses to run
   when it names a different server.
 - O++ trims leading and trailing whitespace from a request and a purpose, so
-  opp does too (a YAML `|` block's last newline is not a change). A padded title
-  or rate card is refused, because it would never match.
+  opp does too (a YAML `|` block's last newline is not a change). A padded title,
+  hosted setup name or rate card is refused, because it would never match.
+- `environment` is a plain key (`qa`), and file text is printed quoted, so it
+  can't redraw the server lines with terminal escapes.
+- A hosted setup needs settings a file can't hold when it is a Curator (a
+  curation mode) or writes or posts in a Space other than the one it reads
+  (cross-Space disclosure consent). opp refuses those entries: manage them in
+  the website.
+
+**Deleting lines stops nothing for grants, continuations or members.** apply
+and approve change only what the file mentions. To stop spending, keep the entry
+and write `grant: null` or `continuation: {enabled: false}`. Remove a member in
+O++ directly.
 
 **How apply behaves:**
 - **No local state:** it reads the server every time.

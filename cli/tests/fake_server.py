@@ -32,6 +32,40 @@ def check_output(name: str, result: dict[str, Any]) -> None:
 ENABLE_FIELDS = ("accepted_rate_card", "per_task_max_credits", "total_commitment_max_credits", "expires_at",
                  "quiet_review_interval_seconds")
 TERMINAL_TASK_STATUSES = {"succeeded", "failed", "cancelled", "interrupted"}
+# V8's String.prototype.trim set, as zod's .trim() uses it (listed here independently of the CLI's copy).
+V8_TRIM = ("\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+           "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+
+
+def v8_trim(text: str) -> str:
+    return text.strip(V8_TRIM)
+
+
+def refuse(message: str) -> OppToolError:
+    return OppToolError("invalid_request", message, retryable=False)
+
+
+def check_binding(agent: str, c: dict[str, Any]) -> None:
+    """The checks of O++'s validatePrivateAgentTaskBinding that a setup file can reach."""
+    reads, writes = set(c["read_space_ids"]), set(c["write_space_ids"])
+    posts = set((c.get("discussion") or {}).get("private_post_space_ids", []))
+    if not reads:
+        raise refuse("Select at least one private or public read Space.")
+    if posts - reads:
+        raise refuse("Private discussion destinations must be selected read Spaces.")
+    if (agent == "curator") != (c.get("curator") is not None):
+        raise refuse("Curator requires one curation mode.")
+    if c.get("destination_space_id") and c["destination_space_id"] not in writes:
+        raise refuse("destination_space_id must be included in your explicit write_space_ids grant.")
+    if (agent == "curator" or c["retention"] != "delete") and not c.get("destination_space_id"):
+        raise refuse("Saving findings/session requires destination_space_id from your explicit write_space_ids grant.")
+    consented = {(pair["source_space_id"], pair["destination_space_id"]) for pair in c["cross_space_disclosure"]}
+    for destination in writes | posts:
+        for source in reads:
+            if source != destination and (source, destination) not in consented:
+                raise refuse("Writing across Spaces requires explicit source-to-destination disclosure consent.")
+
+
 CONFIGURATION_DEFAULTS = {"write_space_ids": [], "retention": "delete", "public_research_queries": [],
                           "cross_space_disclosure": [], "timeout_seconds": 900}
 
@@ -40,7 +74,7 @@ def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str,
     """What O++'s normalizePrivateAgentConfiguration stores: request trimmed, defaults filled, the destination inferred,
     and the whole configuration replaced on every write (written here independently of the CLI it tests)."""
     stored = {**copy.deepcopy(CONFIGURATION_DEFAULTS), **copy.deepcopy(configuration)}
-    stored["request"] = stored["request"].strip()
+    stored["request"] = v8_trim(stored["request"])
     if "discussion" in stored:
         stored["discussion"] = {"private_post_space_ids": [], "public_read_space_ids": [], "public_post_space_ids": [],
                                 "public_disclosure": [], **stored["discussion"]}
@@ -49,6 +83,7 @@ def stored_configuration(agent: str, configuration: dict[str, Any]) -> dict[str,
     if ("destination_space_id" not in stored and (agent == "curator" or stored["retention"] != "delete")
             and len(stored["write_space_ids"]) == 1):
         stored["destination_space_id"] = stored["write_space_ids"][0]
+    check_binding(agent, stored)
     return stored
 
 
@@ -123,14 +158,14 @@ class FakeServer:
                 "channels": [general, *copy.deepcopy(self.channels.get(args["space_id"], []))]}
 
     def space_create(self, actor: str, args: dict[str, Any]) -> dict[str, Any]:
-        space = {"space_id": self._id("o_"), "title": args["title"].strip(), "purpose": args.get("purpose", "").strip(),
+        space = {"space_id": self._id("o_"), "title": v8_trim(args["title"]), "purpose": v8_trim(args.get("purpose", "")),
                  "scope": "private", "personal": False, "pii_free": bool(args.get("pii_free")), "role": "owner"}
         self.spaces.append(space)
         return {"created": True, "space": copy.deepcopy(space)}
 
     def space_request_channel(self, actor: str, args: dict[str, Any]) -> dict[str, Any]:
         assert any(s["space_id"] == args["space_id"] for s in self.spaces), "channel before its Space"
-        channel = {"channel_id": self._id("c_"), "title": args["title"].strip(), "purpose": args["purpose"].strip()}
+        channel = {"channel_id": self._id("c_"), "title": v8_trim(args["title"]), "purpose": v8_trim(args["purpose"])}
         self.channels.setdefault(args["space_id"], []).append(channel)
         return {"created": True, "channel": copy.deepcopy(channel)}
 
@@ -247,6 +282,9 @@ class FakeServer:
         if self.cut_next_pull:
             self.cut_next_pull = False
             raise OppTransportError("timeout", "the edge closed the request", retryable=True)
+        names = args["names"]
+        if len(names) != len(set(names)):  # SYN-300 (#580) refuses a repeated name
+            raise refuse("Name each event once.")
         self.pull_cursors.append(args.get("cursor"))
         if self.pull_errors:
             raise self.pull_errors.pop(0)

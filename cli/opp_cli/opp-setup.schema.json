@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Syntropi-ai/o-plus-plus-mcp/cli/opp_cli/opp-setup.schema.json",
   "title": "O++ setup file",
-  "description": "Declares one environment's O++ Spaces, channels, members, linked agents, hosted agents, grants, caps and Event subscriptions. Resources are keyed by stable names, never by server IDs; `opp plan` reads the server and shows the diff, `opp apply` makes it so. ${VAR} and ${VAR:-default} are substituted from the environment (or --var) before validation.",
+  "description": "Declares one environment's O++ Spaces, channels, members, linked agents, hosted agents, grants, caps and Event subscriptions. Resources are keyed by stable names, never by server IDs; `opp plan` reads the server and shows the diff, `opp apply` makes it so. ${VAR} and ${VAR:-default} are filled only from --var, never from the environment, before validation; $${ writes a literal ${.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version"],
@@ -10,7 +10,7 @@
     "version": { "const": 1 },
     "environment": {
       "description": "A label for this environment, such as qa. Printed by plan and apply; it selects nothing.",
-      "type": "string", "minLength": 1, "maxLength": 40
+      "$ref": "#/$defs/key"
     },
     "server": {
       "description": "Optional check: opp refuses to run when --server or OPP_SERVER names a different O++ MCP endpoint. It never chooses the server.",
