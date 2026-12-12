@@ -111,7 +111,7 @@ def _auth_response(resp: _http.HttpResponse, label: str) -> Dict[str, Any]:
         retry_after = body.get("retry_after") or resp.header("retry-after")
         try:
             retry_after = float(retry_after) if retry_after is not None else None
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):  # one it can't read is ignored
             retry_after = None
         raise OppTransportError(str(code or "server_error"), f"{label}: {message}", status=resp.status,
                                 retryable=True, retry_after=retry_after)
