@@ -16,6 +16,7 @@ from .setup_file import Setup, SetupError, load
 
 if TYPE_CHECKING:
     from .agent import EventRunner
+    from .plan import Plan
 
 
 class LiveSessions:
@@ -80,8 +81,25 @@ def cmd_login(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+NEEDS_TERMINAL = ("opp: agent login needs an interactive terminal: the agent's person runs it as the agent's OS user "
+                  "and types the code the claim page shows")
+
+
+def _read_claim_code(prompt: str) -> str:
+    if not sys.stdin.isatty():
+        raise SystemExit(NEEDS_TERMINAL)
+    return input(prompt)
+
+
 def cmd_agent_login(args: argparse.Namespace) -> int:
-    status = _client.login_agent(_server(args), args.name)
+    try:
+        status = _client.login_agent(_server(args), args.name, replace=args.replace, read_code=_read_claim_code)
+    except EOFError:
+        raise SystemExit(NEEDS_TERMINAL) from None
+    if args.replace:
+        print(f"Agent {args.name!r} has a NEW registration. Put it in the setup file's --var for "
+              f"agents.{plain(args.name)}.registration_id, and the account owner approves its grant again with "
+              "opp approve. The old registration keeps any grant until the owner revokes it.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
@@ -138,13 +156,19 @@ def _run_events(runner: "EventRunner", once: bool) -> int:
     return EXIT_OK
 
 
+def _plan(args: argparse.Namespace, setup: Setup, sessions: LiveSessions) -> "Plan":
+    from .plan import build_agent_plan, build_plan
+
+    return build_agent_plan(setup, sessions, args.as_agent) if args.as_agent else build_plan(setup, sessions)
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
-    from .plan import build_plan, context, render
+    from .plan import context, render
 
     setup = _load(args)
     server = _server(args, setup)
     print(context(setup, server))
-    plan = build_plan(setup, LiveSessions(server))
+    plan = _plan(args, setup, LiveSessions(server))
     print(render(plan))
     if plan.conflicts or plan.blocked:
         return EXIT_ERROR
@@ -153,13 +177,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 def cmd_apply(args: argparse.Namespace) -> int:
     from .apply import apply
-    from .plan import build_plan, context, render
+    from .plan import context, render
 
     setup = _load(args)
     server = _server(args, setup)
     print(context(setup, server))
     sessions = LiveSessions(server)
-    plan = build_plan(setup, sessions)
+    plan = _plan(args, setup, sessions)
     print(render(plan))
     return apply(plan, sessions, str(args.file))
 
@@ -198,6 +222,8 @@ def parser() -> argparse.ArgumentParser:
     agent = commands.add_parser("agent", help="linked agents").add_subparsers(dest="agent_command", required=True)
     login = agent.add_parser("login", parents=[with_server], help="sign a linked agent in and store its credential")
     login.add_argument("name")
+    login.add_argument("--replace", action="store_true",
+                       help="discard the saved registration and register anew (needs a new owner approval)")
     login.set_defaults(run=cmd_agent_login)
     mcp = agent.add_parser("mcp", parents=[with_server], help="run a stdio MCP server that acts as this agent")
     mcp.add_argument("name")
@@ -222,6 +248,10 @@ def parser() -> argparse.ArgumentParser:
                                  "the account owner reviews and sends the setup file's grant and spending changes")):
         command = commands.add_parser(name, parents=[with_server], help=text)
         with_file(command)
+        if name in ("plan", "apply"):
+            command.add_argument("--as-agent", metavar="NAME",
+                                 help="only this agent's follows, read and set with its own sign-in; the owner's is "
+                                      "never opened")
         command.set_defaults(run=handler)
     return root
 

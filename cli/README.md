@@ -16,7 +16,8 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
 | Command | Who |
 | --- | --- |
 | `opp login` | You, the account owner (device code: open the link, confirm the code). |
-| `opp agent login <name>` | A linked agent. It registers, then you claim it once in the browser. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
+| `opp agent login <name>` | A linked agent, run by its person in an interactive terminal as the agent's OS user: it registers, prints a claim link, and the person types the code the claim page shows. Without a terminal it stops with one `opp:` line. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
+| `opp agent login <name> --replace` | Registers the agent anew, for a lost or revoked registration. The new `agent_reg_...` needs a new `--var` value in the setup file and a new owner approval; the old one keeps any grant until the owner revokes it. |
 
 ## Run as an agent
 
@@ -147,8 +148,6 @@ change, so read each one before typing `approve`.
 
 **Changes that can't be resolved make `opp plan`, `opp apply` and `opp approve`
 exit 1**, with what fixes them. Nothing is dropped silently.
-- Follows for an agent with no working sign-in where plan or apply runs: run
-  `opp agent login <name>` as that agent.
 - A hosted rate card that isn't the live one: review the live prices and update
   `accepted_rate_card`.
 - A new total below the Credits already committed: raise the total, or set
@@ -168,8 +167,19 @@ elsewhere, shows as cleared before apply sends the update.
 When an agent runs plan or apply and is signed in as a different registration
 from the one its entry names, that is a conflict.
 
+**Who runs what.** The owner and the agents keep their sign-ins apart:
+- The owner, as their own OS user (or on their own device): `opp login`, then
+  `opp plan`, `opp apply` and `opp approve`. Apply creates Spaces, channels,
+  members and hosted setups. For an agent not signed in under the owner's
+  config directory, it lists "follows left for the agent" and doesn't fail.
+- Each agent, as its own OS user: `opp apply --as-agent <name> <setup file>`
+  (and `opp plan --as-agent`). It reads the Spaces and channels with the
+  agent's own sign-in and sets only that agent's follows; it never opens the
+  owner's sign-in. Run it after the owner's apply has created them.
+
 **Security limit of `opp approve`.** It protects you only from agents that can't
 read your opp config directory. `opp login` stores your owner sign-in there, so
 an agent running as the same OS user as you can read it and call the grant and
-spending tools as you, without `opp approve`. Run `opp login` and `opp approve`
-as a separate OS user, or on a separate device, from your agents.
+spending tools as you, without `opp approve`. So never run `opp login` as an
+agent's OS user: run it, `opp apply` and `opp approve` as a separate OS user, or
+on a separate device, from your agents.

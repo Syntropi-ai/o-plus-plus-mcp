@@ -160,10 +160,11 @@ class LiveState:
     pricing: dict[str, Any] = field(default_factory=dict)  # agent_list's live pricing, read when hosted setups exist
 
 
-def read_state(setup: Setup, sessions: Sessions) -> LiveState:
-    owner = sessions.owner()
+def _read_spaces(setup: Setup, tools: OppTools
+                 ) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """The file's Spaces (by exact title) and channels as these tools see them: the owner's or an agent's own."""
     by_title: dict[str, list[dict[str, Any]]] = {}
-    for space in owner.iter_space_list(scope="private"):
+    for space in tools.iter_space_list(scope="private"):
         if not space.get("personal"):
             by_title.setdefault(space["title"], []).append(dict(space))
     spaces: dict[str, dict[str, Any]] = {}
@@ -177,10 +178,31 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
 
     channels: dict[tuple[str, str], dict[str, Any]] = {}
     for key, space in spaces.items():
-        live = {c["title"]: dict(c) for c in owner.iter_space_list_channels(space_id=space["space_id"])}
+        live = {c["title"]: dict(c) for c in tools.iter_space_list_channels(space_id=space["space_id"])}
         for channel_key, declared in setup.spaces[key].get("channels", {}).items():
             if declared["title"] in live:
                 channels[(key, channel_key)] = live[declared["title"]]
+    return spaces, channels
+
+
+def _read_agent(tools: OppTools, spaces: dict[str, dict[str, Any]], agent: dict[str, Any]
+                ) -> tuple[str | None, set[tuple[str, str | None]] | None]:
+    """An agent's registration and current follows, read with its own session; (None, None) if its sign-in failed."""
+    try:
+        registration = tools.space_get_actor().get("registration_id")
+    except OppAuthError:  # an expired sign-in can't vouch for the registration; treated as none
+        return None, None
+    current: set[tuple[str, str | None]] = set()
+    for space_id in {spaces[t["space"]]["space_id"] for t in agent.get("follows", []) if t["space"] in spaces}:
+        for row in tools.iter_space_list_follows(space_id=space_id):
+            if row.get("following") and row["level"] in ("space", "channel"):
+                current.add((row["space_id"], row.get("channel_id") if row["level"] == "channel" else None))
+    return registration, current
+
+
+def read_state(setup: Setup, sessions: Sessions) -> LiveState:
+    owner = sessions.owner()
+    spaces, channels = _read_spaces(setup, owner)
 
     setups: dict[str, dict[str, Any]] = {}
     pricing: dict[str, Any] = {}
@@ -201,20 +223,9 @@ def read_state(setup: Setup, sessions: Sessions) -> LiveState:
     follows: dict[str, set[tuple[str, str | None]]] = {}
     for name, agent in setup.agents.items():
         tools = sessions.agent(name)
-        if tools is None:
-            registrations[name] = None
-            continue
-        try:
-            registrations[name] = tools.space_get_actor().get("registration_id")
-        except OppAuthError:  # an expired sign-in can't vouch for the registration; treated as none
-            registrations[name] = None
-            continue
-        current: set[tuple[str, str | None]] = set()
-        for space_id in {spaces[t["space"]]["space_id"] for t in agent.get("follows", []) if t["space"] in spaces}:
-            for row in tools.iter_space_list_follows(space_id=space_id):
-                if row.get("following") and row["level"] in ("space", "channel"):
-                    current.add((row["space_id"], row.get("channel_id") if row["level"] == "channel" else None))
-        follows[name] = current
+        registrations[name], current = _read_agent(tools, spaces, agent) if tools is not None else (None, None)
+        if current is not None:
+            follows[name] = current
 
     grants: dict[str, dict[str, Any]] = {}
     if any("grant" in agent for agent in setup.agents.values()):
@@ -230,13 +241,58 @@ def build_plan(setup: Setup, sessions: Sessions) -> Plan:
     return diff(setup, read_state(setup, sessions))
 
 
+def build_agent_plan(setup: Setup, sessions: Sessions, name: str) -> Plan:
+    """An agent's own pass: only its follows, read and set with its own session. It never opens the owner's sign-in,
+    so the owner's and the agent's credentials don't have to share a config directory."""
+    agent = setup.agents.get(name)
+    if agent is None:
+        raise SystemExit(f"opp: the setup file has no agents.{plain(name)}")
+    tools = sessions.agent(name)
+    if tools is None:
+        raise SystemExit(f"opp: agent {name!r} is not signed in here; run `opp agent login {plain(name)}` as that agent")
+    spaces, channels = _read_spaces(setup, tools)
+    registration, current = _read_agent(tools, spaces, agent)
+    if current is None:
+        raise SystemExit(f"opp: agent {name!r}'s sign-in no longer works; run `opp agent login {plain(name)}` again")
+    live = LiveState(spaces, channels, {}, {}, {name: registration}, {name: current})
+    plan = Plan(setup)
+    _seed_ids(plan, live)
+    if _registration_conflict(plan, name, registration, agent.get("registration_id")):
+        return plan
+    ready = []
+    for target in agent.get("follows", []):
+        channel = target.get("channel")
+        missing = (target["space"] not in spaces or
+                   (channel not in (None, "general") and (target["space"], channel) not in channels))
+        if missing:
+            where = f"{target['space']}/{channel}" if channel else target["space"]
+            plan.actions.append(Action(FOLLOWS, f"follow:{name}:{where}", "blocked",
+                                       f"agent {name!r} can't see {where} on O++ yet; the owner runs opp apply first"))
+        else:
+            ready.append(target)
+    _diff_follows(plan, live, name, {**agent, "follows": ready})
+    return plan
+
+
+def _seed_ids(plan: Plan, live: LiveState) -> None:
+    for key, space in live.spaces.items():
+        plan.ids[f"space:{key}"] = space["space_id"]
+    for (space_key, channel_key), channel in live.channels.items():
+        plan.ids[f"channel:{space_key}:{channel_key}"] = channel["channel_id"]
+
+
+def _registration_conflict(plan: Plan, name: str, signed_in_as: str | None, declared: str | None) -> bool:
+    if signed_in_as is not None and declared is not None and signed_in_as != declared:
+        plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
+                                   f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
+                                   f"signed in as {plain(signed_in_as)}; fix the setup file"))
+        return True
+    return False
+
+
 def diff(setup: Setup, live: LiveState) -> Plan:
     plan = Plan(setup)
-    ids = plan.ids
-    for key, space in live.spaces.items():
-        ids[f"space:{key}"] = space["space_id"]
-    for (space_key, channel_key), channel in live.channels.items():
-        ids[f"channel:{space_key}:{channel_key}"] = channel["channel_id"]
+    _seed_ids(plan, live)
     _diff_spaces(plan, live)
     _diff_hosted(plan, live)
     _diff_agents(plan, live)
@@ -492,16 +548,13 @@ def _diff_agents(plan: Plan, live: LiveState) -> None:
     for name, agent in plan.setup.agents.items():
         signed_in_as = live.registrations.get(name)
         declared = agent.get("registration_id")
-        if signed_in_as is not None and declared is not None and signed_in_as != declared:
-            plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
-                                       f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
-                                       f"signed in as {plain(signed_in_as)}; fix the setup file"))
+        if _registration_conflict(plan, name, signed_in_as, declared):
             continue
         if agent.get("follows"):
-            if signed_in_as is None:
-                plan.actions.append(Action(FOLLOWS, f"agent:{name}", "blocked",
-                                           f"agent {name!r} has no working sign-in here, so its follows can't be "
-                                           f"resolved; run `opp agent login {name}` as that agent, then run this again"))
+            if signed_in_as is None:  # the agent sets them itself, under its own sign-in
+                plan.actions.append(Action(FOLLOWS, f"agent:{name}", "info",
+                                           f"follows left for the agent: {name!r} isn't signed in here, so it runs "
+                                           f"`opp apply --as-agent {plain(name)} <setup file>` under its own sign-in"))
             else:
                 _diff_follows(plan, live, name, agent)
         for event in agent.get("events", []):

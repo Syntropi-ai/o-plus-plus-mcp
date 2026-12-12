@@ -104,14 +104,15 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("member@example.com", text)
         self.assertIn("m***@example.com", text)
 
-    def test_unsigned_agent_is_blocked_not_guessed(self):
+    def test_an_unsigned_agents_follows_are_left_for_it_not_guessed(self):
         server = FakeServer(signed_in_agents=("kit",))
         plan = build_plan(kit_setup(), FakeSessions(server))
-        blocked = [a for a in plan.actions if a.op == "blocked"]
-        self.assertEqual([a.key for a in blocked], ["agent:study-agent"])
-        self.assertIn("its follows can't be resolved", blocked[0].summary)
-        self.assertIn("opp agent login study-agent", blocked[0].summary)
-        self.assertIn("1 change(s) can't be resolved yet", render(plan))
+        self.assertEqual(plan.blocked, [])
+        left = [a for a in plan.actions if a.key == "agent:study-agent"]
+        self.assertEqual([a.op for a in left], ["info"])
+        self.assertIn("follows left for the agent", left[0].summary)
+        self.assertIn("opp apply --as-agent study-agent", left[0].summary)
+        self.assertFalse(any(a.actor == "study-agent" for a in plan.actions))
 
     def test_pii_free_mismatch_is_a_conflict_and_apply_writes_nothing(self):
         server = FakeServer.from_fixture("qa-wrong-pii.json", signed_in_agents=AGENTS)
@@ -316,11 +317,11 @@ class OwnerApprovalTests(unittest.TestCase):
         self.assertIn("the live grant changed after it was shown; run opp approve again", shown)
         self.assertFalse(any(tool == "agent_grant_set" for _, tool, _ in server.calls))
 
-    def test_an_expired_agent_sign_in_blocks_its_follows_for_plan_but_not_the_owners_grant(self):
+    def test_an_expired_agent_sign_in_leaves_its_follows_to_it_and_the_owners_grant_still_works(self):
         server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
         server.expired_sign_ins.add("study-agent")
         plan = build_plan(kit_setup(), FakeSessions(server))
-        self.assertIn("agent 'study-agent' has no working sign-in here, so its follows", render(plan))
+        self.assertIn("follows left for the agent: 'study-agent'", render(plan))
         server.expired_sign_ins.clear()
         self.assertEqual(run_approve(server)[0], EXIT_OK)
 
@@ -547,7 +548,8 @@ AGENT_GRANT = """agents:
 
 
 
-def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, str] | None = None) -> tuple[int, str, str]:
+def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, str] | None = None,
+             sessions=None) -> tuple[int, str, str]:
     """The real opp entry point on a setup file, with the fake standing in for whichever server it chose."""
     from opp_cli import main as cli
     out, err = io.StringIO(), io.StringIO()
@@ -555,7 +557,7 @@ def run_main(fake: FakeServer, argv: list[str], text: str, environ: dict[str, st
         path = Path(directory) / "setup.yaml"
         path.write_text(text)
         with mock.patch.dict(os.environ, {"OPP_SERVER": "", **(environ or {})}), \
-                mock.patch.object(cli, "LiveSessions", lambda server: FakeSessions(fake)), \
+                mock.patch.object(cli, "LiveSessions", lambda server: (sessions or FakeSessions)(fake)), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             code = cli.main([part if part != "FILE" else str(path) for part in argv])
     return code, out.getvalue(), err.getvalue()
@@ -918,6 +920,122 @@ class RoundThreeTests(unittest.TestCase):
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("internal_error: boom\\nO++ server:", out)
         self.assertFalse(any(line.startswith("O++ server:") for line in out.splitlines()))
+
+
+
+class OwnerSignedOut(FakeSessions):
+    """An agent's own OS user: its sign-in is here, the owner's never is."""
+
+    def owner(self):
+        raise OppAuthError("not_signed_in", "No owner sign-in here.")
+
+
+KIT_VARS = ["--var", "KIT_QA_MEMBER_EMAIL=member@example.com", "--var", "STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent"]
+
+
+class AgentOwnFollowsTests(unittest.TestCase):
+    """95bd's #14 review: owner and agents keep separate config directories, and setup still finishes."""
+
+    def test_the_owners_apply_leaves_follows_to_agents_not_signed_in_there(self):
+        fake = FakeServer()  # no agent signed in under the owner's config directory
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        self.assertEqual(code, EXIT_APPROVALS_PENDING, out)  # per plan: the grant waits for the owner, nothing failed
+        self.assertIn("follows left for the agent: 'kit'", out)
+        self.assertIn("opp apply --as-agent study-agent", out)
+        self.assertFalse(any(tool == "space_set_follow" for _, tool, _ in fake.calls))
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        self.assertNotEqual(code, EXIT_ERROR, out)
+
+    def test_an_agent_sets_its_own_follows_without_the_owners_sign_in(self):
+        fake = FakeServer()
+        run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        fake.signed_in.update(AGENTS)
+        fake.calls.clear()
+        for name in AGENTS:
+            code, out, err = run_main(fake, ["apply", "--server", SERVER, "--as-agent", name, *KIT_VARS, "FILE"],
+                                      EXAMPLE.read_text(), sessions=OwnerSignedOut)
+            self.assertEqual(code, EXIT_OK, out + err)
+        self.assertNotIn("owner", {actor for actor, _, _ in fake.calls})
+        follows = [(actor, args["target"]["level"]) for actor, tool, args in fake.calls if tool == "space_set_follow"]
+        self.assertEqual(sorted({actor for actor, _ in follows}), sorted(AGENTS))
+        self.assertFalse(any(tool in ("agent_grant_set", "space_create", "space_add_member", "agent_configure")
+                             for _, tool, _ in fake.calls), "an agent pass sets follows only")
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_OK, out)
+
+    def test_an_agent_pass_before_the_owners_apply_says_what_is_missing(self):
+        fake = FakeServer(signed_in_agents=AGENTS)
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("can't see studies/studies on O++ yet; the owner runs opp apply first", out)
+        self.assertEqual(fake.writes(), [])
+
+    def test_an_agent_pass_for_an_agent_not_signed_in_is_one_line(self):
+        code, _, err = run_main(FakeServer(), ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
+                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit` as that agent\n")
+
+
+class FakeAgentAuth:
+    """opp_client.AgentCredentialAuth's login surface, recording what opp asked of it."""
+    calls: list = []
+    claimed = False
+
+    def __init__(self, server, agent_name):
+        self.name = agent_name
+
+    def register(self, *, replace=False):
+        FakeAgentAuth.calls.append(("register", replace))
+
+    def login(self, *, read_code=None):
+        FakeAgentAuth.calls.append(("login",))
+        if not FakeAgentAuth.claimed:
+            assert read_code is not None
+            read_code("Code shown on the claim page: ")
+        replaced = ("register", True) in FakeAgentAuth.calls
+        return {"claimed": True, "registration_id": "agent_reg_new" if replaced else "agent_reg_kit"}
+
+
+class AgentLoginTests(unittest.TestCase):
+    def login(self, argv, stdin, claimed=False):
+        from opp_cli import main as cli
+        FakeAgentAuth.calls, FakeAgentAuth.claimed = [], claimed
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli._client, "AgentCredentialAuth", FakeAgentAuth), mock.patch("sys.stdin", stdin), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main(["--server", SERVER, "agent", "login", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_without_a_terminal_it_stops_with_one_line(self):
+        code, out, err = self.login(["kit"], io.StringIO(""))
+        self.assertEqual((code, out), (EXIT_ERROR, ""))
+        self.assertEqual(err.splitlines(), [err.strip()])
+        self.assertIn("opp: agent login needs an interactive terminal", err)
+
+    def test_end_of_input_at_the_code_prompt_is_one_line(self):
+        tty = mock.Mock(isatty=lambda: True)
+        with mock.patch("builtins.input", side_effect=EOFError):
+            code, _, err = self.login(["kit"], tty)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("opp: agent login needs an interactive terminal", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_an_already_claimed_agent_needs_no_terminal(self):
+        code, out, _ = self.login(["kit"], io.StringIO(""), claimed=True)
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("agent_reg_kit", out)
+
+    def test_replace_registers_anew_and_says_what_the_new_registration_needs(self):
+        code, out, _ = self.login(["kit", "--replace"], io.StringIO(""), claimed=True)
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(FakeAgentAuth.calls[0], ("register", True))
+        self.assertIn("NEW registration", out)
+        self.assertIn("--var", out)
+        self.assertIn("opp approve", out)
+        self.assertIn("agent_reg_new", out)
 
 
 if __name__ == "__main__":

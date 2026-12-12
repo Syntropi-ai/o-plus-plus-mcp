@@ -9,7 +9,7 @@ change, only this file changes.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, DeviceCodeAuth, InputValidationError,
                         OppAuthError, OppError, OppToolError, OppTools, ToolTransport, Transport)
@@ -72,9 +72,14 @@ def login_owner(server: str) -> None:
     DeviceCodeAuth(server, client_name="opp").login()
 
 
-def login_agent(server: str, name: str) -> dict[str, Any]:
-    """Register the agent if needed and have its person claim it; returns the client's status."""
-    return AgentCredentialAuth(server, agent_name=name).login()
+def login_agent(server: str, name: str, *, replace: bool = False,
+                read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
+    """Register the agent if needed (a new registration with replace) and have its person claim it;
+    returns the client's status. read_code reads the code from the claim page."""
+    auth = AgentCredentialAuth(server, agent_name=name)
+    if replace:
+        auth.register(replace=True)
+    return auth.login(read_code=read_code)
 
 
 def server_host(server: str) -> str:
