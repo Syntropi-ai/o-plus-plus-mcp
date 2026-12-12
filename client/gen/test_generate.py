@@ -78,6 +78,24 @@ class SchemaMapping(unittest.TestCase):
         self.assertIn("def iter_demo_list(", generate.emit_py_tools(self.tools, "x"))
         self.assertIn("iterDemoList(args: T.DemoListArgs)", generate.emit_ts_tools(self.tools, "x"))
 
+    def test_paged_items_are_the_only_required_array(self) -> None:
+        output = {"type": "object", "required": ["members", "next_cursor"], "properties": {
+            "members": {"type": "array", "items": {"type": "string"}},
+            "next_cursor": {"type": ["string", "null"]},
+            "org_contacts": {"type": "array", "items": {"type": "string"}},
+        }}
+        paged = generate.build_tools(
+            [tool("people", {"type": "object", "properties": {"cursor": {"type": "string"}}}, output)],
+            generate.Catalog())
+        self.assertEqual(paged[0].items_field, "members")
+
+    def test_union_members_sharing_a_const_are_named_by_position(self) -> None:
+        member = {"type": "object", "properties": {"state": {"type": "string", "const": "active"}}}
+        output = {"type": "object", "properties": {"entry": {"anyOf": [member, {**member, "required": ["state"]}]}}}
+        catalog = generate.Catalog()
+        generate.build_tools([tool("pair", {"type": "object"}, output)], catalog)
+        self.assertEqual([n.name for n in catalog.objects][1:], ["PairResultEntryOption1", "PairResultEntryOption2"])
+
     def test_nullable_input_stops_generation(self) -> None:
         nullable = {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
         with self.assertRaises(SystemExit):

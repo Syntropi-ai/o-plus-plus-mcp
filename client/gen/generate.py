@@ -96,9 +96,11 @@ class Catalog:
         return Node("any")
 
     def _union(self, options: list[Any], name: str, description: str | None) -> Node:
-        nodes: list[Node] = []
-        for index, option in enumerate(options, 1):
-            nodes.append(self.convert(option, name + _variant_suffix(option, index)))
+        suffixes = [_variant_suffix(option, index) for index, option in enumerate(options, 1)]
+        if len(set(suffixes)) != len(suffixes):
+            # The const does not discriminate these members; name them by position.
+            suffixes = [f"Option{index}" for index in range(1, len(options) + 1)]
+        nodes = [self.convert(option, name + suffix) for option, suffix in zip(options, suffixes)]
         flat: list[Node] = []
         for node in nodes:
             flat.extend(node.options if node.kind == "union" else [node])
@@ -200,11 +202,14 @@ def _reject_nullable_inputs(tool: str, args: Node) -> None:
 
 def _paging(input_schema: dict[str, Any], result: Node) -> tuple[str | None, Node | None]:
     """A tool is cursor-paged when it takes `cursor`, returns `next_cursor`
-    and exactly one array of items."""
+    and one array of items: its only array, or its only required array when
+    optional side lists (space_list_members' org_contacts) share the page."""
     if "cursor" not in (input_schema.get("properties") or {}) or result.kind != "object":
         return None, None
     names = {f.name for f in result.fields}
     arrays = [f for f in result.fields if f.type.kind == "array"]
+    if len(arrays) > 1:
+        arrays = [f for f in arrays if f.required]
     if "next_cursor" not in names or len(arrays) != 1:
         return None, None
     return arrays[0].name, arrays[0].type.item
