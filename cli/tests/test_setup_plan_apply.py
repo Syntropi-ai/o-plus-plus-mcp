@@ -723,7 +723,8 @@ class FollowUpTests(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, "'curator' is not one of"):
             hosted(**{"agent: research": "agent: curator"})
         two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
-        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*website"):
+        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*agent_configure over your own MCP "
+                                    "sign-in, with cross_space_disclosure"):
             hosted(**{"spaces:\n  studies: {title: Studies, pii_free: true}": two, "read_spaces: [studies]": "read_spaces: [studies, notes]"})
 
     def test_the_fake_refuses_what_o_plus_plus_refuses(self):
@@ -873,6 +874,22 @@ class TerminalSafetyTests(unittest.TestCase):
 
 class RoundThreeTests(unittest.TestCase):
     """95bd's FIX FIRST round 3 on #13 (6a530df0)."""
+
+    def test_setups_that_need_no_disclosure_consent_load(self):
+        """O++ needs consent only for a read Space and a write/post Space that differ."""
+        two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
+        reads_both = {"spaces:\n  studies: {title: Studies, pii_free: true}": two,
+                      "read_spaces: [studies]": "read_spaces: [studies, notes]"}
+        read_only = hosted(**reads_both, **{"    write_spaces: [studies]\n    retention: findings\n": ""})
+        self.assertEqual(read_only.hosted_agents["study-curator"]["read_spaces"], ["studies", "notes"])
+        server = FakeServer()  # the fake applies O++'s consent rule, so this also shows O++ takes the setup
+        run_apply(server, setup=read_only)
+        run_approve(server, setup=read_only)
+        self.assertEqual(build_plan(read_only, FakeSessions(server)).changes, [])
+        one_space = hosted(**{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+        self.assertEqual(one_space.hosted_agents["study-curator"]["post_spaces"], ["studies"])
+        with self.assertRaisesRegex(SetupError, "reading \\['notes'\\].*cross_space_disclosure"):
+            hosted(**reads_both, **{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
 
     def test_a_setup_deleted_in_the_website_is_created_again_from_the_same_file(self):
         server = FakeServer()

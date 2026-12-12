@@ -95,9 +95,14 @@ it under their own sign-in, so:
   O++ keeps a deleted setup's key, so apply tries generation 1, 2, ... of the
   same key; applies that overlap send the same keys and make one setup.
 - A Curator isn't in the schema: it needs a curation mode a file can't hold.
-  A hosted setup that writes or posts in a Space other than the one it reads
-  needs cross-Space disclosure consent, which a file can't hold either, so opp
-  refuses it. Manage either kind in the website.
+  A hosted setup that writes or posts in a Space it doesn't solely read needs
+  cross-Space disclosure consent for each read Space and destination that
+  differ, which a file can't hold either, so opp refuses it. No consent is
+  needed for a setup that writes and posts nowhere (it may read several
+  Spaces), or that reads exactly one Space and writes and posts only there. Set
+  up either refused kind with `agent_configure` over your own MCP sign-in, with
+  a curation mode or `cross_space_disclosure`; the website no longer has these
+  controls.
 - A hosted setup's `read_spaces` needs at least one Space, and none of its
   Space lists may repeat one, as O++ requires. If O++ has two or more setups
   with the file's name, opp stops and names them, as it does for Spaces.

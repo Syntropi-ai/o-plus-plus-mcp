@@ -29,7 +29,7 @@
       "additionalProperties": { "$ref": "#/$defs/linkedAgent" }
     },
     "hosted_agents": {
-      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; manage them in the website.",
+      "description": "O++ internal agent setups (Support, Research, Orchestrator), keyed by setup name. Curator setups need a curation mode a file can't express; set them up with agent_configure over your own MCP sign-in, with a curation mode.",
       "type": "object",
       "propertyNames": {
         "description": "No character that can move or reorder terminal text: C0 and C1 controls, DEL, and the bidi controls and line separators (U+061C, U+200E-U+200F, U+2028-U+202E, U+2066-U+2069). Joiners, tags and soft hyphens are allowed, as on O++.",

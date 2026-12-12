@@ -166,13 +166,16 @@ def _check_references(data: dict[str, Any]) -> None:
 
 def _check_hosted_is_expressible(name: str, hosted: dict[str, Any]) -> None:
     """Refuse a hosted setup that needs consent to disclose one Space's content in another, which a setup file can't
-    hold: every apply would send an update O++ refuses. (Curator, which needs a curation mode, is outside the schema.)"""
+    hold: every apply would send an update O++ refuses. O++'s rule: every read Space x write/post Space pair whose
+    Spaces differ needs consent, so none is needed when the setup writes and posts nowhere, or reads exactly one Space
+    and writes and posts only there. (Curator, which needs a curation mode, is outside the schema.)"""
     reads = set(hosted["read_spaces"])
     for destination in [*hosted.get("write_spaces", []), *hosted.get("post_spaces", [])]:
         if reads - {destination}:
             raise SetupError(f"{_join('hosted_agents', name)}: writing or posting in {destination!r} while reading "
                              f"{sorted(reads - {destination})!r} needs cross-Space disclosure consent a setup file "
-                             f"can't express; manage this setup in the website")
+                             f"can't express; set it up with agent_configure over your own MCP sign-in, "
+                             f"with cross_space_disclosure")
 
 
 def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
