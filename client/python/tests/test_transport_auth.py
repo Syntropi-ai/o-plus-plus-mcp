@@ -705,10 +705,18 @@ class ClientContractTests(Base):
         AgentCredentialAuth.revoke_registration(saved)
         self.assertEqual(self.state.revoke_requests, [{"token": "agent-refresh-0", "token_type_hint": "refresh_token"}])
         self.assertEqual(auth.store.read(), saved, "no file is changed")
-        with self.assertRaises(OppAuthError) as ctx:
-            AgentCredentialAuth.revoke_registration({**saved, "revocation_endpoint": None})
-        self.assertEqual(ctx.exception.code, "not_revocable")
-        self.assertEqual(len(self.state.revoke_requests), 1, "nothing sent without an endpoint")
+        registration = saved["registration"]
+        unclaimed = {**saved, "registration": {**registration, "identity": {"assertion": "an-assertion"}}}
+        AgentCredentialAuth.revoke_registration(unclaimed)  # no refresh token: the assertion, named as such
+        self.assertEqual(self.state.revoke_requests[-1], {"token": "an-assertion",
+                                                          "token_type_hint": "identity_assertion"})
+        for record in ({**saved, "revocation_endpoint": None}, ["not", "a", "record"],
+                       {**saved, "registration": {**registration, "identity": "not a mapping"}},
+                       {**saved, "registration": {**registration, "identity": {"refresh_token": "flat"}}}):
+            with self.subTest(record=record), self.assertRaises(OppAuthError) as ctx:
+                AgentCredentialAuth.revoke_registration(record)
+            self.assertEqual(ctx.exception.code, "not_revocable")
+        self.assertEqual(len(self.state.revoke_requests), 2, "nothing sent for a record that can't be revoked")
 
 
 if __name__ == "__main__":

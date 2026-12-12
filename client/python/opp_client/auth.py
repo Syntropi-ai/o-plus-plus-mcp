@@ -595,30 +595,30 @@ class AgentCredentialAuth(AuthProvider):
                 "claimed": bool(saved.get("claimed")), "registration_id": reg.get("id"),
                 "credentials_file": str(self.store.path)}
 
-    def revoke(self) -> None:
-        """Revoke the whole registration at the provider, then forget it locally."""
-        with self._lock, self.store.locked():
-            self.revoke_registration(self._load())
-            self.store.delete()
-            self._access = None
-
     @staticmethod
-    def revoke_registration(record: Mapping[str, Any]) -> None:
+    def revoke_registration(record: Any) -> None:
         """Revoke the registration a saved record holds, at the provider; no file is read, locked or changed.
-        The one place the revocation request is built. Raises OppAuthError ``not_revocable`` for a record that
-        names no revocation endpoint or holds no token, and the provider's refusal as it answered."""
-        registration = record.get("registration")
-        identity = (registration.get("identity") if isinstance(registration, Mapping) else None) or {}
-        refresh = (identity.get("refresh_token") or {}).get("value")
+        The one place the revocation request is built. Any 2xx is success. Raises OppAuthError ``not_revocable``
+        when nothing was sent (no revocation endpoint or token, or a malformed record), OppTransportError
+        (retryable) for a network error, 408, 429 or 5xx, and OppAuthError with the provider's code otherwise."""
+        registration = record.get("registration") if isinstance(record, Mapping) else None
+        identity = registration.get("identity") if isinstance(registration, Mapping) else None
+        identity = identity if isinstance(identity, Mapping) else {}
+        refresh_token = identity.get("refresh_token")
+        refresh = refresh_token.get("value") if isinstance(refresh_token, Mapping) else None
         token = refresh or identity.get("assertion")
-        endpoint = record.get("revocation_endpoint")
-        if not endpoint or not token:
-            raise OppAuthError("not_revocable", "The saved registration names no revocation endpoint or token.")
+        endpoint = record.get("revocation_endpoint") if isinstance(record, Mapping) else None
+        if not isinstance(endpoint, str) or not endpoint or not isinstance(token, str) or not token:
+            raise OppAuthError("not_revocable", "The saved registration names no revocation endpoint or token; "
+                                                "nothing was sent.")
         resp = _http.post_form(endpoint, {"token": token,
                                           "token_type_hint": "refresh_token" if refresh else "identity_assertion"})
-        if resp.status != 200:
-            _auth_response(resp, "Revocation")
-            raise OppAuthError(f"http_{resp.status}", f"Revocation returned HTTP {resp.status}.")
+        if 200 <= resp.status < 300:
+            return
+        if resp.status == 408:  # the provider timed the request out: like 429 and 5xx, it may yet succeed
+            raise OppTransportError("request_timeout", "Revocation returned HTTP 408.", status=408, retryable=True)
+        _auth_response(resp, "Revocation")
+        raise OppAuthError(f"http_{resp.status}", f"Revocation returned HTTP {resp.status}.")
 
     def _refresh_assertion(self, saved: Dict[str, Any]) -> Dict[str, Any]:
         refresh = ((saved["registration"].get("identity") or {}).get("refresh_token") or {}).get("value")
