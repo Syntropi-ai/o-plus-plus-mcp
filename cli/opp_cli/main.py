@@ -125,17 +125,17 @@ def _check_agent_name(args: argparse.Namespace, name: str) -> None:
     raise SystemExit(rule)
 
 
-def _revoke_outcome(registration: object, error: str | None) -> str:
-    """What is known about one revoke: the registration, then whether it is dead."""
-    registration = plain(registration or "(unreadable copy)")
+def _revoke_outcome(named: str, error: str | None) -> str:
+    """One sentence on what is known about a revoke the provider answered. Under RFC 7009 a provider accepts a
+    revoke of a token it doesn't know, so its acceptance is reported as that, not as proof."""
     if error is None:
-        return f"{registration} was revoked."
+        return f"The sign-in service accepted the revoke of {named}."
     if error == "invalid_token":
-        return f"{registration} was already revoked."
+        return f"The sign-in service says {named} is already revoked (invalid_token)."
     why = "not_revocable: it names no revocation endpoint or token, so nothing was sent" if error == "not_revocable" \
         else plain(error)
-    return (f"{registration} could NOT be revoked ({why}); it may still work, and keeps any grant until the account "
-            "owner revokes it.")
+    return (f"{named[0].upper()}{named[1:]} could NOT be revoked ({why}); it may still work, and keeps any grant "
+            "until the account owner revokes it.")
 
 
 def cmd_agent_login(args: argparse.Namespace) -> int:
@@ -145,19 +145,25 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
         raise SystemExit(NEEDS_TERMINAL)
     name = plain(args.name)
     for leftover in _client.clear_leftovers(server, args.name):
-        print(f"An earlier opp agent login {name} --replace left a copy of a registration, now deleted: "
-              f"{_revoke_outcome(leftover['registration_id'], leftover['error'])}", flush=True)
+        copy = f"An earlier opp agent login {name} --replace left a copy of registration " \
+               f"{plain(leftover['registration_id'] or '(unreadable copy)')}"
+        if leftover["kept"]:
+            print(f"{copy}. Its revoke didn't finish ({plain(leftover['error'])}), so it may already be revoked; its "
+                  "copy is kept and the next opp agent login tries again.", flush=True)
+        else:
+            print(f"{copy}; the copy is deleted. {_revoke_outcome('that registration', leftover['error'])}", flush=True)
     try:
         status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
     except EOFError:  # end of input at the code prompt of a real terminal
         raise SystemExit("opp: claim abandoned. The credential you were using is unchanged; the registration waiting "
                          "to be claimed is kept, and the same command resumes it (if its claim has expired, opp says "
                          "so and discards it).") from None
-    if status.get("old_registration_id"):
-        print(f"Agent {args.name!r} has a NEW registration, {plain(status.get('registration_id'))}. The old "
-              f"registration {_revoke_outcome(status['old_registration_id'], status['revoke_error'])} Put the new one "
-              f"in the setup file's --var for agents.{name}.registration_id, and the account owner approves its grant "
-              f"again with opp approve. It follows nothing yet: run opp apply --as-agent {name} <file> again.")
+    if status.get("swapped"):
+        old = f"the old registration {plain(status['old_registration_id'] or '(no id saved)')}"
+        print(f"Agent {args.name!r} has a NEW registration, {plain(status.get('registration_id'))}. "
+              f"{_revoke_outcome(old, status['revoke_error'])} Put the new one in the setup file's --var for "
+              f"agents.{name}.registration_id, and the account owner approves its grant again with opp approve. It "
+              f"follows nothing yet: run opp apply --as-agent {name} <file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "

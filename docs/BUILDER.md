@@ -140,14 +140,16 @@ Python.
 - To start over (a lost, leaked or refused registration), the person runs
   `opp agent login <name> --replace --server ...` in an interactive terminal as
   the agent's OS user. The working credential stays in place until the new
-  registration is claimed and the old one revoked; then opp swaps the new one
-  in. If the revoke didn't finish, nothing is swapped, but the old
+  registration is claimed. Then opp tries to revoke the old one and, unless
+  that revoke didn't finish, swaps the new one in. If it didn't finish (no
+  connection, 408, 429 or 5xx, Ctrl-C), nothing is swapped, but the old
   registration may already be revoked: run `--replace` again at once, and it
-  retries with the same claimed registration. If the old registration could
-  NOT be revoked, opp says so with the code; it may still work and keeps any
-  grant until the account owner revokes it. An abandoned claim keeps the
-  working credential, and the same command resumes it. One `--replace` per
-  agent runs at a time.
+  retries with the same claimed registration. Any other answer swaps: if the
+  old registration could NOT be revoked, opp says so with the code; it may
+  still work and keeps any grant until the account owner revokes it. An
+  abandoned claim keeps the working credential, and the same command resumes
+  it. One `--replace` per agent runs at a time, even when no credential is
+  saved.
 - A new registration is a new `agent_reg_...`. The owner then passes the new
   `--var` value and approves its grant again with `opp approve`.
 - **Follows belong to the registration, not the name.** The new identity
