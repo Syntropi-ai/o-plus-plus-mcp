@@ -335,6 +335,10 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 
 Others you may meet:
 - `credentials_dir_unsafe`: the config directory isn't yours with mode 0700.
+- `retired_not_revoked`: an earlier `opp agent login --replace` couldn't yet
+  revoke the old registration (the sign-in service didn't answer). Its copy is
+  kept; run the command again once the service answers. Any `opp agent login`
+  retries the revoke first.
 - `invalid_request` (CLI) / `InputValidationError` (client): a generated
   method refused the arguments against the tool's input schema; nothing was
   sent.
