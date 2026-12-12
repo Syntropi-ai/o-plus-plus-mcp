@@ -1,27 +1,40 @@
-"""Every `opp` command in docs/BUILDER.md and the build-on-o-plus-plus skill runs, in order, against the fake server.
+"""Every `opp` command in docs/BUILDER.md and the build-on-o-plus-plus skill runs, in order, against the fake server, as the role the doc names.
 
-The documented commands go through the real argparse and command code, so a
-flag or command that doesn't exist fails here. What stands in for live O++ and
-for the person:
+Each ```sh block that runs opp starts with `# as: agent`, `# as: person` or
+`# as: owner`, and its commands run with only that role's sign-ins:
+- **agent:** its own agent sign-ins, no owner sign-in, and no terminal (stdin
+  gives EOF);
+- **person:** an interactive terminal, as the agent's OS user (types the claim
+  code);
+- **owner:** the owner's sign-in only; no agent is signed in under the owner's
+  config directory.
+
+Python blocks that set follows run as agent `kit`, with the generated client.
+What stands in for live O++ and for people:
 - the fake server answers every tool call;
-- sign-ins succeed at once;
 - the owner types `approve`;
-- the `--on-event` command is recorded, never run;
+- the `--on-event` command is recorded, never run, and `./handle-*.sh` fails
+  with status 7;
 - `opp agent mcp` reads two JSON-RPC lines from a list.
 """
 
 from __future__ import annotations
 
+import argparse
 import functools
 import io
 import json
 import os
+import re
 import shlex
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+
+from opp_client import AgentCredentialAuth, OppAuthError, OppTools
 
 from opp_cli import agent as agent_module
 from opp_cli import approve as approve_module
@@ -30,22 +43,52 @@ from opp_cli import main as cli
 from .fake_server import FakeServer, FakeSessions, FakeTransport
 
 REPO = Path(__file__).resolve().parents[2]
-DOCS = [REPO / "docs" / "BUILDER.md", REPO / "docs" / "skills" / "build-on-o-plus-plus" / "SKILL.md"]
+BUILDER = REPO / "docs" / "BUILDER.md"
+SKILL = REPO / "docs" / "skills" / "build-on-o-plus-plus" / "SKILL.md"
+DOCS = [BUILDER, SKILL]
 SERVER = "https://qa.agent.syntropi.ai/mcp"
 TOOLS = json.loads((REPO / "client" / "spec" / "tools-list.json").read_text())["tools"]
+ROLES = ("agent", "person", "owner")
+FAILING_COMMAND_STATUS = 7
 
 
-def documented_commands(path: Path) -> list[list[str]]:
-    """The `opp ...` lines of every ```sh block, as argv without the leading `opp`."""
-    commands, in_shell = [], False
+def documented_steps(path: Path) -> list[tuple[str, str, Any]]:
+    """(role, "opp", argv without the leading `opp`) per command, and ("agent", "python", code) per follows block, in order."""
+    steps: list[tuple[str, str, Any]] = []
+    block: list[str] | None = None
+    language = ""
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
-            in_shell = stripped in ("```sh", "```bash")
+            if block is None:
+                block, language = [], stripped[3:]
+                continue
+            commands = [shlex.split(text)[1:] for text in block if text.startswith("opp ")]
+            if language in ("sh", "bash") and commands:
+                marker = re.fullmatch(r"# as: (\w+)", block[0])
+                assert marker and marker.group(1) in ROLES, f"{path.name}: a sh block running opp needs `# as: <role>`"
+                steps += [(marker.group(1), "opp", argv) for argv in commands]
+            if language == "python" and any("space_set_follow" in text for text in block):
+                steps.append(("agent", "python", "\n".join(block)))
+            block = None
             continue
-        if in_shell and stripped.startswith("opp "):
-            commands.append(shlex.split(stripped)[1:])
-    return commands
+        if block is not None:
+            block.append(stripped if language in ("sh", "bash") else line)
+    return steps
+
+
+def subparser_for(parser: argparse.ArgumentParser, words: list[str]) -> argparse.ArgumentParser:
+    """The (sub)parser that owns the flags of `opp <words...>`."""
+    for word in words:
+        choices = next((a.choices for a in parser._actions if isinstance(a.choices, dict)), None)  # noqa: SLF001
+        if not choices or word not in choices:
+            break
+        parser = choices[word]
+    return parser
+
+
+def flags_of(parser: argparse.ArgumentParser) -> set[str]:
+    return {flag for action in parser._actions for flag in action.option_strings}  # noqa: SLF001
 
 
 class ProxyTransport(FakeTransport):
@@ -62,35 +105,70 @@ class ProxyTransport(FakeTransport):
         return {"content": [{"type": "text", "text": json.dumps(result)}], "structuredContent": result}
 
 
+class OwnerSessions(FakeSessions):
+    """The owner's own OS user: no agent is signed in under the owner's config directory."""
+
+    def agent(self, name: str) -> OppTools | None:
+        return None
+
+
+class AgentSessions(FakeSessions):
+    """An agent's OS user: its agents are signed in, the owner never is."""
+
+    def owner(self) -> OppTools:
+        raise OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.")
+
+
 class DocumentedCommandsRun(unittest.TestCase):
-    def run_documented(self, path: Path) -> list[tuple[list[str], int, str]]:
+    def run_documented(self, path: Path) -> list[tuple[str, list[str], int, str]]:
         fake = FakeServer()
         handled: list[str] = []
         results = []
+        role = ""
+        claimed: set[str] = set()
 
-        def login_agent(server: str, name: str) -> dict[str, Any]:
-            fake.signed_in.add(name)
+        def login_owner(server: str) -> None:
+            self.assertEqual(role, "owner", "only the owner runs `opp login`")
+
+        def terminal_input(prompt: str) -> str:
+            if role != "person":
+                raise EOFError  # an agent's shell has no terminal to type the claim code into
+            return "ABCD-EFGH"
+
+        def complete_claim(auth: AgentCredentialAuth, code: str) -> dict[str, Any]:
+            claimed.add(auth.agent_name)
+            fake.signed_in.add(auth.agent_name)
             return {"claimed": True, "registration_id": "agent_reg_studyagent"}
 
         def agent_transport(server: str, name: str) -> ProxyTransport | None:
-            return ProxyTransport(fake, name) if name in fake.signed_in else None
+            return ProxyTransport(fake, name) if role != "owner" and name in fake.signed_in else None
+
+        def run_command(command: str, **_: Any) -> mock.Mock:
+            handled.append(command)
+            return mock.Mock(returncode=FAILING_COMMAND_STATUS if command.startswith("./handle-") else 0)
 
         class RecordingRunner(agent_module.EventRunner):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs, out=io.StringIO(), sleep=lambda seconds: None,
-                                 run=lambda command, **_: handled.append(command) or mock.Mock(returncode=0))
+                super().__init__(*args, **kwargs, out=io.StringIO(), sleep=lambda seconds: None, run=run_command)
 
             def run_forever(self) -> None:  # one pull stands in for the endless loop
                 self.poll_once()
 
+        sessions = {"owner": OwnerSessions(fake), "agent": AgentSessions(fake), "person": AgentSessions(fake)}
         mcp_input = [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n",
                      json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"]
         mcp_output = io.StringIO()
         with tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {"OPP_SERVER": SERVER, "XDG_STATE_HOME": state}), \
-                mock.patch.object(cli, "LiveSessions", lambda server: FakeSessions(fake)), \
-                mock.patch.object(cli._client, "login_owner", lambda server: None), \
-                mock.patch.object(cli._client, "login_agent", login_agent), \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
+                mock.patch.object(cli, "LiveSessions", lambda server: sessions[role]), \
+                mock.patch.object(cli._client, "login_owner", login_owner), \
+                mock.patch.object(AgentCredentialAuth, "register", lambda auth, replace=False: None), \
+                mock.patch.object(AgentCredentialAuth, "status", lambda auth: {
+                    "claimed": auth.agent_name in claimed, "registration_id": "agent_reg_studyagent"}), \
+                mock.patch.object(AgentCredentialAuth, "start_claim",
+                                  lambda auth, login_hint=None: {"verification_uri": "https://claim.example/x"}), \
+                mock.patch.object(AgentCredentialAuth, "complete_claim", complete_claim), \
+                mock.patch("builtins.input", terminal_input), \
                 mock.patch.object(cli._client, "agent_transport", agent_transport), \
                 mock.patch.object(agent_module, "EventRunner", RecordingRunner), \
                 mock.patch.object(agent_module, "serve_stdio",
@@ -98,61 +176,139 @@ class DocumentedCommandsRun(unittest.TestCase):
                 mock.patch.object(approve_module, "approve",
                                   functools.partial(approve_module.approve, ask=lambda prompt: "approve",
                                                     interactive=True)):
-            for argv in documented_commands(path):
+            os.environ.pop("OPP_SERVER", None)  # the docs pass --server on every command
+            for role, kind, payload in documented_steps(path):
+                if kind == "python":
+                    signed_in_as_kit = 'tools = OppTools(Transport(QA, auth=AgentCredentialAuth(QA, agent_name="kit")))'
+                    code = textwrap.dedent(payload).replace(signed_in_as_kit, "")
+                    self.assertNotIn("Transport(", code, "the follows block may only sign in as kit, as replaced here")
+                    exec(code, {"tools": OppTools(FakeTransport(fake, "kit"))})  # noqa: S102 - the doc's own code
+                    results.append((role, ["<python follows>"], 0, ""))
+                    continue
                 out, err = io.StringIO(), io.StringIO()
+                argv = [str(REPO / a) if a.startswith("examples/") else a for a in payload]
                 with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-                    argv = [str(REPO / a) if a.startswith("examples/") else a for a in argv]
                     try:
                         code = cli.main(argv)
-                    except SystemExit as stop:  # argparse: --version exits 0; an unknown command or flag exits 2
-                        if stop.code != 0:
-                            self.fail(f"opp {shlex.join(argv)} -> exit {stop.code}: {err.getvalue()}")
-                        code = 0
-                results.append((argv, code, out.getvalue() + err.getvalue()))
+                    except SystemExit as stop:  # --version and --stop-on-error exit; argparse exits 2
+                        code = stop.code if isinstance(stop.code, int) else 1
+                    except EOFError:  # `opp agent login` with no terminal to type the claim code into
+                        code = 1
+                results.append((role, argv, code, out.getvalue() + err.getvalue()))
+        self.fake = fake
         self.mcp_replies = [json.loads(line) for line in mcp_output.getvalue().splitlines()]
         self.handled = handled
         return results
 
-    def test_builder_guide_commands_run_in_order(self) -> None:
-        results = self.run_documented(DOCS[0])
-        by_command = {}
-        for argv, code, output in results:
-            self.assertIn(code, (0, 2, 3), f"opp {shlex.join(argv)}\n{output}")
-            by_command.setdefault(argv[0], []).append(code)
-        self.assertEqual(by_command["validate"], [0])
-        self.assertEqual(by_command["plan"], [2])
-        self.assertEqual(by_command["apply"], [3], "apply leaves the grant to the owner")
-        self.assertEqual(by_command["approve"], [0], "the owner sent the grant")
-        self.assertTrue(self.handled, "agent run handled the catch-up wake")
+    def assert_ran(self, results: list[tuple[str, list[str], int, str]],
+                   expected: list[tuple[str, str, int]]) -> None:
+        """Each step's role, command words before the first argument, and exit code."""
+        def words(argv: list[str]) -> str:
+            return " ".join(argv[:2]) if argv[0] == "agent" else argv[0]
+        ran = [(role, words(argv), code) for role, argv, code, _ in results]
+        self.assertEqual(ran, expected, "\n\n".join(f"[{r}] opp {shlex.join(a)} -> {c}\n{o}" for r, a, c, o in results))
+
+    def assert_owner_side_left_only_follows(self, output: str) -> None:
+        unresolved = [line.strip() for line in output.splitlines() if line.strip().startswith(("- ", "x "))]
+        self.assertTrue(unresolved)
+        for line in unresolved:
+            self.assertIn("has no working sign-in here, so its follows can't be resolved", line)
+
+    def test_builder_guide_commands_run_in_order_as_their_role(self) -> None:
+        results = self.run_documented(BUILDER)
+        self.assert_ran(results, [
+            ("agent", "--version", 0),
+            ("person", "agent login", 0), ("person", "agent login", 0),
+            ("owner", "login", 0),
+            ("agent", "validate", 0),
+            ("owner", "plan", 1),  # changes, plus each agent's follows: not signed in under the owner's user
+            ("owner", "apply", 1),
+            ("owner", "approve", 0),
+            ("agent", "<python follows>", 0),
+            ("agent", "agent run", 0),
+            ("agent", "agent run", FAILING_COMMAND_STATUS),  # --once --stop-on-error: the command's status
+            ("agent", "agent run", 0),  # --once --skip-failed: exits 0 though the command failed
+            ("agent", "agent mcp", 0),
+        ])
+        apply_output = next(output for role, argv, _, output in results if argv[0] == "apply")
+        self.assert_owner_side_left_only_follows(apply_output)
+        self.assertIn("NOT sent", apply_output, "apply leaves the grant to the owner")
+        self.assertEqual(len(self.fake.follows["kit"]), 1, "the agent set its own follow")
+        self.assertIn("./handle-wake.sh", self.handled)
         self.assertEqual([reply["id"] for reply in self.mcp_replies], [1, 2])
         self.assertEqual(len(self.mcp_replies[1]["result"]["tools"]), len(TOOLS))
 
-    def test_skill_commands_run_in_order(self) -> None:
-        results = self.run_documented(DOCS[1])
-        self.assertTrue(results)
-        for argv, code, output in results:
-            self.assertIn(code, (0, 2, 3), f"opp {shlex.join(argv)}\n{output}")
-        final_plan = [code for argv, code, _ in results if argv[0] == "plan"][-1]
-        self.assertEqual(final_plan, 0, "after apply and approve, O++ matches the file")
+    def test_skill_commands_run_in_order_as_their_role(self) -> None:
+        results = self.run_documented(SKILL)
+        self.assert_ran(results, [
+            ("agent", "--version", 0),
+            ("agent", "validate", 0),
+            ("person", "agent login", 0), ("person", "agent login", 0),
+            ("owner", "login", 0),
+            ("owner", "plan", 1),
+            ("owner", "apply", 1),
+            ("owner", "approve", 0),
+            ("owner", "plan", 1),
+            ("agent", "<python follows>", 0),
+            ("agent", "agent run", 0),
+            ("agent", "agent mcp", 0),
+        ])
+        final_plan = [output for role, argv, _, output in results if argv[0] == "plan"][-1]
+        self.assert_owner_side_left_only_follows(final_plan)
+        self.assertNotIn("! ", final_plan, "the owner approved the grant")
+        self.assertEqual(len(self.fake.follows["kit"]), 1, "the agent set its own follow")
 
-    def test_every_documented_flag_is_one_opp_accepts(self) -> None:
-        help_text = io.StringIO()
+    def test_agent_cannot_run_the_owner_steps(self) -> None:
+        """What the docs tell agents not to do: plan, apply or approve without the owner, or log in with no terminal."""
+        for doc in DOCS:
+            for argv in [a for role, kind, a in documented_steps(doc) if role == "owner" and kind == "opp"
+                         and a[0] in ("plan", "apply")][:1] + \
+                        [a for role, kind, a in documented_steps(doc) if role == "person"][:1]:
+                with self.subTest(doc=doc.name, command=argv[:2]):
+                    fake = FakeServer()
+                    out = io.StringIO()
+                    argv = [str(REPO / a) if a.startswith("examples/") else a for a in argv]
+                    with mock.patch.object(cli, "LiveSessions", lambda server: AgentSessions(fake)), \
+                            mock.patch.object(AgentCredentialAuth, "register", lambda auth, replace=False: None), \
+                            mock.patch.object(AgentCredentialAuth, "status",
+                                              lambda auth: {"claimed": False, "registration_id": None}), \
+                            mock.patch.object(AgentCredentialAuth, "start_claim",
+                                              lambda auth, login_hint=None: {"verification_uri": "https://claim.example/x"}), \
+                            mock.patch("builtins.input", side_effect=EOFError), \
+                            mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+                        try:
+                            code = cli.main(argv)
+                        except (SystemExit, EOFError):  # agent login has no terminal: it fails (a traceback today)
+                            code = 1
+                    self.assertEqual(code, 1, out.getvalue())
+                    self.assertEqual(fake.writes(), [], "nothing is sent")
+
+    def test_every_documented_flag_belongs_to_its_command(self) -> None:
+        """Commands in sh blocks and `opp ...` spans check flags against their own subcommand; a bare `--flag` against any."""
         parser = cli.parser()
-        for action in parser._actions:  # noqa: SLF001 - argparse has no public walk
-            help_text.write(" ".join(action.option_strings) + "\n")
-            choices = getattr(action, "choices", None) or {}
-            for sub in choices.values():
-                for sub_action in sub._actions:  # noqa: SLF001
-                    help_text.write(" ".join(sub_action.option_strings) + "\n")
-                    for leaf in (getattr(sub_action, "choices", None) or {}).values():
-                        for leaf_action in leaf._actions:  # noqa: SLF001
-                            help_text.write(" ".join(leaf_action.option_strings) + "\n")
-        accepted = set(help_text.getvalue().split())
+        every_flag = set().union(*(flags_of(p) for p in self.all_parsers(parser)))
         for path in DOCS:
-            for flag in sorted(set(word for word in path.read_text().split() if word.startswith("`--"))):
-                name = flag.strip("`,.:;()").split("=")[0].split("`")[0]
-                with self.subTest(doc=path.name, flag=name):
-                    self.assertIn(name, accepted)
+            text = path.read_text(encoding="utf-8")
+            commands = [argv for _, kind, argv in documented_steps(path) if kind == "opp"]
+            commands += [shlex.split(span)[1:] for span in re.findall(r"`(opp [^`]+)`", text)]
+            for argv in commands:
+                own = flags_of(subparser_for(parser, argv)) | flags_of(parser)
+                for word in argv:
+                    if word.startswith("--"):
+                        with self.subTest(doc=path.name, command=argv[:2], flag=word):
+                            self.assertIn(word.split("=")[0], own)
+            for flag in set(re.findall(r"`(--[a-z-]+)", text)):
+                with self.subTest(doc=path.name, flag=flag):
+                    self.assertIn(flag, every_flag)
+
+    @staticmethod
+    def all_parsers(parser: argparse.ArgumentParser) -> list[argparse.ArgumentParser]:
+        found = [parser]
+        for action in parser._actions:  # noqa: SLF001 - argparse has no public walk
+            if isinstance(action.choices, dict):
+                for sub in action.choices.values():
+                    found += DocumentedCommandsRun.all_parsers(sub)
+        return found
 
 
 if __name__ == "__main__":

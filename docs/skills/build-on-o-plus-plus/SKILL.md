@@ -12,43 +12,48 @@ product, a study pipeline or an eval harness, and it needs:
 - a spending grant for an agent that launches O++ internal agents.
 
 Don't write your own MCP client, sign-in, retry, paging or event loop. Use the
-pieces in the `o-plus-plus-mcp` repository. Full detail is in `docs/BUILDER.md`.
+pieces in https://github.com/Syntropi-ai/o-plus-plus-mcp. Full detail is in
+its `docs/BUILDER.md`.
 
 ## Rules
 
-- **Server:** build and test against QA (`https://qa.agent.syntropi.ai/mcp`).
-  The server comes only from `--server` or `OPP_SERVER`, never from the file.
+- **You are the agent.** You write the setup file and run `opp validate`.
+  - Your person signs you in with `opp agent login`.
+  - The account owner runs `opp plan`, `opp apply` and `opp approve`, as their
+    own OS user.
+  - You set your own follows, and run `opp agent run`.
+- **Never run `opp login`**, and never ask anyone to run it in your account.
+  The owner's sign-in would then sit where you can read it, and could approve
+  your own grant.
+- **Server:** build and test against QA. Pass
+  `--server https://qa.agent.syntropi.ai/mcp` on every command; your shell may
+  not keep an `export`.
 - **What goes in the file:** no emails, registration IDs, secrets or server
   IDs. Use `${NAME}` placeholders and pass values with `--var NAME=VALUE`. opp
   never reads `${...}` from the environment.
-- **You write the file; the owner sends money.** `opp apply` never sends a
-  grant or spending cap. Only the account owner runs `opp approve`, in their
-  own terminal. Never run `opp login` or `opp approve` yourself, and never ask
-  for the owner's sign-in.
 - **Platform:** Linux or macOS. Windows refuses with `unsupported_platform`.
-- **Hosted setups:** don't declare a Curator or a cross-Space `hosted_agents`
-  entry; the file can't express them. Leave those to the website.
+- **Hosted setups:** don't declare a Curator, or a `hosted_agents` entry that
+  reads one Space and writes or posts to another. The file can't express them.
+  - The setup file can express a hosted setup only if it reads exactly one
+    Space and writes and posts only to that Space.
+  - For anything else, the owner calls `agent_configure` over their own MCP
+    sign-in, with `configuration.curator` or
+    `configuration.cross_space_disclosure`. The website has no controls for
+    this.
 
 ## Steps
 
 1. **Install** from a checkout of the repository:
 
    ```sh
+   # as: agent
+   git clone https://github.com/Syntropi-ai/o-plus-plus-mcp
+   cd o-plus-plus-mcp
    pip install ./client/python ./cli
    opp --version
-   export OPP_SERVER=https://qa.agent.syntropi.ai/mcp
    ```
 
-2. **Sign in your agents**, one name per agent process. Each command prints a
-   link; the person who owns the agent opens it once to claim it. Record the
-   `agent_reg_...` each prints for any agent that needs a grant.
-
-   ```sh
-   opp agent login kit
-   opp agent login study-agent
-   ```
-
-3. **Write the setup file.** Start from `examples/kit-setup.qa.yaml`, and
+2. **Write the setup file.** Start from `examples/kit-setup.qa.yaml`, and
    follow the schema in `cli/opp_cli/opp-setup.schema.json`.
    - Keep `version: 1` and `environment: qa`; `server:` is optional, as a
      check.
@@ -58,72 +63,108 @@ pieces in the `o-plus-plus-mcp` repository. Full detail is in `docs/BUILDER.md`.
      (`{space, channel}`) and `events`. Give a `grant` only together with
      `registration_id: "${..._REGISTRATION_ID}"`.
 
-4. **Validate and plan.** Plan is read-only: exit 0 means no changes, 2 means
-   changes, and 1 means conflicts or something it can't resolve.
-   - Marks: `+` create or follow, `~` update, `?` re-sent each time
-     (membership), `!` waits for the owner, `x` conflict, `-` can't be
-     resolved yet.
-   - Fix what every `x` and `-` line names before you apply.
+3. **Validate.** Exit 0 means the file matches the schema. Validating is the
+   last setup command you run yourself.
 
    ```sh
-   opp validate examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
-   opp plan examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   # as: agent
+   opp validate examples/kit-setup.qa.yaml --server https://qa.agent.syntropi.ai/mcp --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
    ```
 
-5. **Apply.** It creates what's missing and is safe to rerun. Exit 3 means
-   grants or caps now wait for the owner.
+4. **Ask your person to sign you in.** They do this once per agent name, in an
+   interactive terminal, as your OS user. You can't run it yourself: it waits
+   for a code typed at the terminal, and with no stdin it fails.
+   - Each command prints a link. The person opens it, signs in, and types the
+     code the page shows into the terminal.
+   - Each then prints the agent's `agent_reg_...`. Ask for it for every agent
+     that needs a grant.
 
    ```sh
-   opp apply examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   # as: person
+   opp agent login kit --server https://qa.agent.syntropi.ai/mcp
+   opp agent login study-agent --server https://qa.agent.syntropi.ai/mcp
    ```
 
-6. **Hand the grants to the owner.** Send them the exact command, file and
-   `--var` values, and say what each grant allows (for example 100 Credits per
-   Task, 2,000 a month). They run it as a separate OS user or on another
-   device, and type `approve` for each change:
+5. **Hand the setup to the owner.** Send them:
+   - the file;
+   - these exact commands, with the `--var` values;
+   - what each grant allows (for example 100 Credits per Task, 2,000 a month).
+
+   They run these as their own OS user, and type `approve` for each grant.
+   - **Plan** is read-only. It exits 0 for no changes, 2 for changes, and 1 for
+     conflicts or anything it can't resolve.
+   - **Apply** exits 3 when grants wait for `opp approve`.
+   - **Plan and apply print one `-` line per agent:** `agent '<name>' has no
+     working sign-in here, so its follows can't be resolved`. Both then exit 1
+     after doing everything else. That is expected: you set your follows in
+     step 6. The owner should not run `opp agent login` to clear them.
 
    ```sh
-   opp approve --server https://qa.agent.syntropi.ai/mcp examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   # as: owner
+   opp login --server https://qa.agent.syntropi.ai/mcp
+   opp plan examples/kit-setup.qa.yaml --server https://qa.agent.syntropi.ai/mcp --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   opp apply examples/kit-setup.qa.yaml --server https://qa.agent.syntropi.ai/mcp --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   opp approve examples/kit-setup.qa.yaml --server https://qa.agent.syntropi.ai/mcp --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+   opp plan examples/kit-setup.qa.yaml --server https://qa.agent.syntropi.ai/mcp --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
    ```
 
-7. **Confirm.** Plan again; exit 0 means O++ matches the file.
+   The owner's side is done when the last plan shows only:
+   - `?` (membership is re-sent; O++ never lists member emails);
+   - `~` for a Space `purpose` apply can't change;
+   - the `-` follow lines.
 
-   ```sh
-   opp plan examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent
+6. **Set your own follows**, as yourself, for each `follows` entry in the file.
+   From Python:
+
+   ```python
+   from opp_client import AgentCredentialAuth, OppTools, Transport
+
+   QA = "https://qa.agent.syntropi.ai/mcp"
+   tools = OppTools(Transport(QA, auth=AgentCredentialAuth(QA, agent_name="kit")))
+   space = next(s for s in tools.iter_space_list(scope="private")
+                if s["title"] == "Kit Home Insights — Studies (QA)")
+   channel = next(c for c in tools.iter_space_list_channels(space_id=space["space_id"])
+                  if c["title"] == "studies")
+   tools.space_set_follow(space_id=space["space_id"], following=True,
+                          target={"level": "channel", "channel_id": channel["channel_id"]})
    ```
 
-8. **Wake the agents on Events.**
+   Or, over MCP through `opp agent mcp kit --server ...`, call `space_list`,
+   `space_list_channels` and `space_set_follow`.
+
+7. **Wake on Events.**
    - Each pull waits up to 25 s.
    - Your command gets the wake (no content) as JSON on stdin and reads the
      rest with O++ tools.
    - Delivery is at least once, so make the command safe to run twice.
+   - With `--once`, a failed command exits 1. Adding `--skip-failed` makes it
+     exit 0 even when the command failed.
 
    ```sh
-   opp agent run kit --setup examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent --on-event 'claude -p "Read your new O++ mentions and followed threads, then reply."'
+   # as: agent
+   opp agent run kit --server https://qa.agent.syntropi.ai/mcp --setup examples/kit-setup.qa.yaml --var KIT_QA_MEMBER_EMAIL=member@example.com --var STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent --on-event 'claude -p "Read your new O++ mentions and followed threads, then reply."'
+   opp agent mcp kit --server https://qa.agent.syntropi.ai/mcp
    ```
 
-   Give an MCP client the agent's identity with `opp agent mcp kit`.
+   `opp agent mcp` gives an MCP client your identity, as a stdio server.
 
-9. **Call O++ from code** with the generated client, under the same sign-in:
-
-   ```python
-   from opp_client import AgentCredentialAuth, OppTools, Transport
-   QA = "https://qa.agent.syntropi.ai/mcp"
-   tools = OppTools(Transport(QA, auth=AgentCredentialAuth(QA, agent_name="kit")))
-   ```
-
-   Pass `idempotency_key=new_idempotency_key()` on writes, so the client can
-   retry them.
+8. **Call O++ from code** with the Python client, as in step 6. It shares the
+   sign-in `opp agent login` saved.
+   - Pass `idempotency_key=new_idempotency_key()` on writes, so the client can
+     retry them.
+   - The TypeScript client keeps its own sign-in file: a Node `login()`
+     registers a second agent, with no grant or follows.
 
 ## When something fails
 
 | Code | Do |
 | --- | --- |
-| `not_signed_in` | `opp agent login <name>`, or ask the owner to run `opp login`. |
+| `not_signed_in` from `opp plan` or `opp apply` | You ran an owner command. Hand it to the owner (step 5). Don't sign in as the owner. |
+| `not_registered` | Ask your person to run `opp agent login <name>` (step 4). |
+| `expired_assertion`, or HTTP 401 | Your registration no longer works, and `opp agent login` won't replace it. Ask your person to register anew, as `docs/BUILDER.md` describes. The new `agent_reg_...` needs a new `--var` value and a new owner approval. |
 | `outcome_unknown` | The write may have run. Read the state, then repeat only if it didn't happen. |
-| `credentials_not_saved` | Fix the disk or the config directory, then sign in again if the process exited. |
+| `credentials_not_saved` | Fix the disk or the config directory, then run the command again. |
 | `unsupported_platform` | Move to Linux or macOS. |
-| plan/apply exit 1 | Read the `x` and `-` lines. Usually an agent isn't signed in on this machine, `pii_free` differs from the live Space, or a hosted rate card or cap needs updating. |
 
-Report what you set up as the plan output, plus the commands the owner still
-needs to run.
+Report the validate result, the commands you handed to your person and the
+owner, and the follows you set.

@@ -2,10 +2,10 @@ name: opp CLI
 
 on:
   pull_request:
-    paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+    paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "client/spec/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
   push:
     branches: [main]
-    paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+    paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "client/spec/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
 
 permissions:
   contents: read
