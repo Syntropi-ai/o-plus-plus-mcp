@@ -97,6 +97,7 @@ class FakeServer:
         self.channels: dict[str, list[dict[str, Any]]] = state.get("channels", {})
         self.members: dict[str, set[str]] = {k: set(v) for k, v in state.get("members", {}).items()}
         self.setups: list[dict[str, Any]] = state.get("setups", [])
+        self.deleted_setups: set[str] = set()
         self.grants: dict[str, dict[str, Any]] = state.get("grants", {})
         self.follows: dict[str, set[tuple[str, str | None]]] = {
             k: {tuple(f) for f in v} for k, v in state.get("follows", {}).items()}
@@ -138,6 +139,9 @@ class FakeServer:
             raise OppToolError("person_required", "Only the person who owns this account can do this", retryable=False)
         key = arguments.get("idempotency_key")
         if key and key in self.idempotency:
+            if (self.idempotency[key].get("setup") or {}).get("id") in self.deleted_setups:
+                raise OppToolError("agent_setup_deleted", "This saved agent was deleted. Use a new request key.",
+                                   retryable=False)
             return {**copy.deepcopy(self.idempotency[key]), "created": False}
         result = getattr(self, name)(actor, arguments)
         if key:
@@ -198,6 +202,11 @@ class FakeServer:
             c["channel_id"] == target["channel_id"] for c in self.channels.get(args["space_id"], [])), "follow before channel"
         self.follows.setdefault(actor, set()).add((args["space_id"], target.get("channel_id")))
         return {"space_id": args["space_id"], "follow_id": "f_" + "1" * 32, "level": target["level"], "following": True}
+
+    def delete_setup(self, setup_id: str) -> None:
+        """The website's delete: O++ soft-deletes, so the setup's create key stays bound to it."""
+        self.setups = [s for s in self.setups if s["id"] != setup_id]
+        self.deleted_setups.add(setup_id)
 
     def agent_list(self, actor: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"agents": [], "pricing": copy.deepcopy(self.pricing), "external_research_available": False,

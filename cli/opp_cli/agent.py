@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, TextIO
 
 from . import __version__
+from .display import plain
 from ._client import (EVENTS_IDEMPOTENT, EVENTS_PULL, EVENTS_SUBSCRIBE, PROTOCOL_VERSION, OppError, ToolTransport,
                       Transport, call_tool_raw,
                       events_pull_arguments, events_subscribe_arguments, jsonrpc_error, list_tools, server_host,
@@ -123,7 +124,7 @@ class CommandFailed(Exception):
     """A command for this page failed; the cursor was kept so the page is pulled again."""
 
     def __init__(self, names: list[str]):
-        super().__init__(f"command failed for {', '.join(names)}")
+        super().__init__(f"command failed for {', '.join(map(plain, names))}")
         self.names = names
 
 
@@ -160,7 +161,7 @@ class EventRunner:
 
     def _log(self, text: str) -> None:
         stamp = datetime.fromtimestamp(self.clock(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        print(f"{stamp} opp agent run {self.name}: {text}", file=self.out, flush=True)
+        print(f"{stamp} opp agent run {plain(self.name)}: {plain(text)}", file=self.out, flush=True)
 
     def _schedule_renewal(self, event: str, refresh_before: str | None) -> None:
         refresh = _parse_time(refresh_before)

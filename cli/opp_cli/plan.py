@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from ._client import OppAuthError, OppTools
-from .display import plain
+from .display import fit, plain
 from .setup_file import Setup
 
 # Dependency order. Apply runs phases in this order; within a phase, file order.
@@ -65,6 +66,8 @@ class Action:
     record: Callable[[Ids, dict[str, Any]], None] | None = None
     # live -> new lines: an update's changed fields, or an owner approval's heading then its terms
     lines: list[str] = field(default_factory=list)
+    # For a create O++ may refuse because a setup made with its key was deleted: the same create with a fresh key.
+    rebuild_after_delete: Callable[[Ids], dict[str, Any]] | None = None
     waits_for_apply: bool = False  # an owner approval for a setup whose configuration apply hasn't sent yet
     # For an owner approval: True while the live state still equals what the owner was shown.
     recheck: Callable[[OppTools], bool] | None = None
@@ -360,6 +363,10 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
                     "idempotency_key": idempotency_key(setup, f"hosted:{name}:create")},
+                rebuild_after_delete=lambda ids, name=name, declared=declared: {
+                    "action": "create", "name": name, "agent": declared["agent"],
+                    "configuration": hosted_configuration(declared, ids),
+                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{secrets.token_hex(8)}")},
                 record=lambda ids, result, name=name: ids.__setitem__(f"hosted:{name}", result["setup"])))
             reconfigured = True
         else:
@@ -437,7 +444,7 @@ def _plan_enable(plan: Plan, live: LiveState, name: str, current: dict[str, Any]
     committed = subscription.get("committed_credits")
     if committed is not None and Decimal(terms["total_commitment_max_credits"]) < Decimal(committed):
         plan.actions.append(Action(APPROVALS, key, "blocked",
-                                   f"hosted setup {name!r} has already committed {committed} Credits, more than the new "
+                                   f"hosted setup {name!r} has already committed {plain(committed)} Credits, more than the new "
                                    f"total {terms['total_commitment_max_credits']}, so O++ refuses this enable. To stop "
                                    "spend now, set continuation.enabled: false and run opp approve; otherwise raise "
                                    f"total_commitment_max_credits to at least {committed}"))
@@ -487,8 +494,8 @@ def _diff_agents(plan: Plan, live: LiveState) -> None:
         declared = agent.get("registration_id")
         if signed_in_as is not None and declared is not None and signed_in_as != declared:
             plan.actions.append(Action(APPROVALS, f"agent:{name}", "conflict",
-                                       f"agents.{name}.registration_id is {declared}, but agent {name!r} here is signed "
-                                       f"in as {signed_in_as}; fix the setup file"))
+                                       f"agents.{name}.registration_id is {plain(declared)}, but agent {name!r} here is "
+                                       f"signed in as {plain(signed_in_as)}; fix the setup file"))
             continue
         if agent.get("follows"):
             if signed_in_as is None:
@@ -592,8 +599,9 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    names = "; ".join(f"{name} -> {', '.join(map(plain, paths))}" for name, paths in setup.variables.items()) or "none"
-    return f"O++ server:  {plain(server)}\nFrom --var:  {names}"
+    # One line per name, cut to fit 80 columns, so a long path can't wrap into a second "O++ server:" row.
+    filled = [fit(f"From --var:  {name} -> {', '.join(map(plain, paths))}") for name, paths in setup.variables.items()]
+    return "\n".join([f"O++ server:  {plain(server)}", *(filled or ["From --var:  none"])])
 
 
 def render(plan: Plan) -> str:

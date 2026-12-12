@@ -19,6 +19,8 @@ from typing import Any, Mapping
 import jsonschema
 import yaml
 
+from .display import plain
+
 SCHEMA_RESOURCE = "opp-setup.schema.json"  # package data of opp_cli
 _VAR = re.compile(r"\$(\$)?\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -52,6 +54,21 @@ def _join(path: str, key: Any) -> str:
     if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return f"{path}.{key}" if path else key
     return f"{path}[{str(key)!r}]"
+
+
+def _join_surrogates(value: Any) -> Any:
+    """PyYAML decodes a JSON-style \\ud83d\\ude80 as two lone surrogates; join each pair into its character."""
+    if isinstance(value, str):
+        joined = value.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
+        if any("\ud800" <= c <= "\udfff" for c in joined):
+            raise SetupError(f"{plain(joined[:40])}: a lone surrogate escape isn't a character; write the character "
+                             "itself or a complete pair")
+        return joined
+    if isinstance(value, list):
+        return [_join_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {_join_surrogates(key): _join_surrogates(item) for key, item in value.items()}
+    return value
 
 
 def _substitute(value: Any, variables: Mapping[str, str], used: dict[str, list[str]], path: str = "") -> Any:
@@ -162,12 +179,14 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
         raise SetupError(f"not valid YAML: {error}") from error
     if not isinstance(raw, dict):
         raise SetupError("a setup file is a YAML or JSON object")
+    raw = _join_surrogates(raw)
     used: dict[str, list[str]] = {}
     data = _substitute(raw, variables or {}, used)
     _trim_free_text(data)
     errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
     if errors:
-        lines = [f"  {'/'.join(str(p) for p in error.path) or '(root)'}: {error.message}" for error in errors]
+        lines = [f"  {plain('/'.join(str(p) for p in error.path)) or '(root)'}: {plain(error.message[:300])}"
+                 for error in errors]
         raise SetupError("setup file does not match the schema:\n" + "\n".join(lines))
     _check_references(data)
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

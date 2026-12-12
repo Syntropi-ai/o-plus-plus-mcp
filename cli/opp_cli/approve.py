@@ -86,7 +86,7 @@ def approve(setup: Setup, sessions: Sessions, server: str, ask: Callable[[str], 
             check_arguments(action.tool, arguments)
         except InputValidationError as error:
             failed += 1
-            print(f"    x not sent: {error}", file=out)
+            print(f"    x not sent: {plain(error)}", file=out)
             continue
         try:
             answer = ask(f'    Type "{CONFIRM_WORD}" to send exactly this, anything else to skip: ').strip()

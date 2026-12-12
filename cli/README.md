@@ -83,10 +83,13 @@ it under their own sign-in, so:
 - Nothing a file or a server reply says can redraw your terminal. Everything
   opp prints shows control, format (bidi, zero-width) and line-separator
   characters as escapes such as `\x1b`. Values inside a line, such as a hosted
-  setup name in `From --var:`, also show newlines that way, so the first two
-  lines are always the real ones. `environment` is a plain key (`qa`), and
-  hosted setup names can't contain those characters. What opp sends to O++ is
-  never changed.
+  setup name in `From --var:`, also show newlines that way, and each
+  `From --var:` line is cut to 80 columns, so the server line is always the
+  real one. `environment` is a plain key (`qa`), and a hosted setup name can't
+  hold a character that moves or reorders terminal text (controls, DEL, bidi
+  controls, line separators); joiners, emoji and soft hyphens are fine, as on
+  O++. What opp sends to O++ is never changed.
+- A hosted setup deleted in the website is created again by the next apply.
 - A Curator isn't in the schema: it needs a curation mode a file can't hold.
   A hosted setup that writes or posts in a Space other than the one it reads
   needs cross-Space disclosure consent, which a file can't hold either, so opp

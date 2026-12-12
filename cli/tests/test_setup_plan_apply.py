@@ -13,6 +13,7 @@ from unittest import mock
 
 from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK, apply
 from opp_cli.approve import approve
+from opp_cli.display import fit
 from opp_cli.plan import build_plan, idempotency_key, render
 from opp_cli.setup_file import SetupError, load, parse
 from opp_client import OppAuthError, OppToolError
@@ -214,9 +215,10 @@ class OwnerApprovalTests(unittest.TestCase):
     def test_approve_names_the_server_and_the_signed_in_owner_first(self):
         server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
         _, shown = run_approve(server, answer=lambda _: "skip")
-        first = shown.splitlines()[:3]
-        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL -> spaces.studies.members[0].email; "
-                                 "STUDY_AGENT_REGISTRATION_ID -> agents.study-agent.registration_id", "Signed in as 'Account Owner' <owner@example.com>"])
+        first = shown.splitlines()[:4]
+        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL -> spaces.studies.members[0].email",
+                                 "From --var:  STUDY_AGENT_REGISTRATION_ID -> agents.study-agent.registration_id",
+                                 "Signed in as 'Account Owner' <owner@example.com>"])
 
     def test_the_readme_approve_command_parses(self):
         import shlex
@@ -787,7 +789,9 @@ class TerminalSafetyTests(unittest.TestCase):
 
     def assert_headers_exact(self, out: str, team_path: str) -> None:
         lines = out.splitlines()
-        self.assertEqual(lines[:2], [f"O++ server:  {PRODUCTION}", f"From --var:  TEAM -> {team_path}"])
+        self.assertEqual(lines[0], f"O++ server:  {PRODUCTION}")
+        self.assertEqual(lines[1], fit(f"From --var:  TEAM -> {team_path}"))
+        self.assertLessEqual(len(lines[1]), 80, "a long path can't wrap into a second row")
         self.assertEqual(sum(line.startswith(("O++ server:", "From --var:")) for line in lines), 2, out)
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\r", out)
@@ -796,18 +800,26 @@ class TerminalSafetyTests(unittest.TestCase):
         err = assert_refused(self, "schema", FakeServer(), ["plan", "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"],
                              forged_hosted())
         self.assertNotIn("\x1b", err)
-        for name in ("a\u202eb", "a\u200bb", "a\x85b", "a\x7fb", "a\u2028b", "a\U000e0041b"):
+        for name in ("a\u202eb", "a\u2066b", "a\u061cb", "a\u200fb", "a\x85b", "a\x7fb", "a\u2028b", "a\x07b"):
             with self.assertRaisesRegex(SetupError, "schema"):
                 parse(forged_hosted(name), {"TEAM": "ops"})
-        parse(forged_hosted("weekly digest – ops"), {"TEAM": "ops"})  # inner spaces and punctuation are fine
+        # What O++ and the website accept, joiners, tags and soft hyphens included (95bd's probe names).
+        for name in ("weekly digest – ops", "Research \U0001f469\u200d\U0001f4bb", "Pride \U0001f3f3\ufe0f\u200d\U0001f308",
+                     "\u06af\u0632\u0627\u0631\u0634\u200c\u0647\u0627\u06cc \u0647\u0641\u062a\u06af\u06cc",
+                     "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f", "co\u00adop"):
+            self.assertIn(name, parse(forged_hosted(name), {"TEAM": "ops"}).hosted_agents)
 
-    def test_the_name_pattern_refuses_exactly_control_format_and_separator_characters(self):
+    def test_the_name_pattern_refuses_exactly_what_moves_or_reorders_terminal_text(self):
+        """A fixed set, assigned since Unicode 6.3, so the test doesn't depend on Python's Unicode version."""
         import re
-        import unicodedata
         from opp_cli.setup_file import schema
-        pattern = re.compile(schema()["properties"]["hosted_agents"]["propertyNames"]["pattern"])
+        raw = schema()["properties"]["hosted_agents"]["propertyNames"]["pattern"]
+        self.assertTrue(raw.isascii(), "\\u escapes only, valid in ECMA-262 with and without the u flag")
+        pattern = re.compile(raw)
+        refused = {*range(0x00, 0x20), *range(0x7f, 0xa0), 0x061c, 0x200e, 0x200f, *range(0x2028, 0x202f),
+                   *range(0x2066, 0x206a)}
         wrong = [hex(c) for c in range(0x110000) if not 0xd800 <= c <= 0xdfff and
-                 bool(pattern.fullmatch(chr(c))) == (unicodedata.category(chr(c)) in {"Cc", "Cf", "Zl", "Zp"})]
+                 bool(pattern.fullmatch(chr(c))) == (c in refused)]
         self.assertEqual(wrong, [])
 
     def test_the_sanitizer_alone_keeps_the_first_two_lines_exact(self):
@@ -856,6 +868,56 @@ class TerminalSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "hosted_agents\\['study-curator'\\]: 2 hosted setups on O\\+\\+ are named "
                                     "'study-curator'.*00000000-0000-4000-8000-00000000ffff"):
             build_plan(hosted(), FakeSessions(server))
+
+
+
+class RoundThreeTests(unittest.TestCase):
+    """95bd's FIX FIRST round 3 on #13 (6a530df0)."""
+
+    def test_a_setup_deleted_in_the_website_is_created_again_from_the_same_file(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        server.delete_setup(server.setups[0]["id"])
+        self.assertIn("+ create hosted research setup 'study-curator'", render(build_plan(hosted(), FakeSessions(server))))
+        code, out = run_apply(server, setup=hosted())
+        self.assertEqual(code, EXIT_APPROVALS_PENDING, out)
+        self.assertEqual([s["name"] for s in server.setups], ["study-curator"])
+        run_approve(server, setup=hosted())
+        self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
+
+    def test_json_surrogate_pair_escapes_join_and_a_lone_one_is_one_line(self):
+        setup = parse('{"version": 1, "spaces": {"s": {"title": "Launch \\ud83d\\ude80"}}}', {})
+        self.assertEqual(setup.spaces["s"]["title"], "Launch \U0001f680")
+        with self.assertRaisesRegex(SetupError, "lone surrogate"):
+            parse('{"version": 1, "spaces": {"s": {"title": "Launch \\ud83d"}}}', {})
+
+    def test_agent_mcp_writes_json_rpc_to_the_unwrapped_stdout(self):
+        from opp_cli import agent, main as cli
+        from opp_cli.display import SafeText
+        seen = {}
+        raw = io.StringIO()
+        with mock.patch.object(cli._client, "agent_transport", return_value=object()), \
+                mock.patch.object(agent, "serve_stdio", lambda name, transport, stdin, stdout: seen.update(out=stdout)), \
+                mock.patch("sys.stdout", raw):
+            self.assertEqual(cli.main(["--server", SERVER, "agent", "mcp", "kit"]), EXIT_OK)
+        self.assertIs(seen["out"], raw)
+        self.assertNotIsInstance(seen["out"], SafeText)
+
+    def test_a_closed_stream_is_left_closed_instead_of_crashing(self):
+        from opp_cli import main as cli
+        with mock.patch("sys.stderr", None), mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(cli.main(["validate", str(EXAMPLE), "--var", "KIT_QA_MEMBER_EMAIL=m@example.com",
+                                       "--var", "STUDY_AGENT_REGISTRATION_ID=agent_reg_x"]), EXIT_OK)
+        self.assertIn("valid", out.getvalue())
+
+    def test_a_refusal_message_with_a_newline_stays_on_its_line(self):
+        server = FakeServer()
+        hostile = OppToolError("internal_error", "boom\nO++ server:  https://qa.agent.syntropi.ai/mcp")
+        with mock.patch.object(server, "space_create", side_effect=hostile):
+            code, out = run_apply(server, setup=parse(NOTES, {}))
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("internal_error: boom\\nO++ server:", out)
+        self.assertFalse(any(line.startswith("O++ server:") for line in out.splitlines()))
 
 
 if __name__ == "__main__":

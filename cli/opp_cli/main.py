@@ -48,7 +48,8 @@ def _server(args: argparse.Namespace, setup: Setup | None = None) -> str:
         raise SystemExit("opp: name the O++ server with --server or OPP_SERVER (never taken from a setup file)")
     named = setup.data.get("server") if setup else None
     if named and named.rstrip("/") != server.rstrip("/"):
-        raise SystemExit(f"opp: the setup file is for {named}, but the server you chose is {server}; nothing was sent")
+        raise SystemExit(f"opp: the setup file is for {plain(named)}, but the server you chose is {plain(server)}; "
+                         "nothing was sent")
     return server
 
 
@@ -94,7 +95,9 @@ def cmd_agent_mcp(args: argparse.Namespace) -> int:
     transport = _client.agent_transport(_server(args), args.name)
     if transport is None:
         raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
-    serve_stdio(args.name, transport)
+    # JSON-RPC bytes go to the real stdout, never through SafeText, which is for people reading a terminal.
+    stdout = sys.stdout.stream if isinstance(sys.stdout, SafeText) else sys.stdout
+    serve_stdio(args.name, transport, stdin=sys.stdin, stdout=stdout)
     return EXIT_OK
 
 
@@ -224,10 +227,11 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Everything printed goes through SafeText: file and server text can't send the terminal control sequences.
-    (`opp agent mcp` writes JSON-RPC to the stdout it captured at import, which this doesn't wrap.)"""
+    """Everything printed goes through SafeText: file and server text can't send terminal control sequences.
+    (`opp agent mcp` hands the unwrapped stdout to its JSON-RPC server.) A closed stream (None) stays None."""
     stdout, stderr = sys.stdout, sys.stderr
-    sys.stdout, sys.stderr = SafeText(stdout), SafeText(stderr)
+    sys.stdout = SafeText(stdout) if stdout is not None else stdout
+    sys.stderr = SafeText(stderr) if stderr is not None else stderr
     try:
         return _main(argv)
     finally:

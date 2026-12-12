@@ -30,6 +30,17 @@ def plain(value: Any) -> str:
     return escape(str(value))
 
 
+def fit(line: str, columns: int = 80) -> str:
+    """line cut to fit a terminal of this width (wide East Asian characters count 2), ending in an ellipsis."""
+    width, kept = 0, []
+    for char in line:
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if width > columns - 1:
+            return "".join(kept) + "…"
+        kept.append(char)
+    return line
+
+
 class SafeText:
     """A text stream that escapes everything unsafe except the newlines and tabs that lay out opp's own output."""
 
