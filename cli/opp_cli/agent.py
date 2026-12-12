@@ -12,13 +12,12 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, TextIO
+from typing import Any, Callable, Iterable, Mapping, TextIO
 
 from . import __version__
 from .display import plain
-from ._client import (EVENTS_IDEMPOTENT, EVENTS_PULL, EVENTS_SUBSCRIBE, PROTOCOL_VERSION, OppError, ToolTransport,
-                      Transport, call_tool_raw,
-                      events_pull_arguments, events_subscribe_arguments, jsonrpc_error, list_tools, server_host,
+from ._client import (EVENTS_PULL_WAIT_MS, PROTOCOL_VERSION, OppError, OppTools, ToolTransport,
+                      Transport, call_tool_raw, jsonrpc_error, list_tools, server_host,
                       server_instructions)
 
 RENEW_MARGIN_SECONDS = 300
@@ -155,6 +154,7 @@ class EventRunner:
                  sleep: Callable[[float], None] = time.sleep):
         # O++ refuses a repeated name in one pull, so each is kept once, in order.
         self.name, self.transport, self.command, self.events = name, transport, command, list(dict.fromkeys(events))
+        self.tools = OppTools(transport)
         self.cursor_path, self.out, self.run, self.clock, self.sleep = cursor_path, out or sys.stderr, run, clock, sleep
         self.stop_on_error, self.skip_failed = stop_on_error, skip_failed
         self.renew_at: dict[str, float] = {}
@@ -172,8 +172,8 @@ class EventRunner:
         for event in self.events:
             if self.renew_at.get(event, 0) > now:
                 continue
-            result = self.transport.call_tool(EVENTS_SUBSCRIBE, events_subscribe_arguments(event),
-                                              idempotent=EVENTS_IDEMPOTENT)
+            result = self.tools.space_set_event_subscription(name=event, subscribed=True,  # type: ignore[arg-type]
+                                                             delivery={"mode": "pull"})
             self._schedule_renewal(event, result.get("refresh_before"))
             self._log(f"subscribed to {event}")
 
@@ -189,7 +189,7 @@ class EventRunner:
             file.write(cursor)
         os.replace(temporary, self.cursor_path)
 
-    def _handle(self, event: dict[str, Any], catch_up: bool) -> bool:
+    def _handle(self, event: Mapping[str, object], catch_up: bool) -> bool:
         wake = {**event, "agent": self.name, "catch_up": catch_up}
         environment = {**os.environ, "OPP_AGENT": self.name, "OPP_EVENT_NAME": str(event.get("name", ""))}
         completed = self.run(self.command, shell=True, input=json.dumps(wake).encode("utf-8"), env=environment)
@@ -206,8 +206,9 @@ class EventRunner:
         """
         self.subscribe_due()
         cursor = self._cursor()
-        page = self.transport.call_tool(EVENTS_PULL, events_pull_arguments(self.events, cursor),
-                                       idempotent=EVENTS_IDEMPOTENT)
+        # cursor null returns at once, reporting every active event as changed; then wait up to the maximum.
+        page = self.tools.space_pull_events(names=self.events, cursor=cursor,  # type: ignore[arg-type]
+                                            wait_ms=0 if cursor is None else EVENTS_PULL_WAIT_MS)
         catch_up = cursor is None
         handled, failed = 0, []
         for event in page.get("events", []):

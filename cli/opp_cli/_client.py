@@ -19,32 +19,13 @@ from . import __version__
 __all__ = ["PROTOCOL_VERSION", "InputValidationError", "OppAuthError", "OppError", "OppToolError", "OppTools", "ToolTransport", "Transport", "agent_transport",
            "call_tool_raw", "check_arguments", "list_tools", "login_agent", "login_owner", "owner_transport", "server_host"]
 
-# TODO(o_plus_plus #579): call these through OppTools once #579 is live and in client/spec/tools-list.json.
-# SYN-300 contract (o_plus_plus #579, src/cloud/space-events-mcp.ts): Events as tools with pull delivery.
-# One owner for these names and argument shapes.
-EVENTS_SUBSCRIBE = "space_set_event_subscription"
-EVENTS_PULL = "space_pull_events"
-# 25 s is the server's maximum wait_ms for a pull (#579), so the CLI never asks for more.
+# Events go through the generated OppTools.space_set_event_subscription / space_pull_events (SYN-300), which
+# check arguments against the tool schema and mark both calls safe to retry.
+# 25 s is the server's maximum wait_ms for a pull, so the CLI never asks for more.
 EVENTS_PULL_WAIT_MS = 25_000
 # A held pull must not time out on the client first: wait_ms plus 10 s of headroom.
 EVENTS_PULL_CALL_TIMEOUT_SECONDS = EVENTS_PULL_WAIT_MS / 1000 + 10
 
-
-# Setting a subscription to the same state and pulling are both safe to repeat after an ambiguous failure.
-# This is a second retry rule beside the generated one, kept only until #579 is in client/spec/tools-list.json:
-# lead-c1's generator then retries a tool whose annotations say readOnlyHint or idempotentHint, which covers
-# both calls, and this constant goes with the TODO above.
-EVENTS_IDEMPOTENT = True
-
-
-def events_subscribe_arguments(name: str) -> dict[str, Any]:
-    """Subscribe (or renew) one event name with pull delivery."""
-    return {"name": name, "subscribed": True, "delivery": {"mode": "pull"}}
-
-
-def events_pull_arguments(names: list[str], cursor: str | None) -> dict[str, Any]:
-    """cursor null returns at once, reporting every active event as changed; then wait up to EVENTS_PULL_WAIT_MS."""
-    return {"names": list(names), "cursor": cursor, "wait_ms": 0 if cursor is None else EVENTS_PULL_WAIT_MS}
 
 
 def with_pull_timeout(transport: Transport) -> Transport:
