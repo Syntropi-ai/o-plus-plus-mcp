@@ -7,7 +7,7 @@ export {
   AgentCredentialAuth, CredentialStore, DeviceCodeAuth, StaticTokenAuth, defaultConfigDir, discover, requireHttps, systemClock,
 } from "./auth.js";
 export type {
-  AgentCredentialAuthOptions, AgentLoginOptions, AuthProvider, Clock, DeviceCodeAuthOptions, DevicePrompt, LockTiming, TokenOptions,
+  AgentCredentialAuthOptions, AgentLoginOptions, AuthProvider, Clock, DeviceCodeAuthOptions, DevicePrompt, TokenOptions,
 } from "./auth.js";
 export { OppAuthError, OppError, OppToolError, OppTransportError } from "./errors.js";
 export { PROTOCOL_VERSION, Transport, newIdempotencyKey } from "./transport.js";

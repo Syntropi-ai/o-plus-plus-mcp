@@ -378,51 +378,39 @@ class HardeningTests(Base):
         self.assertEqual(auth.token(force_refresh=True), "access-2")
         self.assertEqual(store.read()["refresh_token"], "refresh-2")
 
-    def test_only_one_contender_takes_over_a_stale_lock(self) -> None:
-        import threading
+    def _hold_lock_in_another_process(self, store_path: Path, seconds: float, marker: Path):
+        import subprocess
+        code = (f"import sys, time; sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+                "from opp_client.auth import CredentialStore\n"
+                f"with CredentialStore({str(store_path)!r}).locked():\n"
+                "    print('ready', flush=True)\n"
+                f"    time.sleep({seconds})\n"
+                f"    open({str(marker)!r}, 'w').write('done')\n")
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(child.stdout.readline().strip(), "ready")
+        return child
+
+    def test_a_lock_held_by_another_process_makes_us_wait(self) -> None:
         store_path = Path(self.tmp.name) / "credentials" / "x" / "default.json"
-        first = CredentialStore(store_path, stale=0.2, renew=0.05)
-        first._ensure_dir()
-        first.lock_path.write_text("dead-process-nonce")
-        old = time.time() - 60
-        os.utime(first.lock_path, (old, old))
-        inside: list = []
-        overlaps: list = []
+        marker = Path(self.tmp.name) / "holder-done"
+        child = self._hold_lock_in_another_process(store_path, 0.6, marker)
+        with CredentialStore(store_path).locked():
+            self.assertTrue(marker.exists())  # we got in only after the holder finished
+        child.wait(10)
 
-        def contend() -> None:
-            with CredentialStore(store_path, stale=0.2, renew=0.05).locked():
-                inside.append(1)
-                if len(inside) > 1:
-                    overlaps.append(len(inside))
-                time.sleep(0.05)
-                inside.pop()
-        threads = [threading.Thread(target=contend) for _ in range(6)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        self.assertEqual(overlaps, [])
-        self.assertFalse(first.lock_path.exists())
-        self.assertEqual([p.name for p in first.lock_path.parent.iterdir() if ".stale." in p.name], [])
-
-    def test_a_held_lock_is_renewed_and_not_taken_over(self) -> None:
-        import threading
+    def test_a_killed_holder_releases_the_lock(self) -> None:
         store_path = Path(self.tmp.name) / "credentials" / "x" / "default.json"
-        events: list = []
-        held = threading.Event()
+        child = self._hold_lock_in_another_process(store_path, 60, Path(self.tmp.name) / "never")
+        child.kill()
+        child.wait(10)
+        started = time.monotonic()
+        with CredentialStore(store_path).locked():
+            pass
+        self.assertLess(time.monotonic() - started, 2)
 
-        def holder() -> None:
-            with CredentialStore(store_path, stale=0.15, renew=0.03).locked():
-                held.set()
-                time.sleep(0.6)  # four stale periods
-                events.append("holder-done")
-        thread = threading.Thread(target=holder)
-        thread.start()
-        held.wait()
-        with CredentialStore(store_path, stale=0.15, renew=0.03).locked():
-            events.append("contender-in")
-        thread.join()
-        self.assertEqual(events, ["holder-done", "contender-in"])
+    def test_python_credentials_never_use_the_node_file(self) -> None:
+        path = CredentialStore.for_resource(self.server.url, "default", Path(self.tmp.name)).path
+        self.assertEqual(path.name, "default.json")
 
     def test_requires_https_except_for_localhost(self) -> None:
         from opp_client.auth import discover

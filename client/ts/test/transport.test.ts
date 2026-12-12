@@ -293,7 +293,7 @@ describe("auth", () => {
     assert.equal(status.claimed, true);
     assert.equal(await auth.hasCredential(), true);
     assert.deepEqual(prompts, [`${fake.base}/claim/abc`]);
-    assert.match(auth.store.file, /agent-kit\.json$/u);
+    assert.match(auth.store.file, /agent-kit\.node\.json$/u);
     assert.equal((await auth.login()).claimed, true);
     assert.equal(fake.identityRequests.filter((r) => r.type === "anonymous").length, 1);
     fake.tools.set("t", () => ok({ ok: true }));
@@ -320,16 +320,15 @@ describe("review fixes (S11, S12, NITs)", () => {
     assert.deepEqual(clock.sleeps, [1000, 1000, 7000, 6000, 6000]);
   });
 
-  it("concurrent refreshes slower than the stale time stay serialized and never sign the user out", async () => {
+  it("concurrent refreshes of one credential in a process are single-flight", async () => {
     fake.deviceScript = [{ access_token: "access-0", refresh_token: "refresh-0" }];
-    const file = CredentialStore.forResource(fake.url, "default", dir).file;
-    const timing = { staleMs: 150, renewMs: 30, waitMs: 10_000 };
-    const make = () => new DeviceCodeAuth(fake.url, { store: new CredentialStore(file, timing), onPrompt: () => undefined, clock });
+    const make = () => new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });
     await make().login();
-    fake.refreshDelayMs = 400; // each refresh outlives staleMs; only renewal keeps the lock
+    fake.refreshDelayMs = 300;
     const results = await Promise.all([make(), make(), make()].map((auth) => auth.token({ forceRefresh: true })));
-    assert.deepEqual([...results].sort(), ["access-1", "access-2", "access-3"]);
-    assert.equal((await new CredentialStore(file).read())?.refresh_token, "refresh-3");
+    assert.deepEqual(results, ["access-1", "access-1", "access-1"]);
+    assert.equal(fake.tokenRequests.filter((r) => r.grant_type === "refresh_token").length, 1);
+    assert.equal((await make().store.read())?.refresh_token, "refresh-1");
   });
 
   it("a refused refresh token that another writer rotated is not forgotten", async () => {
@@ -403,56 +402,23 @@ describe("round 2 (key rule, one lock protocol, raw JSON-RPC code, generated ite
     assert.deepEqual(entries, ["e1", "e2", "e3"]);
   });
 
-  it("only one contender takes over a stale lock", async () => {
-    const file = CredentialStore.forResource(fake.url, "default", dir).file;
-    const timing = { staleMs: 200, renewMs: 50, waitMs: 10_000 };
-    const first = new CredentialStore(file, timing);
-    await first.write({});
-    await fs.writeFile(first.lockFile, "dead-process-nonce");
-    const old = new Date(Date.now() - 60_000);
-    await fs.utimes(first.lockFile, old, old);
-    let inside = 0;
-    let maxInside = 0;
-    await Promise.all(Array.from({ length: 6 }, () => new CredentialStore(file, timing).locked(async () => {
-      inside += 1;
-      maxInside = Math.max(maxInside, inside);
-      await new Promise((r) => setTimeout(r, 50));
-      inside -= 1;
-    })));
-    assert.equal(maxInside, 1);
-    assert.deepEqual((await fs.readdir(path.dirname(file))).filter((n) => n.includes(".lock")), []);
-  });
-
-  it("a Python holder excludes a TS contender, beyond the stale time", async () => {
-    const file = CredentialStore.forResource(fake.url, "default", dir).file;
-    const marker = path.join(dir, "python-done");
-    const holder = python(`import time
+  it("Python and Node keep separate credential files and never read each other's", async () => {
+    const nodeFile = CredentialStore.forResource(fake.url, "default", dir).file;
+    assert.match(nodeFile, /default\.node\.json$/u);
+    const py = python(`from pathlib import Path
+from opp_client.auth import CredentialStore, DeviceCodeAuth
+store = CredentialStore.for_resource(${JSON.stringify(fake.url)}, "default", Path(${JSON.stringify(dir)}))
+store.write({"kind": "device", "refresh_token": "python-refresh"})
+print("ready", store.path.name, DeviceCodeAuth(${JSON.stringify(fake.url)}, config_dir=Path(${JSON.stringify(dir)})).has_credential(), flush=True)`);
+    await py.ready;
+    const out = await py.done;
+    assert.match(out, /ready default\.json True/u);
+    const node = new DeviceCodeAuth(fake.url, { configDir: dir });
+    assert.equal(await node.hasCredential(), false); // Python's sign-in is not Node's
+    await node.store.write({ kind: "device", refresh_token: "node-refresh" });
+    const check = python(`from pathlib import Path
 from opp_client.auth import CredentialStore
-with CredentialStore(${JSON.stringify(file)}, stale=0.15, renew=0.03).locked():
-    print("ready", flush=True)
-    time.sleep(0.6)
-    open(${JSON.stringify(marker)}, "w").write("done")`);
-    await holder.ready;
-    const sawMarker = await new CredentialStore(file, { staleMs: 150, renewMs: 30, waitMs: 10_000 })
-      .locked(async () => fs.access(marker).then(() => true, () => false));
-    await holder.done;
-    assert.equal(sawMarker, true);
-  });
-
-  it("a TS holder excludes a Python contender, beyond the stale time", async () => {
-    const file = CredentialStore.forResource(fake.url, "default", dir).file;
-    const marker = path.join(dir, "ts-done");
-    let contender!: ReturnType<typeof python>;
-    await new CredentialStore(file, { staleMs: 150, renewMs: 30, waitMs: 10_000 }).locked(async () => {
-      contender = python(`import os
-from opp_client.auth import CredentialStore
-print("ready", flush=True)
-with CredentialStore(${JSON.stringify(file)}, stale=0.15, renew=0.03).locked():
-    print("saw-marker" if os.path.exists(${JSON.stringify(marker)}) else "too-early", flush=True)`);
-      await contender.ready;
-      await new Promise((r) => setTimeout(r, 600));
-      await fs.writeFile(marker, "done");
-    });
-    assert.match(await contender.done, /saw-marker/u);
+print("ready", CredentialStore.for_resource(${JSON.stringify(fake.url)}, "default", Path(${JSON.stringify(dir)})).read()["refresh_token"], flush=True)`);
+    assert.match(await check.done, /ready python-refresh/u);
   });
 });

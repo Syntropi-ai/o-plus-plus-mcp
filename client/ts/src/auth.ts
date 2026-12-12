@@ -13,7 +13,6 @@
  * Credential files are per resource host, so QA and Production never share a token. Nothing here
  * prints or logs a secret.
  */
-import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -167,29 +166,23 @@ export function defaultConfigDir(): string {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opp");
 }
 
-/** One JSON secret file, written atomically with mode 0600 in a 0700 directory. */
-export interface LockTiming {
-  /** A lock whose mtime is older than this is from a crashed process and may be taken over. */
-  staleMs: number;
-  /** How often the holder renews the lock's mtime; well under staleMs. */
-  renewMs: number;
-  /** How long to wait for a live holder before giving up. */
-  waitMs: number;
-}
-
-const DEFAULT_LOCK_TIMING: LockTiming = { staleMs: 30_000, renewMs: 5_000, waitMs: 300_000 };
-
+/**
+ * One JSON secret file, written atomically (temp file + rename) with mode 0600 in a 0700 directory.
+ *
+ * Node has no kernel file lock, so the TypeScript client never shares a credential file with the
+ * Python client (which locks its `<name>.json` with flock): its files are `<name>.node.json`, with
+ * their own sign-in. Within one Node process, credential updates for a file run one at a time and a
+ * token refresh is single-flight. Across Node processes there is no lock: use one Node process per
+ * credential name, and give concurrent processes distinct names. If a refresh is refused because
+ * another process rotated the token, the file is re-read and the refresh retried once.
+ */
 export class CredentialStore {
-  readonly lockFile: string;
-
-  constructor(readonly file: string, private readonly lockTiming: LockTiming = DEFAULT_LOCK_TIMING) {
-    this.lockFile = path.join(path.dirname(file), `.${path.basename(file)}.lock`);
-  }
+  constructor(readonly file: string) {}
 
   static forResource(resource: string, name: string, configDir?: string): CredentialStore {
     if (!name || /[\\/]/u.test(name) || name.startsWith(".")) throw new Error("credential name must be a plain file name");
     const host = new URL(resource).host.replace(/:/gu, "_");
-    return new CredentialStore(path.join(configDir ?? defaultConfigDir(), "credentials", host, `${name}.json`));
+    return new CredentialStore(path.join(configDir ?? defaultConfigDir(), "credentials", host, `${name}.node.json`));
   }
 
   private async ensureDir(): Promise<void> {
@@ -220,81 +213,27 @@ export class CredentialStore {
   async delete(): Promise<void> {
     await fs.rm(this.file, { force: true });
   }
-
-  private async readText(file: string): Promise<string | null> {
-    return fs.readFile(file, "utf8").catch(() => null);
-  }
-
-  private async takeOverIfStale(lock: string, nonce: string, staleMs: number): Promise<void> {
-    const owner = await this.readText(lock);
-    const stat = await fs.stat(lock).catch(() => null);
-    if (owner === null || !stat || Date.now() - stat.mtimeMs <= staleMs) return;
-    const aside = `${lock}.stale.${nonce}`;
-    try {
-      await fs.rename(lock, aside);
-    } catch (error: any) {
-      if (error?.code === "ENOENT") return; // another contender took it first
-      throw error;
-    }
-    if ((await this.readText(aside)) !== owner) { // we moved a live owner's fresh lock: put it back
-      await fs.link(aside, lock).catch((error: any) => { if (error?.code !== "EEXIST") throw error; });
-    }
-    await fs.rm(aside, { force: true });
-  }
-
-  /**
-   * The cross-process lock around a token refresh. The protocol is the same in the Python client
-   * (`auth.py` `CredentialStore.locked`), so a Python CLI and a Node client sharing a credential
-   * file exclude each other:
-   * - the lock is the file `.<name>.json.lock` holding the owner's random nonce, created O_EXCL;
-   * - the owner renews its mtime every `renewMs` while held, so a slow refresh never looks stale;
-   * - a lock older than `staleMs` belongs to a dead process. A contender takes it over atomically:
-   *   rename it to a unique name, then check the renamed file still holds the nonce it judged stale;
-   *   if a live owner's file was moved instead, link it back without clobbering and keep waiting;
-   * - release removes the lock only if it still holds the owner's nonce.
-   */
-  async locked<T>(fn: () => Promise<T>): Promise<T> {
-    await this.ensureDir();
-    const { staleMs, renewMs, waitMs } = this.lockTiming;
-    const lock = this.lockFile;
-    const nonce = randomUUID().replace(/-/gu, "");
-    const deadline = Date.now() + waitMs;
-    for (;;) {
-      try {
-        await fs.writeFile(lock, nonce, { flag: "wx", mode: 0o600 });
-        break;
-      } catch (error: any) {
-        if (error?.code !== "EEXIST") throw error;
-        await this.takeOverIfStale(lock, nonce, staleMs);
-        if (Date.now() > deadline) throw new OppAuthError("credentials_locked", `${lock} is held by another process.`);
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-    const renew = setInterval(() => {
-      void this.readText(lock).then((owner) => { // never renew someone else's lock
-        if (owner !== nonce) return undefined;
-        const now = new Date();
-        return fs.utimes(lock, now, now);
-      }).catch(() => undefined);
-    }, renewMs);
-    renew.unref();
-    try {
-      return await fn();
-    } finally {
-      clearInterval(renew);
-      if ((await this.readText(lock)) === nonce) await fs.rm(lock, { force: true });
-    }
-  }
 }
 
-/** Serializes async work within one process (the file lock covers other processes). */
-class Mutex {
-  private tail: Promise<unknown> = Promise.resolve();
-  run<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(fn, fn);
-    this.tail = next.catch(() => undefined);
-    return next;
-  }
+const fileQueues = new Map<string, Promise<unknown>>();
+const inFlight = new Map<string, Promise<unknown>>();
+
+/** Runs credential updates for one file one at a time within this process. */
+function serialized<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const next = (fileQueues.get(file) ?? Promise.resolve()).then(fn, fn);
+  const tail = next.catch(() => undefined);
+  fileQueues.set(file, tail);
+  void tail.then(() => { if (fileQueues.get(file) === tail) fileQueues.delete(file); });
+  return next;
+}
+
+/** One refresh per credential file at a time: concurrent callers share the in-flight result. */
+function singleFlight<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const running = inFlight.get(file) as Promise<T> | undefined;
+  if (running) return running;
+  const started = serialized(file, fn).finally(() => inFlight.delete(file));
+  inFlight.set(file, started);
+  return started;
 }
 
 // ------------------------------------------------------------------ providers
@@ -342,7 +281,6 @@ export class DeviceCodeAuth implements AuthProvider {
   private readonly scope: string;
   private readonly onPrompt: DevicePrompt;
   private readonly clock: Clock;
-  private readonly mutex = new Mutex();
 
   constructor(readonly resource: string, options: DeviceCodeAuthOptions = {}) {
     this.store = options.store ?? CredentialStore.forResource(resource, options.name ?? "default", options.configDir);
@@ -429,39 +367,41 @@ export class DeviceCodeAuth implements AuthProvider {
     await this.store.delete();
   }
 
-  token(options: TokenOptions = {}): Promise<string | null> {
-    return this.mutex.run(() => this.store.locked(async () => {
-      const saved = await this.store.read();
-      if (!saved || saved.kind !== "device") {
-        throw new OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.");
-      }
-      if (!options.forceRefresh && saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) {
-        return saved.access_token as string;
-      }
-      let current: Json = saved;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const refreshToken = current.refresh_token;
-        if (!refreshToken) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
-        try {
-          const tokens = await authResponse(await postForm(current.token_endpoint, {
-            grant_type: "refresh_token", refresh_token: refreshToken, client_id: current.client_id, resource: this.resource,
-          }), "Token refresh");
-          return (await this.save(current, current.client_id, tokens, refreshToken)).access_token as string;
-        } catch (error) {
-          if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
-          const latest = (await this.store.read()) ?? {};
-          if (latest.refresh_token && latest.refresh_token !== refreshToken) {
-            current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
-            continue;
-          }
-          if (latest.refresh_token === refreshToken) { // only forget the token that was refused
-            await this.store.write({ ...latest, refresh_token: null, access_token: null });
-          }
-          throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
+  async token(options: TokenOptions = {}): Promise<string | null> {
+    const saved = await this.store.read();
+    if (!saved || saved.kind !== "device") {
+      throw new OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.");
+    }
+    if (!options.forceRefresh && saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) {
+      return saved.access_token as string;
+    }
+    return singleFlight(this.store.file, () => this.refresh());
+  }
+
+  private async refresh(): Promise<string> {
+    let current: Json = (await this.store.read()) ?? {};
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refreshToken = current.refresh_token;
+      if (!refreshToken) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
+      try {
+        const tokens = await authResponse(await postForm(current.token_endpoint, {
+          grant_type: "refresh_token", refresh_token: refreshToken, client_id: current.client_id, resource: this.resource,
+        }), "Token refresh");
+        return (await this.save(current, current.client_id, tokens, refreshToken)).access_token as string;
+      } catch (error) {
+        if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
+        const latest = (await this.store.read()) ?? {};
+        if (latest.refresh_token && latest.refresh_token !== refreshToken) {
+          current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
+          continue;
         }
+        if (latest.refresh_token === refreshToken) { // only forget the token that was refused
+          await this.store.write({ ...latest, refresh_token: null, access_token: null });
+        }
+        throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
       }
-      throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
-    }));
+    }
+    throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
   }
 }
 
@@ -498,7 +438,6 @@ export class AgentCredentialAuth implements AuthProvider {
   readonly store: CredentialStore;
   readonly agentName: string;
   private readonly clock: Clock;
-  private readonly mutex = new Mutex();
   private access: string | null = null; // memory only, per the provider's guidance
   private accessExpiresAt = 0;
 
@@ -543,7 +482,7 @@ export class AgentCredentialAuth implements AuthProvider {
 
   /** Create and save an anonymous registration; reuses an existing one unless `replace`. */
   register(options: { replace?: boolean } = {}): Promise<Json> {
-    return this.mutex.run(() => this.store.locked(async () => {
+    return serialized(this.store.file, async () => {
       if (!options.replace && (await this.store.read())?.kind === "agent") return this.status();
       const meta = await discover(this.resource);
       const agent = meta.agent_auth;
@@ -560,7 +499,7 @@ export class AgentCredentialAuth implements AuthProvider {
       });
       this.access = null;
       return this.status();
-    }));
+    });
   }
 
   /** Start the claim ceremony; returns the non-secret URL the person opens. */
@@ -576,7 +515,7 @@ export class AgentCredentialAuth implements AuthProvider {
 
   /** Finish the claim with the code the person read off the claim page. */
   completeClaim(userCode: string): Promise<Json> {
-    return this.mutex.run(() => this.store.locked(async () => {
+    return serialized(this.store.file, async () => {
       const saved = await this.load();
       const claimToken = saved.registration?.claim?.token;
       if (!claimToken) throw new OppAuthError("not_claimable", "This identity has no claim token.");
@@ -587,7 +526,7 @@ export class AgentCredentialAuth implements AuthProvider {
       await this.store.write({ ...saved, registration: verified, claimed: true });
       this.access = null;
       return this.status();
-    }));
+    });
   }
 
   async status(): Promise<Json> {
@@ -600,7 +539,7 @@ export class AgentCredentialAuth implements AuthProvider {
 
   /** Revoke the whole registration at the provider, then forget it locally. */
   revoke(): Promise<void> {
-    return this.mutex.run(() => this.store.locked(async () => {
+    return serialized(this.store.file, async () => {
       const saved = await this.load();
       const identity = saved.registration?.identity ?? {};
       const refresh = identity.refresh_token?.value;
@@ -613,7 +552,7 @@ export class AgentCredentialAuth implements AuthProvider {
       }
       await this.store.delete();
       this.access = null;
-    }));
+    });
   }
 
   private async refreshAssertion(saved: Json): Promise<Json> {
@@ -639,25 +578,23 @@ export class AgentCredentialAuth implements AuthProvider {
     }), "Agent token exchange");
   }
 
-  token(options: TokenOptions = {}): Promise<string | null> {
-    return this.mutex.run(async () => {
-      if (!options.forceRefresh && this.access && this.accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.access;
-      const credential = await this.store.locked(async () => {
-        let saved = await this.load();
-        const identity = saved.registration.identity;
-        const exp = jwtExpMs(identity.assertion);
-        const expiring = exp > 0 && exp - this.clock.now() < ASSERTION_MARGIN_MS;
-        if (expiring || (options.forceRefresh && identity.refresh_token?.value)) saved = await this.refreshAssertion(saved);
-        try {
-          return await this.exchange(saved);
-        } catch (error) {
-          if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
-          return this.exchange(await this.refreshAssertion(saved));
-        }
-      });
-      this.access = credential.access_token as string;
-      this.accessExpiresAt = this.clock.now() + Number(credential.expires_in || 300) * 1000;
-      return this.access;
+  async token(options: TokenOptions = {}): Promise<string | null> {
+    if (!options.forceRefresh && this.access && this.accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.access;
+    const credential = await singleFlight(this.store.file, async () => {
+      let saved = await this.load();
+      const identity = saved.registration.identity;
+      const exp = jwtExpMs(identity.assertion);
+      const expiring = exp > 0 && exp - this.clock.now() < ASSERTION_MARGIN_MS;
+      if (expiring || (options.forceRefresh && identity.refresh_token?.value)) saved = await this.refreshAssertion(saved);
+      try {
+        return await this.exchange(saved);
+      } catch (error) {
+        if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
+        return this.exchange(await this.refreshAssertion(saved));
+      }
     });
+    this.access = credential.access_token as string;
+    this.accessExpiresAt = this.clock.now() + Number(credential.expires_in || 300) * 1000;
+    return this.access;
   }
 }

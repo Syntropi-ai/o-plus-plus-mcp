@@ -25,13 +25,13 @@ import sys
 import threading
 import time
 import urllib.parse
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional
 
 from . import _http
 from .errors import OppAuthError, OppTransportError
+
 
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
@@ -85,7 +85,8 @@ def discover(resource: str) -> Dict[str, Any]:
     meta = _http.get_json(f"{issuer}/.well-known/oauth-authorization-server")
     if not isinstance(meta, dict) or meta.get("issuer", "").rstrip("/") != issuer:
         raise OppAuthError("discovery_failed", "Authorization-server metadata does not match its issuer.")
-    agent = meta.get("agent_auth") if isinstance(meta.get("agent_auth"), Mapping) else {}
+    agent_meta = meta.get("agent_auth")
+    agent: Mapping[str, Any] = agent_meta if isinstance(agent_meta, Mapping) else {}
     for label, url in [(f, meta.get(f)) for f in _ENDPOINT_FIELDS] + [(f, agent.get(f)) for f in _AGENT_ENDPOINT_FIELDS]:
         if url is not None:
             require_https(str(url), f"The {label.replace('_', ' ')}")
@@ -132,25 +133,16 @@ def default_config_dir() -> Path:
 class CredentialStore:
     """One JSON secret file, written atomically with mode 0600 in a 0700 directory.
 
-    ``locked()`` is the cross-process lock around a token refresh. The protocol is the same in the
-    Python and TypeScript clients (``auth.ts`` ``CredentialStore.locked``), so a Python CLI and a
-    Node client sharing a credential file exclude each other:
-
-    * the lock is the file ``.<name>.json.lock`` holding the owner's random nonce, created with
-      O_CREAT|O_EXCL;
-    * the owner renews its mtime every ``renew`` seconds while it holds the lock, so a slow
-      refresh never looks stale;
-    * a lock whose mtime is older than ``stale`` seconds belongs to a dead process. A contender
-      takes it over atomically: it renames the file to a unique name, then checks that the
-      renamed file still holds the nonce it judged stale. If a live owner's file was moved
-      instead, it is linked back without clobbering, and the contender keeps waiting.
-    * release removes the lock only if it still holds the owner's nonce.
+    ``locked()`` holds a kernel lock (``flock`` on POSIX, ``msvcrt.locking`` on Windows) on
+    ``.<name>.json.lock`` for the length of a token refresh, so concurrent Python processes
+    refresh a rotating token one at a time. The OS releases it when a process exits or dies; a
+    paused holder only makes the others wait. The TypeScript client keeps its own file
+    (``<name>.node.json``) and never touches this one.
     """
 
-    def __init__(self, path: Path, *, stale: float = 30.0, renew: float = 5.0, wait: float = 300.0):
+    def __init__(self, path: Path):
         self.path = Path(path)
         self.lock_path = self.path.with_name(f".{self.path.name}.lock")
-        self._stale, self._renew, self._wait = stale, renew, wait
 
     @classmethod
     def for_resource(cls, resource: str, name: str, config_dir: Optional[Path] = None) -> "CredentialStore":
@@ -187,68 +179,25 @@ class CredentialStore:
     def delete(self) -> None:
         self.path.unlink(missing_ok=True)
 
-    @staticmethod
-    def _read_text(path: Path) -> Optional[str]:
-        try:
-            return path.read_text(encoding="utf-8")
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-
-    def _take_over_if_stale(self, nonce: str) -> None:
-        owner = self._read_text(self.lock_path)
-        try:
-            mtime = self.lock_path.stat().st_mtime
-        except FileNotFoundError:
-            return
-        if owner is None or time.time() - mtime <= self._stale:
-            return
-        aside = self.lock_path.with_name(f"{self.lock_path.name}.stale.{nonce}")
-        try:
-            os.rename(self.lock_path, aside)
-        except FileNotFoundError:
-            return  # another contender took it first
-        if self._read_text(aside) != owner:  # we moved a live owner's fresh lock: put it back
-            try:
-                os.link(aside, self.lock_path)
-            except FileExistsError:  # pragma: no cover - a third process created one meanwhile
-                pass
-        aside.unlink(missing_ok=True)
-
     @contextmanager
     def locked(self) -> Iterator[None]:
         self._ensure_dir()
-        nonce = uuid.uuid4().hex
-        deadline = time.monotonic() + self._wait
-        while True:
-            try:
-                fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                self._take_over_if_stale(nonce)
-                if time.monotonic() > deadline:
-                    raise OppAuthError("credentials_locked", f"{self.lock_path} is held by another process.")
-                time.sleep(0.025)
-                continue
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(nonce)
-            break
-        stop = threading.Event()
-
-        def renew() -> None:
-            while not stop.wait(self._renew):
-                if self._read_text(self.lock_path) == nonce:  # never renew someone else's lock
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:  # a kernel lock: the OS releases it when the holder exits or dies
+            if sys.platform == "win32":  # pragma: no cover
+                import msvcrt
+                while True:
                     try:
-                        os.utime(self.lock_path)
-                    except FileNotFoundError:  # pragma: no cover
-                        pass
-        renewer = threading.Thread(target=renew, daemon=True)
-        renewer.start()
-        try:
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:  # LK_LOCK gives up after ~10 s; keep waiting like flock
+                        continue
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            stop.set()
-            renewer.join()
-            if self._read_text(self.lock_path) == nonce:
-                self.lock_path.unlink(missing_ok=True)
+            os.close(fd)  # closing the descriptor releases the lock
 
 
 # ---------------------------------------------------------------- providers

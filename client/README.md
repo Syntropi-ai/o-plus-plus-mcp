@@ -55,7 +55,11 @@ TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)
 `new AgentCredentialAuth(url, { agentName })`, `login()`.
 
 - **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, `%APPDATA%\opp`). QA and Production never share a token. Agent access tokens are kept only in memory. Nothing is printed except the sign-in URL and code.
-- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again. Concurrent processes take turns under a file lock.
+- **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
+- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again. A refresh token is cleared only if the file still holds the one that was refused.
+- **Concurrent use:**
+  - **Python:** processes sharing a credential refresh one at a time under a kernel file lock (`flock`). The OS releases it if a process dies.
+  - **Node:** has no kernel file lock. Within one process, a refresh is shared by all callers. Across processes there is no lock, so **use one Node process per credential name, and give concurrent Node processes distinct names** (`name` / `agentName`). If a refresh is refused because another process rotated the token, the client re-reads the file and retries once.
 - **Retries:** backoff with jitter, sending identical arguments, so a write keeps its `idempotency_key`. Only these are retried:
   - tool errors the server marks `retryable`;
   - HTTP 429, honouring `Retry-After`;

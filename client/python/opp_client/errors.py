@@ -15,7 +15,7 @@ Messages never contain tokens, assertions or other secrets.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 
 class OppError(Exception):
@@ -59,11 +59,17 @@ _JSONRPC_CODES = {
 }
 
 
+def text_or(value: Any, default: str) -> str:
+    """``value`` if it is a non-empty string, else ``default``."""
+    return value if isinstance(value, str) and value else default
+
+
 def tool_error_from_payload(payload: Mapping[str, Any]) -> OppToolError:
     """Build the error from the server's bounded ``{"error": {...}}`` tool-error projection."""
-    error = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
-    code = error.get("code") if isinstance(error.get("code"), str) else "tool_error"
-    message = error.get("message") if isinstance(error.get("message"), str) else "The tool call failed."
+    nested = payload.get("error")
+    error: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
+    code = text_or(error.get("code"), "tool_error")
+    message = text_or(error.get("message"), "The tool call failed.")
     retry_after = error.get("retry_after_seconds")
     retry_after = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else None
     details = {k: v for k, v in error.items() if k not in ("code", "message")}
@@ -75,8 +81,8 @@ def tool_error_from_jsonrpc(error: Mapping[str, Any]) -> OppToolError:
     """Build the error from a JSON-RPC ``error`` member (protocol-level refusal)."""
     raw = error.get("code")
     code = _JSONRPC_CODES.get(raw, f"jsonrpc_{raw}") if isinstance(raw, int) else str(raw or "jsonrpc_error")
-    message = error.get("message") if isinstance(error.get("message"), str) else "The request failed."
-    details: dict = {"jsonrpc_code": raw}  # the raw code, so a proxy can forward the error unchanged
+    message = text_or(error.get("message"), "The request failed.")
+    details: Dict[str, Any] = {"jsonrpc_code": raw}  # the raw code, so a proxy can forward the error unchanged
     if error.get("data") is not None:
         details["data"] = error["data"]
     return OppToolError(code, message, retryable=False, details=details)

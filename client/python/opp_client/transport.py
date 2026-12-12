@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 
 from . import _http
 from .auth import AuthProvider, require_https
-from .errors import (OppAuthError, OppError, OppToolError, OppTransportError, tool_error_from_jsonrpc,
+from .errors import (OppAuthError, OppError, OppToolError, OppTransportError, text_or, tool_error_from_jsonrpc,
                      tool_error_from_payload)
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -289,8 +289,9 @@ class Transport:
             error = body.get("error") if isinstance(body, dict) else None
             if isinstance(error, dict) and isinstance(error.get("code"), int):
                 raise tool_error_from_jsonrpc(error)
-            code = error.get("code") if isinstance(error, dict) and isinstance(error.get("code"), str) else f"http_{resp.status}"
-            message = error.get("message") if isinstance(error, dict) and error.get("message") else f"O++ returned HTTP {resp.status}."
+            fields: Mapping[str, Any] = error if isinstance(error, dict) else {}
+            code = text_or(fields.get("code"), f"http_{resp.status}")
+            message = text_or(fields.get("message"), f"O++ returned HTTP {resp.status}.")
             raise OppTransportError(code, message, status=resp.status)
         if request_id is None:
             return {}
@@ -335,7 +336,7 @@ class Transport:
         message = (error.get("message") if isinstance(error, dict) and error.get("message") else None) \
             or challenge.get("error_description") \
             or ("Sign-in required or expired." if resp.status == 401 else "This identity lacks the grant for that tool.")
-        details = {"status": resp.status}
+        details: Dict[str, Any] = {"status": resp.status}
         if challenge.get("resource_metadata"):
             details["resource_metadata"] = challenge["resource_metadata"]
         return OppAuthError(code, message, details=details)
