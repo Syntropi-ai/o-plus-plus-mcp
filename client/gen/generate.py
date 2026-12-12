@@ -203,15 +203,14 @@ def _reject_nullable_inputs(tool: str, args: Node) -> None:
 
 
 def _paging(input_schema: dict[str, Any], result: Node) -> tuple[str | None, Node | None]:
-    """A tool is cursor-paged when it takes `cursor`, returns `next_cursor`
-    and one array of items: its only array, or its only required array when
-    optional side lists (space_list_members' org_contacts) share the page."""
+    """A tool gets an iterator when it takes `cursor`, returns `next_cursor`,
+    and has exactly one required array output, which is what it iterates.
+    Optional arrays (knowledge_get's versions, only with include_history;
+    space_list_members' org_contacts) are side lists, not the page."""
     if "cursor" not in (input_schema.get("properties") or {}) or result.kind != "object":
         return None, None
     names = {f.name for f in result.fields}
-    arrays = [f for f in result.fields if f.type.kind == "array"]
-    if len(arrays) > 1:
-        arrays = [f for f in arrays if f.required]
+    arrays = [f for f in result.fields if f.type.kind == "array" and f.required]
     if "next_cursor" not in names or len(arrays) != 1:
         return None, None
     return arrays[0].name, arrays[0].type.item

@@ -10,7 +10,7 @@ interface SnapshotTool {
   name: string;
   annotations?: { readOnlyHint?: boolean };
   inputSchema: { required?: string[]; properties?: Record<string, unknown> };
-  outputSchema?: { properties?: Record<string, unknown> };
+  outputSchema?: { properties?: Record<string, unknown>; required?: string[] };
 }
 
 const snapshot = JSON.parse(
@@ -47,11 +47,17 @@ test("every tool in the snapshot has a method", () => {
   }
 });
 
-test("cursor-paged tools get an async iterator", () => {
-  const paged = snapshot.tools.filter(t => t.inputSchema.properties?.cursor && t.outputSchema?.properties?.next_cursor);
-  assert.ok(paged.length > 10);
-  for (const tool of paged) {
-    assert.equal(typeof (OppTools.prototype as unknown as Dynamic)[`iter${pascal(tool.name)}`], "function", tool.name);
+test("iterators exist exactly for cursor pages with one required array", () => {
+  const paged = (t: SnapshotTool) => {
+    const output = t.outputSchema ?? {};
+    const arrays = Object.entries(output.properties ?? {}).filter(([name, prop]) =>
+      (prop as { type?: unknown }).type === "array" && (output.required ?? []).includes(name));
+    return Boolean(t.inputSchema.properties?.cursor && output.properties?.next_cursor) && arrays.length === 1;
+  };
+  assert.ok(snapshot.tools.filter(paged).length > 10);
+  for (const tool of snapshot.tools) {
+    const method = (OppTools.prototype as unknown as Dynamic)[`iter${pascal(tool.name)}`];
+    assert.equal(typeof method === "function", paged(tool), tool.name);
   }
 });
 

@@ -71,13 +71,16 @@ class EveryToolHasAMethod(unittest.TestCase):
                     # Writes leave retry to the transport (it retries one only with an idempotency_key).
                     self.assertEqual(transport.idempotent, [True if read_only else None])
 
-    def test_cursor_paged_tools_get_an_iterator(self) -> None:
-        paged = [tool["name"] for tool in SNAPSHOT
-                 if "cursor" in tool["inputSchema"].get("properties", {})
-                 and "next_cursor" in tool["outputSchema"].get("properties", {})]
-        self.assertGreater(len(paged), 10)
-        for name in paged:
-            self.assertTrue(callable(getattr(OppTools, f"iter_{name}", None)), name)
+    def test_iterators_exist_exactly_for_one_required_array_pages(self) -> None:
+        def paged(tool: dict[str, Any]) -> bool:
+            output = tool["outputSchema"]
+            arrays = [name for name, prop in output.get("properties", {}).items()
+                      if prop.get("type") == "array" and name in output.get("required", [])]
+            return ("cursor" in tool["inputSchema"].get("properties", {})
+                    and "next_cursor" in output.get("properties", {}) and len(arrays) == 1)
+        self.assertGreater(sum(map(paged, SNAPSHOT)), 10)
+        for tool in SNAPSHOT:
+            self.assertEqual(callable(getattr(OppTools, f"iter_{tool['name']}", None)), paged(tool), tool["name"])
 
 
 class InputValidation(unittest.TestCase):

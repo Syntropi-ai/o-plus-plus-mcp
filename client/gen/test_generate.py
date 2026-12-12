@@ -45,7 +45,7 @@ class GeneratedFilesAreCurrent(unittest.TestCase):
 
 class SchemaMapping(unittest.TestCase):
     def setUp(self) -> None:
-        output = {"type": "object", "additionalProperties": False, "required": ["entry", "counts"], "properties": {
+        output = {"type": "object", "additionalProperties": False, "required": ["entry", "counts", "items"], "properties": {
             "entry": {"type": "object", "additionalProperties": False, "required": ["id"],
                       "properties": {"id": {"type": "string"}, "note": {"type": ["string", "null"]}}},
             "counts": {"type": "object", "additionalProperties": {"type": "integer"}},
@@ -87,7 +87,8 @@ class SchemaMapping(unittest.TestCase):
         self.assertIn('{ itemsField: "items", idempotent: undefined }', ts)
         read_only = generate.build_tools(
             [{**tool("demo_list", {"type": "object", "properties": {"cursor": {"type": "string"}}},
-                     {"type": "object", "properties": {"items": {"type": "array"}, "next_cursor": {"type": "string"}}}),
+                     {"type": "object", "required": ["items"],
+                      "properties": {"items": {"type": "array"}, "next_cursor": {"type": "string"}}}),
               "annotations": {"readOnlyHint": True}}], generate.Catalog())
         self.assertIn('items_field="items", idempotent=True', generate.emit_py_tools(read_only, "x"))
         self.assertIn('{ itemsField: "items", idempotent: true }', generate.emit_ts_tools(read_only, "x"))
@@ -98,6 +99,14 @@ class SchemaMapping(unittest.TestCase):
         built = generate.build_tools([upsert], generate.Catalog())
         self.assertIn('self._call("set_thing", arguments, True)', generate.emit_py_tools(built, "x"))
         self.assertIn('this.call("set_thing", args, { idempotent: true })', generate.emit_ts_tools(built, "x"))
+
+    def test_optional_array_gets_no_iterator_as_in_knowledge_get(self) -> None:
+        # knowledge_get returns versions only with include_history; it is not a page.
+        snapshot = {t["name"]: t for t in generate.load_snapshot(generate.SNAPSHOT)}
+        built = generate.build_tools([snapshot["knowledge_get"]], generate.Catalog())
+        self.assertIsNone(built[0].items_field)
+        self.assertNotIn("def iter_knowledge_get(", generate.emit_py_tools(built, "x"))
+        self.assertNotIn("iterKnowledgeGet(", generate.emit_ts_tools(built, "x"))
 
     def test_paged_items_are_the_only_required_array(self) -> None:
         output = {"type": "object", "required": ["members", "next_cursor"], "properties": {

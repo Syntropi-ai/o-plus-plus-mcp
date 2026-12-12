@@ -345,11 +345,6 @@ export class OppTools {
     return (await this.call("knowledge_get", args, { idempotent: true })) as unknown as T.KnowledgeGetResult;
   }
 
-  /** Yield every `versions` item from knowledge_get, following next_cursor. */
-  iterKnowledgeGet(args: T.KnowledgeGetArgs = {}): AsyncIterable<T.KnowledgeGetResultVersionsItem> {
-    return this.paginate("knowledge_get", args, { itemsField: "versions", idempotent: true }) as AsyncIterable<T.KnowledgeGetResultVersionsItem>;
-  }
-
   /**
    * Return the review state of a proposal, authorized by its opaque receipt. Only an exact
    * merged commit is reported as published; proposed or reviewed work is never presented

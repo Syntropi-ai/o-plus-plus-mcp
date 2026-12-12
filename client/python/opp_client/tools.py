@@ -571,34 +571,6 @@ class OppTools:
         })
         return cast("m.KnowledgeGetResult", self._call("knowledge_get", arguments, True))
 
-    def iter_knowledge_get(
-        self,
-        *,
-        knowledge_id: str | None = None,
-        path: str | None = None,
-        space_id: str | None = None,
-        include_history: bool | None = None,
-        limit: int | None = None,
-        cursor: str | None = None,
-        revision: str | None = None,
-        scope: Literal["private", "community"] | None = None,
-    ) -> Iterator[m.KnowledgeGetResultVersionsItem]:
-        """Yield every `versions` item from knowledge_get, following next_cursor."""
-        arguments = _arguments({
-            "knowledge_id": knowledge_id,
-            "path": path,
-            "space_id": space_id,
-            "include_history": include_history,
-            "limit": limit,
-            "cursor": cursor,
-            "revision": revision,
-            "scope": scope,
-        })
-        validate_input("knowledge_get", INPUT_SCHEMAS["knowledge_get"], arguments)
-        return self._transport.paginate(
-            "knowledge_get", arguments, items_field="versions", idempotent=True
-        )
-
     def knowledge_get_proposal(self, *, receipt: str) -> m.KnowledgeGetProposalResult:
         """Return the review state of a proposal, authorized by its opaque receipt. Only an
         exact merged commit is reported as published; proposed or reviewed work is never
