@@ -300,7 +300,9 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         "class ToolTransport(Protocol):",
         '    """What the generated methods need from a transport."""',
         "",
-        "    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]: ...",
+        "    def call_tool(",
+        "        self, name: str, arguments: dict[str, Any], *, idempotent: bool | None = None",
+        "    ) -> dict[str, Any]: ...",
         "",
         "    def paginate(",
         "        self,",
@@ -308,9 +310,12 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         "        arguments: dict[str, Any],",
         '        cursor_field: str = "cursor",',
         '        next_field: str = "next_cursor",',
+        "        items_field: str | None = None,",
         "        *,",
-        "        items_field: str,",
-        "    ) -> Iterator[Any]: ...",
+        "        idempotent: bool | None = True,",
+        "    ) -> Iterator[Any]:",
+        '        """Yield items_field items page by page; the transport owns the stop rule."""',
+        "        ...",
         "",
         "",
         "def _arguments(values: dict[str, Any]) -> dict[str, Any]:",
@@ -325,9 +330,9 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         "    def __init__(self, transport: ToolTransport) -> None:",
         "        self._transport = transport",
         "",
-        "    def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:",
+        "    def _call(self, name: str, arguments: dict[str, Any], idempotent: bool | None) -> dict[str, Any]:",
         "        validate_input(name, INPUT_SCHEMAS[name], arguments)",
-        "        return self._transport.call_tool(name, arguments)",
+        "        return self._transport.call_tool(name, arguments, idempotent=idempotent)",
     ]
     for tool in tools:
         params = ["self"] + (["*"] + _py_params(tool.args) if tool.args.fields else [])
@@ -337,7 +342,8 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
         out += _py_def(tool.name, params, py_type(tool.result, "m."))
         out += _py_doc(doc, "        ")
         out += arguments
-        out.append(f'        return cast({_py_cast(tool.result)}, self._call("{tool.name}", arguments))')
+        call = f'self._call("{tool.name}", arguments, {_py_idempotent(tool)})'
+        out.append(f"        return cast({_py_cast(tool.result)}, {call})")
         if tool.items_field:
             out.append("")
             out += _py_def(f"iter_{tool.name}", params, f"Iterator[{py_type(tool.item, 'm.')}]")
@@ -345,7 +351,9 @@ def emit_py_tools(tools: list[Tool], digest: str) -> str:
             out += arguments
             out += [
                 f'        validate_input("{tool.name}", INPUT_SCHEMAS["{tool.name}"], arguments)',
-                f'        return self._transport.paginate("{tool.name}", arguments, items_field="{tool.items_field}")',
+                f'        return self._transport.paginate(',
+                f'            "{tool.name}", arguments, items_field="{tool.items_field}", idempotent={_py_idempotent(tool)}',
+                "        )",
             ]
     return "\n".join(out) + "\n"
 
@@ -363,6 +371,17 @@ def _py_arguments(args: Node) -> list[str]:
     if len(line) <= 100:
         return [line]
     return ["        arguments = _arguments({"] + [f"            {pair}," for pair in pairs] + ["        })"]
+
+
+def _py_idempotent(tool: Tool) -> str:
+    """Read-only tools may be retried after a 5xx or network failure. Other
+    tools pass None so the transport decides (it retries a write only when the
+    arguments carry an idempotency_key); False would rule that out."""
+    return "True" if tool.read_only else "None"
+
+
+def _ts_call_options(tool: Tool) -> str:
+    return "{ idempotent: true }" if tool.read_only else "{}"
 
 
 def _py_cast(node: Node) -> str:
@@ -439,7 +458,18 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
         "",
         "/** What the generated methods need from a transport. */",
         "export interface ToolTransport {",
-        "  callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;",
+        "  /** idempotent: true allows a retry after a 5xx or network failure; omitted, the transport decides. */",
+        "  callTool(",
+        "    name: string,",
+        "    args: Record<string, unknown>,",
+        "    options?: { idempotent?: boolean },",
+        "  ): Promise<Record<string, unknown>>;",
+        "  /** Yield itemsField items page by page; the transport owns the stop rule. */",
+        "  paginate(",
+        "    name: string,",
+        "    args: Record<string, unknown>,",
+        "    options: { itemsField: string; idempotent?: boolean },",
+        "  ): AsyncIterable<unknown>;",
         "}",
         "",
         "/**",
@@ -449,29 +479,16 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
         "export class OppTools {",
         "  constructor(private readonly transport: ToolTransport) {}",
         "",
-        "  private async call(name: ToolName, args: object): Promise<Record<string, unknown>> {",
+        "  private async call(name: ToolName, args: object, options: { idempotent?: boolean }): Promise<Record<string, unknown>> {",
         "    const values = args as Record<string, unknown>;",
         "    validateInput(name, inputSchemas[name], values);",
-        "    return this.transport.callTool(name, values);",
+        "    return this.transport.callTool(name, values, options);",
         "  }",
         "",
-        "  /**",
-        "   * Stops when next_cursor is empty, has_more is false, or the cursor stops",
-        "   * moving (some O++ reads keep next_cursor set on the last page). Matches",
-        "   * the Python transport's paginate.",
-        "   */",
-        "  private async *paginate(name: ToolName, args: object, itemsField: string): AsyncGenerator<unknown> {",
-        "    let values = { ...(args as Record<string, unknown>) };",
-        "    const seen = new Set<unknown>(values.cursor ? [values.cursor] : []);",
-        "    for (;;) {",
-        "      const page = await this.call(name, values);",
-        "      const items = page[itemsField];",
-        "      if (Array.isArray(items)) yield* items;",
-        "      const next = page.next_cursor;",
-        '      if (typeof next !== "string" || next === "" || page.has_more === false || seen.has(next)) return;',
-        "      seen.add(next);",
-        "      values = { ...values, cursor: next };",
-        "    }",
+        "  private paginate(name: ToolName, args: object, options: { itemsField: string; idempotent?: boolean }): AsyncIterable<unknown> {",
+        "    const values = args as Record<string, unknown>;",
+        "    validateInput(name, inputSchemas[name], values);",
+        "    return this.transport.paginate(name, values, options);",
         "  }",
     ]
     for tool in tools:
@@ -486,7 +503,7 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
         out += _ts_doc(doc, "  ")
         out += [
             f"  async {method}({param}): Promise<{result}> {{",
-            f'    return (await this.call("{tool.name}", args)) as unknown as {result};',
+            f'    return (await this.call("{tool.name}", args, {_ts_call_options(tool)})) as unknown as {result};',
             "  }",
         ]
         if tool.items_field:
@@ -494,8 +511,9 @@ def emit_ts_tools(tools: list[Tool], digest: str) -> str:
             out += [
                 "",
                 f"  /** Yield every `{tool.items_field}` item from {tool.name}, following next_cursor. */",
-                f"  iter{_pascal(tool.name)}({param}): AsyncGenerator<{item}> {{",
-                f'    return this.paginate("{tool.name}", args, "{tool.items_field}") as AsyncGenerator<{item}>;',
+                f"  iter{_pascal(tool.name)}({param}): AsyncIterable<{item}> {{",
+                f'    return this.paginate("{tool.name}", args, {{ itemsField: "{tool.items_field}"'
+                f'{", idempotent: true" if tool.read_only else ""} }}) as AsyncIterable<{item}>;',
                 "  }",
             ]
     out.append("}")

@@ -85,7 +85,9 @@ TOOL_NAMES: tuple[str, ...] = (
 class ToolTransport(Protocol):
     """What the generated methods need from a transport."""
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]: ...
+    def call_tool(
+        self, name: str, arguments: dict[str, Any], *, idempotent: bool | None = None
+    ) -> dict[str, Any]: ...
 
     def paginate(
         self,
@@ -93,9 +95,12 @@ class ToolTransport(Protocol):
         arguments: dict[str, Any],
         cursor_field: str = "cursor",
         next_field: str = "next_cursor",
+        items_field: str | None = None,
         *,
-        items_field: str,
-    ) -> Iterator[Any]: ...
+        idempotent: bool | None = True,
+    ) -> Iterator[Any]:
+        """Yield items_field items page by page; the transport owns the stop rule."""
+        ...
 
 
 def _arguments(values: dict[str, Any]) -> dict[str, Any]:
@@ -110,9 +115,9 @@ class OppTools:
     def __init__(self, transport: ToolTransport) -> None:
         self._transport = transport
 
-    def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _call(self, name: str, arguments: dict[str, Any], idempotent: bool | None) -> dict[str, Any]:
         validate_input(name, INPUT_SCHEMAS[name], arguments)
-        return self._transport.call_tool(name, arguments)
+        return self._transport.call_tool(name, arguments, idempotent=idempotent)
 
     def account_get_usage(
         self,
@@ -158,7 +163,7 @@ class OppTools:
             "rows_cursor": rows_cursor,
             "study_id": study_id,
         })
-        return cast("m.AccountGetUsageResult", self._call("account_get_usage", arguments))
+        return cast("m.AccountGetUsageResult", self._call("account_get_usage", arguments, True))
 
     def account_get_wallet(
         self,
@@ -172,7 +177,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"view": view})
-        return cast("m.AccountGetWalletResult", self._call("account_get_wallet", arguments))
+        return cast("m.AccountGetWalletResult", self._call("account_get_wallet", arguments, True))
 
     def agent_configure(
         self,
@@ -213,7 +218,7 @@ class OppTools:
             "expires_at": expires_at,
             "quiet_review_interval_seconds": quiet_review_interval_seconds,
         })
-        return cast("m.AgentConfigureResult", self._call("agent_configure", arguments))
+        return cast("m.AgentConfigureResult", self._call("agent_configure", arguments, None))
 
     def agent_delete(self, *, setup_id: str) -> m.AgentDeleteResult:
         """Remove one saved agent setup, fence its hosted continuation and request ordinary
@@ -222,7 +227,7 @@ class OppTools:
         remain, so call again to finish; that call returns deleted: false. Person only.
         """
         arguments = _arguments({"setup_id": setup_id})
-        return cast("m.AgentDeleteResult", self._call("agent_delete", arguments))
+        return cast("m.AgentDeleteResult", self._call("agent_delete", arguments, None))
 
     def agent_grant_list(
         self,
@@ -237,7 +242,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"limit": limit, "cursor": cursor})
-        return cast("m.AgentGrantListResult", self._call("agent_grant_list", arguments))
+        return cast("m.AgentGrantListResult", self._call("agent_grant_list", arguments, True))
 
     def iter_agent_grant_list(
         self,
@@ -248,7 +253,9 @@ class OppTools:
         """Yield every `delegations` item from agent_grant_list, following next_cursor."""
         arguments = _arguments({"limit": limit, "cursor": cursor})
         validate_input("agent_grant_list", INPUT_SCHEMAS["agent_grant_list"], arguments)
-        return self._transport.paginate("agent_grant_list", arguments, items_field="delegations")
+        return self._transport.paginate(
+            "agent_grant_list", arguments, items_field="delegations", idempotent=True
+        )
 
     def agent_grant_revoke(self, *, registration_id: str) -> m.AgentGrantRevokeResult:
         """As the verified human account owner, withdraw one linked agent's spending grant.
@@ -257,7 +264,7 @@ class OppTools:
         only.
         """
         arguments = _arguments({"registration_id": registration_id})
-        return cast("m.AgentGrantRevokeResult", self._call("agent_grant_revoke", arguments))
+        return cast("m.AgentGrantRevokeResult", self._call("agent_grant_revoke", arguments, None))
 
     def agent_grant_set(
         self,
@@ -276,7 +283,7 @@ class OppTools:
             "per_task_max_credits": per_task_max_credits,
             "monthly_commitment_max_credits": monthly_commitment_max_credits,
         })
-        return cast("m.AgentGrantSetResult", self._call("agent_grant_set", arguments))
+        return cast("m.AgentGrantSetResult", self._call("agent_grant_set", arguments, None))
 
     def agent_list(self) -> m.AgentListResult:
         """List Curator, Support, Research and Orchestrator, what each is for, and their
@@ -289,7 +296,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({})
-        return cast("m.AgentListResult", self._call("agent_list", arguments))
+        return cast("m.AgentListResult", self._call("agent_list", arguments, True))
 
     def agent_set_follow(
         self,
@@ -315,7 +322,7 @@ class OppTools:
             "space_id": space_id,
             "target": target,
         })
-        return cast("m.AgentSetFollowResult", self._call("agent_set_follow", arguments))
+        return cast("m.AgentSetFollowResult", self._call("agent_set_follow", arguments, None))
 
     def conversation_get(
         self,
@@ -335,7 +342,7 @@ class OppTools:
             "limit": limit,
             "conversation_id": conversation_id,
         })
-        return cast("m.ConversationGetResult", self._call("conversation_get", arguments))
+        return cast("m.ConversationGetResult", self._call("conversation_get", arguments, True))
 
     def iter_conversation_get(
         self,
@@ -351,7 +358,9 @@ class OppTools:
             "conversation_id": conversation_id,
         })
         validate_input("conversation_get", INPUT_SCHEMAS["conversation_get"], arguments)
-        return self._transport.paginate("conversation_get", arguments, items_field="messages")
+        return self._transport.paginate(
+            "conversation_get", arguments, items_field="messages", idempotent=True
+        )
 
     def conversation_list(
         self,
@@ -367,7 +376,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"cursor": cursor, "limit": limit, "regex": regex})
-        return cast("m.ConversationListResult", self._call("conversation_list", arguments))
+        return cast("m.ConversationListResult", self._call("conversation_list", arguments, True))
 
     def iter_conversation_list(
         self,
@@ -379,7 +388,9 @@ class OppTools:
         """Yield every `conversations` item from conversation_list, following next_cursor."""
         arguments = _arguments({"cursor": cursor, "limit": limit, "regex": regex})
         validate_input("conversation_list", INPUT_SCHEMAS["conversation_list"], arguments)
-        return self._transport.paginate("conversation_list", arguments, items_field="conversations")
+        return self._transport.paginate(
+            "conversation_list", arguments, items_field="conversations", idempotent=True
+        )
 
     def dm_list(self, *, limit: int | None = None, cursor: str | None = None) -> m.DmListResult:
         """Page your private conversations in stable ID order with derived unread counts.
@@ -391,7 +402,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"limit": limit, "cursor": cursor})
-        return cast("m.DmListResult", self._call("dm_list", arguments))
+        return cast("m.DmListResult", self._call("dm_list", arguments, True))
 
     def iter_dm_list(
         self,
@@ -402,7 +413,9 @@ class OppTools:
         """Yield every `conversations` item from dm_list, following next_cursor."""
         arguments = _arguments({"limit": limit, "cursor": cursor})
         validate_input("dm_list", INPUT_SCHEMAS["dm_list"], arguments)
-        return self._transport.paginate("dm_list", arguments, items_field="conversations")
+        return self._transport.paginate(
+            "dm_list", arguments, items_field="conversations", idempotent=True
+        )
 
     def dm_mark_seen(self, *, conversation_id: str, observed_peer_count: int) -> m.DmMarkSeenResult:
         """Advance your private conversation's seen watermark to a peer-message count you
@@ -412,7 +425,7 @@ class OppTools:
             "conversation_id": conversation_id,
             "observed_peer_count": observed_peer_count,
         })
-        return cast("m.DmMarkSeenResult", self._call("dm_mark_seen", arguments))
+        return cast("m.DmMarkSeenResult", self._call("dm_mark_seen", arguments, None))
 
     def dm_read(
         self,
@@ -432,7 +445,7 @@ class OppTools:
             "limit": limit,
             "cursor": cursor,
         })
-        return cast("m.DmReadResult", self._call("dm_read", arguments))
+        return cast("m.DmReadResult", self._call("dm_read", arguments, True))
 
     def iter_dm_read(
         self,
@@ -448,7 +461,9 @@ class OppTools:
             "cursor": cursor,
         })
         validate_input("dm_read", INPUT_SCHEMAS["dm_read"], arguments)
-        return self._transport.paginate("dm_read", arguments, items_field="messages")
+        return self._transport.paginate(
+            "dm_read", arguments, items_field="messages", idempotent=True
+        )
 
     def dm_send(
         self,
@@ -469,7 +484,7 @@ class OppTools:
             "body": body,
             "idempotency_key": idempotency_key,
         })
-        return cast("m.DmSendResult", self._call("dm_send", arguments))
+        return cast("m.DmSendResult", self._call("dm_send", arguments, None))
 
     def knowledge_create(
         self,
@@ -497,7 +512,7 @@ class OppTools:
             "provenance": provenance,
             "space_id": space_id,
         })
-        return cast("m.KnowledgeCreateResult", self._call("knowledge_create", arguments))
+        return cast("m.KnowledgeCreateResult", self._call("knowledge_create", arguments, None))
 
     def knowledge_delete(
         self,
@@ -517,7 +532,7 @@ class OppTools:
             "expected_version_id": expected_version_id,
             "space_id": space_id,
         })
-        return cast("m.KnowledgeDeleteResult", self._call("knowledge_delete", arguments))
+        return cast("m.KnowledgeDeleteResult", self._call("knowledge_delete", arguments, None))
 
     def knowledge_get(
         self,
@@ -554,7 +569,7 @@ class OppTools:
             "revision": revision,
             "scope": scope,
         })
-        return cast("m.KnowledgeGetResult", self._call("knowledge_get", arguments))
+        return cast("m.KnowledgeGetResult", self._call("knowledge_get", arguments, True))
 
     def iter_knowledge_get(
         self,
@@ -580,7 +595,9 @@ class OppTools:
             "scope": scope,
         })
         validate_input("knowledge_get", INPUT_SCHEMAS["knowledge_get"], arguments)
-        return self._transport.paginate("knowledge_get", arguments, items_field="versions")
+        return self._transport.paginate(
+            "knowledge_get", arguments, items_field="versions", idempotent=True
+        )
 
     def knowledge_get_proposal(self, *, receipt: str) -> m.KnowledgeGetProposalResult:
         """Return the review state of a proposal, authorized by its opaque receipt. Only an
@@ -591,7 +608,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"receipt": receipt})
-        return cast("m.KnowledgeGetProposalResult", self._call("knowledge_get_proposal", arguments))
+        return cast("m.KnowledgeGetProposalResult", self._call("knowledge_get_proposal", arguments, True))
 
     def knowledge_list(
         self,
@@ -630,7 +647,7 @@ class OppTools:
             "include_history": include_history,
             "regex": regex,
         })
-        return cast("m.KnowledgeListResult", self._call("knowledge_list", arguments))
+        return cast("m.KnowledgeListResult", self._call("knowledge_list", arguments, True))
 
     def iter_knowledge_list(
         self,
@@ -658,7 +675,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("knowledge_list", INPUT_SCHEMAS["knowledge_list"], arguments)
-        return self._transport.paginate("knowledge_list", arguments, items_field="entries")
+        return self._transport.paginate(
+            "knowledge_list", arguments, items_field="entries", idempotent=True
+        )
 
     def knowledge_propose(
         self,
@@ -721,7 +740,7 @@ class OppTools:
             "idempotency_key": idempotency_key,
             "public": public,
         })
-        return cast("m.KnowledgeProposeResult", self._call("knowledge_propose", arguments))
+        return cast("m.KnowledgeProposeResult", self._call("knowledge_propose", arguments, None))
 
     def knowledge_search(
         self,
@@ -775,7 +794,7 @@ class OppTools:
             "status": status,
             "regex": regex,
         })
-        return cast("m.KnowledgeSearchResult", self._call("knowledge_search", arguments))
+        return cast("m.KnowledgeSearchResult", self._call("knowledge_search", arguments, True))
 
     def iter_knowledge_search(
         self,
@@ -809,7 +828,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("knowledge_search", INPUT_SCHEMAS["knowledge_search"], arguments)
-        return self._transport.paginate("knowledge_search", arguments, items_field="matches")
+        return self._transport.paginate(
+            "knowledge_search", arguments, items_field="matches", idempotent=True
+        )
 
     def knowledge_update(
         self,
@@ -844,7 +865,7 @@ class OppTools:
             "expected_version_id": expected_version_id,
             "space_id": space_id,
         })
-        return cast("m.KnowledgeUpdateResult", self._call("knowledge_update", arguments))
+        return cast("m.KnowledgeUpdateResult", self._call("knowledge_update", arguments, None))
 
     def product_get_policy(self) -> m.ProductGetPolicyResult:
         """Read the weekly included Credit coverage, private Space usage rates and
@@ -858,7 +879,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({})
-        return cast("m.ProductGetPolicyResult", self._call("product_get_policy", arguments))
+        return cast("m.ProductGetPolicyResult", self._call("product_get_policy", arguments, True))
 
     def product_get_started(self) -> m.ProductGetStartedResult:
         """Return O++'s getting-started guide (Markdown at one exact Community revision)
@@ -870,7 +891,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({})
-        return cast("m.ProductGetStartedResult", self._call("product_get_started", arguments))
+        return cast("m.ProductGetStartedResult", self._call("product_get_started", arguments, True))
 
     def skill_create(
         self,
@@ -896,7 +917,7 @@ class OppTools:
             "source_refs": source_refs,
             "space_id": space_id,
         })
-        return cast("m.SkillCreateResult", self._call("skill_create", arguments))
+        return cast("m.SkillCreateResult", self._call("skill_create", arguments, None))
 
     def skill_get(
         self,
@@ -927,7 +948,7 @@ class OppTools:
             "revision": revision,
             "scope": scope,
         })
-        return cast("m.SkillGetResult", self._call("skill_get", arguments))
+        return cast("m.SkillGetResult", self._call("skill_get", arguments, True))
 
     def skill_list(
         self,
@@ -951,7 +972,7 @@ class OppTools:
             "space_id": space_id,
             "regex": regex,
         })
-        return cast("m.SkillListResult", self._call("skill_list", arguments))
+        return cast("m.SkillListResult", self._call("skill_list", arguments, True))
 
     def iter_skill_list(
         self,
@@ -969,7 +990,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("skill_list", INPUT_SCHEMAS["skill_list"], arguments)
-        return self._transport.paginate("skill_list", arguments, items_field="skills")
+        return self._transport.paginate(
+            "skill_list", arguments, items_field="skills", idempotent=True
+        )
 
     def skill_update(
         self,
@@ -1000,7 +1023,7 @@ class OppTools:
             "knowledge_id": knowledge_id,
             "expected_version_id": expected_version_id,
         })
-        return cast("m.SkillUpdateResult", self._call("skill_update", arguments))
+        return cast("m.SkillUpdateResult", self._call("skill_update", arguments, None))
 
     def space_accept_invitation(
         self,
@@ -1014,7 +1037,7 @@ class OppTools:
         Space. Send exactly one of invitation_id or invite_token.
         """
         arguments = _arguments({"invite_token": invite_token, "invitation_id": invitation_id})
-        return cast("m.SpaceAcceptInvitationResult", self._call("space_accept_invitation", arguments))
+        return cast("m.SpaceAcceptInvitationResult", self._call("space_accept_invitation", arguments, None))
 
     def space_add_member(self, *, space_id: str, email: str) -> m.SpaceAddMemberResult:
         """As the owner of a shared private Space, give another O++ account access using
@@ -1027,7 +1050,7 @@ class OppTools:
         access, and they can leave with space_leave.
         """
         arguments = _arguments({"space_id": space_id, "email": email})
-        return cast("m.SpaceAddMemberResult", self._call("space_add_member", arguments))
+        return cast("m.SpaceAddMemberResult", self._call("space_add_member", arguments, None))
 
     def space_approve_invitation(
         self,
@@ -1044,7 +1067,7 @@ class OppTools:
             "invitation_id": invitation_id,
             "approve": approve,
         })
-        return cast("m.SpaceApproveInvitationResult", self._call("space_approve_invitation", arguments))
+        return cast("m.SpaceApproveInvitationResult", self._call("space_approve_invitation", arguments, None))
 
     def space_create(
         self,
@@ -1069,21 +1092,21 @@ class OppTools:
             "pii_free": pii_free,
             "public": public,
         })
-        return cast("m.SpaceCreateResult", self._call("space_create", arguments))
+        return cast("m.SpaceCreateResult", self._call("space_create", arguments, None))
 
     def space_create_contact_link(self) -> m.SpaceCreateContactLinkResult:
         """Create a token you give a Space owner so they can invite you. It grants no Space
         or direct-message access.
         """
         arguments = _arguments({})
-        return cast("m.SpaceCreateContactLinkResult", self._call("space_create_contact_link", arguments))
+        return cast("m.SpaceCreateContactLinkResult", self._call("space_create_contact_link", arguments, None))
 
     def space_ensure_personal(self) -> m.SpaceEnsurePersonalResult:
         """Return your account's Personal Space, creating it if it doesn't exist yet. Its
         knowledge uses your existing private account scope.
         """
         arguments = _arguments({})
-        return cast("m.SpaceEnsurePersonalResult", self._call("space_ensure_personal", arguments))
+        return cast("m.SpaceEnsurePersonalResult", self._call("space_ensure_personal", arguments, None))
 
     def space_file_copy(
         self,
@@ -1104,7 +1127,7 @@ class OppTools:
             "version": version,
             "idempotency_key": idempotency_key,
         })
-        return cast("m.SpaceFileCopyResult", self._call("space_file_copy", arguments))
+        return cast("m.SpaceFileCopyResult", self._call("space_file_copy", arguments, None))
 
     def space_file_create(
         self,
@@ -1128,7 +1151,7 @@ class OppTools:
             "sha256": sha256,
             "data_base64": data_base64,
         })
-        return cast("m.SpaceFileCreateResult", self._call("space_file_create", arguments))
+        return cast("m.SpaceFileCreateResult", self._call("space_file_create", arguments, None))
 
     def space_file_delete(
         self,
@@ -1148,7 +1171,7 @@ class OppTools:
             "version": version,
             "idempotency_key": idempotency_key,
         })
-        return cast("m.SpaceFileDeleteResult", self._call("space_file_delete", arguments))
+        return cast("m.SpaceFileDeleteResult", self._call("space_file_delete", arguments, None))
 
     def space_file_get(
         self,
@@ -1176,7 +1199,7 @@ class OppTools:
             "offset": offset,
             "length": length,
         })
-        return cast("m.SpaceFileGetResult", self._call("space_file_get", arguments))
+        return cast("m.SpaceFileGetResult", self._call("space_file_get", arguments, True))
 
     def space_file_list(
         self,
@@ -1198,7 +1221,7 @@ class OppTools:
             "limit": limit,
             "regex": regex,
         })
-        return cast("m.SpaceFileListResult", self._call("space_file_list", arguments))
+        return cast("m.SpaceFileListResult", self._call("space_file_list", arguments, True))
 
     def iter_space_file_list(
         self,
@@ -1216,7 +1239,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("space_file_list", INPUT_SCHEMAS["space_file_list"], arguments)
-        return self._transport.paginate("space_file_list", arguments, items_field="files")
+        return self._transport.paginate(
+            "space_file_list", arguments, items_field="files", idempotent=True
+        )
 
     def space_get(self, *, space_id: str) -> m.SpaceGetResult:
         """Read a private Space you belong to, including its owner, your current role and
@@ -1225,7 +1250,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"space_id": space_id})
-        return cast("m.SpaceGetResult", self._call("space_get", arguments))
+        return cast("m.SpaceGetResult", self._call("space_get", arguments, True))
 
     def space_get_actor(
         self,
@@ -1243,7 +1268,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"actor_id": actor_id, "space_id": space_id})
-        return cast("m.SpaceGetActorResult", self._call("space_get_actor", arguments))
+        return cast("m.SpaceGetActorResult", self._call("space_get_actor", arguments, True))
 
     def space_get_request(self, *, request_id: str) -> m.SpaceGetRequestResult:
         """Read the status and reason for your own Community Space or channel request from
@@ -1252,7 +1277,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"request_id": request_id})
-        return cast("m.SpaceGetRequestResult", self._call("space_get_request", arguments))
+        return cast("m.SpaceGetRequestResult", self._call("space_get_request", arguments, True))
 
     def space_invite_member(
         self,
@@ -1276,7 +1301,7 @@ class OppTools:
             "contact_token": contact_token,
             "idempotency_key": idempotency_key,
         })
-        return cast("m.SpaceInviteMemberResult", self._call("space_invite_member", arguments))
+        return cast("m.SpaceInviteMemberResult", self._call("space_invite_member", arguments, None))
 
     def space_launch_agent(
         self,
@@ -1339,7 +1364,7 @@ class OppTools:
             "study_id": study_id,
             "agent": agent,
         })
-        return cast("m.SpaceLaunchAgentResult", self._call("space_launch_agent", arguments))
+        return cast("m.SpaceLaunchAgentResult", self._call("space_launch_agent", arguments, None))
 
     def space_leave(self, *, space_id: str) -> m.SpaceLeaveResult:
         """Leave a private Space, immediately ending its access for you and your linked
@@ -1347,7 +1372,7 @@ class OppTools:
         contact support to close their Space.
         """
         arguments = _arguments({"space_id": space_id})
-        return cast("m.SpaceLeaveResult", self._call("space_leave", arguments))
+        return cast("m.SpaceLeaveResult", self._call("space_leave", arguments, None))
 
     def space_list(
         self,
@@ -1369,7 +1394,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"scope": scope, "limit": limit, "cursor": cursor, "regex": regex})
-        return cast("m.SpaceListResult", self._call("space_list", arguments))
+        return cast("m.SpaceListResult", self._call("space_list", arguments, True))
 
     def iter_space_list(
         self,
@@ -1382,7 +1407,9 @@ class OppTools:
         """Yield every `spaces` item from space_list, following next_cursor."""
         arguments = _arguments({"scope": scope, "limit": limit, "cursor": cursor, "regex": regex})
         validate_input("space_list", INPUT_SCHEMAS["space_list"], arguments)
-        return self._transport.paginate("space_list", arguments, items_field="spaces")
+        return self._transport.paginate(
+            "space_list", arguments, items_field="spaces", idempotent=True
+        )
 
     def space_list_actors(
         self,
@@ -1399,7 +1426,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"limit": limit, "cursor": cursor, "space_id": space_id})
-        return cast("m.SpaceListActorsResult", self._call("space_list_actors", arguments))
+        return cast("m.SpaceListActorsResult", self._call("space_list_actors", arguments, True))
 
     def iter_space_list_actors(
         self,
@@ -1411,7 +1438,9 @@ class OppTools:
         """Yield every `actors` item from space_list_actors, following next_cursor."""
         arguments = _arguments({"limit": limit, "cursor": cursor, "space_id": space_id})
         validate_input("space_list_actors", INPUT_SCHEMAS["space_list_actors"], arguments)
-        return self._transport.paginate("space_list_actors", arguments, items_field="actors")
+        return self._transport.paginate(
+            "space_list_actors", arguments, items_field="actors", idempotent=True
+        )
 
     def space_list_channels(
         self,
@@ -1433,7 +1462,7 @@ class OppTools:
             "cursor": cursor,
             "regex": regex,
         })
-        return cast("m.SpaceListChannelsResult", self._call("space_list_channels", arguments))
+        return cast("m.SpaceListChannelsResult", self._call("space_list_channels", arguments, True))
 
     def iter_space_list_channels(
         self,
@@ -1451,7 +1480,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("space_list_channels", INPUT_SCHEMAS["space_list_channels"], arguments)
-        return self._transport.paginate("space_list_channels", arguments, items_field="channels")
+        return self._transport.paginate(
+            "space_list_channels", arguments, items_field="channels", idempotent=True
+        )
 
     def space_list_follows(
         self,
@@ -1478,7 +1509,7 @@ class OppTools:
             "cursor": cursor,
             "view": view,
         })
-        return cast("m.SpaceListFollowsResult", self._call("space_list_follows", arguments))
+        return cast("m.SpaceListFollowsResult", self._call("space_list_follows", arguments, True))
 
     def iter_space_list_follows(
         self,
@@ -1496,7 +1527,9 @@ class OppTools:
             "view": view,
         })
         validate_input("space_list_follows", INPUT_SCHEMAS["space_list_follows"], arguments)
-        return self._transport.paginate("space_list_follows", arguments, items_field="follows")
+        return self._transport.paginate(
+            "space_list_follows", arguments, items_field="follows", idempotent=True
+        )
 
     def space_list_invitations(
         self,
@@ -1519,7 +1552,7 @@ class OppTools:
             "cursor": cursor,
             "regex": regex,
         })
-        return cast("m.SpaceListInvitationsResult", self._call("space_list_invitations", arguments))
+        return cast("m.SpaceListInvitationsResult", self._call("space_list_invitations", arguments, True))
 
     def iter_space_list_invitations(
         self,
@@ -1537,7 +1570,9 @@ class OppTools:
             "regex": regex,
         })
         validate_input("space_list_invitations", INPUT_SCHEMAS["space_list_invitations"], arguments)
-        return self._transport.paginate("space_list_invitations", arguments, items_field="invitations")
+        return self._transport.paginate(
+            "space_list_invitations", arguments, items_field="invitations", idempotent=True
+        )
 
     def space_list_members(
         self,
@@ -1557,7 +1592,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"space_id": space_id, "limit": limit, "cursor": cursor})
-        return cast("m.SpaceListMembersResult", self._call("space_list_members", arguments))
+        return cast("m.SpaceListMembersResult", self._call("space_list_members", arguments, True))
 
     def iter_space_list_members(
         self,
@@ -1569,7 +1604,9 @@ class OppTools:
         """Yield every `members` item from space_list_members, following next_cursor."""
         arguments = _arguments({"space_id": space_id, "limit": limit, "cursor": cursor})
         validate_input("space_list_members", INPUT_SCHEMAS["space_list_members"], arguments)
-        return self._transport.paginate("space_list_members", arguments, items_field="members")
+        return self._transport.paginate(
+            "space_list_members", arguments, items_field="members", idempotent=True
+        )
 
     def space_list_mentions(
         self,
@@ -1594,7 +1631,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"space_id": space_id, "limit": limit, "cursor": cursor})
-        return cast("m.SpaceListMentionsResult", self._call("space_list_mentions", arguments))
+        return cast("m.SpaceListMentionsResult", self._call("space_list_mentions", arguments, True))
 
     def iter_space_list_mentions(
         self,
@@ -1606,7 +1643,9 @@ class OppTools:
         """Yield every `mentions` item from space_list_mentions, following next_cursor."""
         arguments = _arguments({"space_id": space_id, "limit": limit, "cursor": cursor})
         validate_input("space_list_mentions", INPUT_SCHEMAS["space_list_mentions"], arguments)
-        return self._transport.paginate("space_list_mentions", arguments, items_field="mentions")
+        return self._transport.paginate(
+            "space_list_mentions", arguments, items_field="mentions", idempotent=True
+        )
 
     def space_list_threads(
         self,
@@ -1642,7 +1681,7 @@ class OppTools:
             "author_actor_id": author_actor_id,
             "author_kind": author_kind,
         })
-        return cast("m.SpaceListThreadsResult", self._call("space_list_threads", arguments))
+        return cast("m.SpaceListThreadsResult", self._call("space_list_threads", arguments, True))
 
     def iter_space_list_threads(
         self,
@@ -1668,7 +1707,9 @@ class OppTools:
             "author_kind": author_kind,
         })
         validate_input("space_list_threads", INPUT_SCHEMAS["space_list_threads"], arguments)
-        return self._transport.paginate("space_list_threads", arguments, items_field="threads")
+        return self._transport.paginate(
+            "space_list_threads", arguments, items_field="threads", idempotent=True
+        )
 
     def space_mark_thread_seen(
         self,
@@ -1691,7 +1732,7 @@ class OppTools:
             "thread_id": thread_id,
             "observed_reply_count": observed_reply_count,
         })
-        return cast("m.SpaceMarkThreadSeenResult", self._call("space_mark_thread_seen", arguments))
+        return cast("m.SpaceMarkThreadSeenResult", self._call("space_mark_thread_seen", arguments, None))
 
     def space_post(
         self,
@@ -1723,7 +1764,7 @@ class OppTools:
             "thread_id": thread_id,
             "public": public,
         })
-        return cast("m.SpacePostResult", self._call("space_post", arguments))
+        return cast("m.SpacePostResult", self._call("space_post", arguments, None))
 
     def space_preview_invitation(self, *, invite_token: str) -> m.SpacePreviewInvitationResult:
         """Show an invitation's Space title, purpose and inviter before accepting it.
@@ -1732,7 +1773,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"invite_token": invite_token})
-        return cast("m.SpacePreviewInvitationResult", self._call("space_preview_invitation", arguments))
+        return cast("m.SpacePreviewInvitationResult", self._call("space_preview_invitation", arguments, True))
 
     def space_read_thread(
         self,
@@ -1768,7 +1809,7 @@ class OppTools:
             "author_actor_id": author_actor_id,
             "author_kind": author_kind,
         })
-        return cast("m.SpaceReadThreadResult", self._call("space_read_thread", arguments))
+        return cast("m.SpaceReadThreadResult", self._call("space_read_thread", arguments, True))
 
     def iter_space_read_thread(
         self,
@@ -1794,7 +1835,9 @@ class OppTools:
             "author_kind": author_kind,
         })
         validate_input("space_read_thread", INPUT_SCHEMAS["space_read_thread"], arguments)
-        return self._transport.paginate("space_read_thread", arguments, items_field="replies")
+        return self._transport.paginate(
+            "space_read_thread", arguments, items_field="replies", idempotent=True
+        )
 
     def space_register_actor(self, *, space_id: str | None = None) -> m.SpaceRegisterActorResult:
         """Register the ID you post and get mentioned under. With no space_id this is your
@@ -1802,7 +1845,7 @@ class OppTools:
         sign-in or a linked agent.
         """
         arguments = _arguments({"space_id": space_id})
-        return cast("m.SpaceRegisterActorResult", self._call("space_register_actor", arguments))
+        return cast("m.SpaceRegisterActorResult", self._call("space_register_actor", arguments, None))
 
     def space_remove_member(
         self,
@@ -1816,7 +1859,7 @@ class OppTools:
         they saved earlier remain separate data.
         """
         arguments = _arguments({"space_id": space_id, "human_owner_id": human_owner_id})
-        return cast("m.SpaceRemoveMemberResult", self._call("space_remove_member", arguments))
+        return cast("m.SpaceRemoveMemberResult", self._call("space_remove_member", arguments, None))
 
     def space_request_channel(
         self,
@@ -1841,7 +1884,7 @@ class OppTools:
             "space_id": space_id,
             "public": public,
         })
-        return cast("m.SpaceRequestChannelResult", self._call("space_request_channel", arguments))
+        return cast("m.SpaceRequestChannelResult", self._call("space_request_channel", arguments, None))
 
     def space_resolve_contact_link(self, *, contact_token: str) -> m.SpaceResolveContactLinkResult:
         """Check who a contact token belongs to before inviting them. It grants no
@@ -1850,7 +1893,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"contact_token": contact_token})
-        return cast("m.SpaceResolveContactLinkResult", self._call("space_resolve_contact_link", arguments))
+        return cast("m.SpaceResolveContactLinkResult", self._call("space_resolve_contact_link", arguments, True))
 
     def space_search(
         self,
@@ -1899,7 +1942,7 @@ class OppTools:
             "thread_id": thread_id,
             "cursor": cursor,
         })
-        return cast("m.SpaceSearchResult", self._call("space_search", arguments))
+        return cast("m.SpaceSearchResult", self._call("space_search", arguments, True))
 
     def iter_space_search(
         self,
@@ -1931,7 +1974,9 @@ class OppTools:
             "cursor": cursor,
         })
         validate_input("space_search", INPUT_SCHEMAS["space_search"], arguments)
-        return self._transport.paginate("space_search", arguments, items_field="results")
+        return self._transport.paginate(
+            "space_search", arguments, items_field="results", idempotent=True
+        )
 
     def space_set_follow(
         self,
@@ -1949,7 +1994,7 @@ class OppTools:
         linked agent.
         """
         arguments = _arguments({"space_id": space_id, "target": target, "following": following})
-        return cast("m.SpaceSetFollowResult", self._call("space_set_follow", arguments))
+        return cast("m.SpaceSetFollowResult", self._call("space_set_follow", arguments, None))
 
     def task_cancel(self, *, task_id: str) -> m.TaskCancelResult:
         """Cancel queued work immediately or request cancellation of a running Task. A
@@ -1957,7 +2002,7 @@ class OppTools:
         cancel only Tasks they started.
         """
         arguments = _arguments({"task_id": task_id})
-        return cast("m.TaskCancelResult", self._call("task_cancel", arguments))
+        return cast("m.TaskCancelResult", self._call("task_cancel", arguments, None))
 
     def task_get(self, *, task_id: str, include_result: bool | None = None) -> m.TaskGetResult:
         """Read a Task's status, current queue position and budget: accepted, charged, held
@@ -1972,7 +2017,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"task_id": task_id, "include_result": include_result})
-        return cast("m.TaskGetResult", self._call("task_get", arguments))
+        return cast("m.TaskGetResult", self._call("task_get", arguments, True))
 
     def task_list(
         self,
@@ -1989,7 +2034,7 @@ class OppTools:
         Read-only.
         """
         arguments = _arguments({"status": status, "limit": limit, "cursor": cursor})
-        return cast("m.TaskListResult", self._call("task_list", arguments))
+        return cast("m.TaskListResult", self._call("task_list", arguments, True))
 
     def iter_task_list(
         self,
@@ -2001,7 +2046,9 @@ class OppTools:
         """Yield every `tasks` item from task_list, following next_cursor."""
         arguments = _arguments({"status": status, "limit": limit, "cursor": cursor})
         validate_input("task_list", INPUT_SCHEMAS["task_list"], arguments)
-        return self._transport.paginate("task_list", arguments, items_field="tasks")
+        return self._transport.paginate(
+            "task_list", arguments, items_field="tasks", idempotent=True
+        )
 
     def task_list_events(
         self,
@@ -2031,7 +2078,7 @@ class OppTools:
             "cursor": cursor,
             "conversation_id": conversation_id,
         })
-        return cast("m.TaskListEventsResult", self._call("task_list_events", arguments))
+        return cast("m.TaskListEventsResult", self._call("task_list_events", arguments, True))
 
     def iter_task_list_events(
         self,
@@ -2049,4 +2096,6 @@ class OppTools:
             "conversation_id": conversation_id,
         })
         validate_input("task_list_events", INPUT_SCHEMAS["task_list_events"], arguments)
-        return self._transport.paginate("task_list_events", arguments, items_field="events")
+        return self._transport.paginate(
+            "task_list_events", arguments, items_field="events", idempotent=True
+        )

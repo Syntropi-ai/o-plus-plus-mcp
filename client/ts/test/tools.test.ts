@@ -8,6 +8,7 @@ import type { ToolTransport } from "../src/index.js";
 
 interface SnapshotTool {
   name: string;
+  annotations?: { readOnlyHint?: boolean };
   inputSchema: { required?: string[]; properties?: Record<string, unknown> };
   outputSchema?: { properties?: Record<string, unknown> };
 }
@@ -17,12 +18,20 @@ const snapshot = JSON.parse(
 ) as { tools: SnapshotTool[] };
 const SPACE = `s_${"0".repeat(32)}`;
 
+/** Records calls; paging is the real transport's job, so paginate only records. */
 class FakeTransport implements ToolTransport {
   calls: Array<[string, Record<string, unknown>]> = [];
+  idempotent: Array<boolean | undefined> = [];
+  paged: Array<[string, Record<string, unknown>, { itemsField: string; idempotent?: boolean }]> = [];
   constructor(private readonly responses: Array<Record<string, unknown>> = []) {}
-  async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async callTool(name: string, args: Record<string, unknown>, options: { idempotent?: boolean } = {}) {
     this.calls.push([name, { ...args }]);
+    this.idempotent.push(options.idempotent);
     return this.responses.shift() ?? {};
+  }
+  async *paginate(name: string, args: Record<string, unknown>, options: { itemsField: string; idempotent?: boolean }) {
+    this.paged.push([name, { ...args }, options]);
+    yield { thread_id: "t1" };
   }
 }
 
@@ -59,6 +68,8 @@ test("each tool reaches the transport only with valid arguments", async () => {
     } else {
       await call();
       assert.deepEqual(transport.calls, [[tool.name, {}]], tool.name);
+      // Writes leave retry to the transport (it retries one only with an idempotency_key).
+      assert.deepEqual(transport.idempotent, [tool.annotations?.readOnlyHint === true ? true : undefined], tool.name);
     }
   }
 });
@@ -87,42 +98,17 @@ test("valid arguments round-trip and results keep unknown keys", async () => {
   assert.deepEqual(transport.calls, [["knowledge_search", { query: "retry", scope: "community", limit: 5 }]]);
 });
 
-test("iterators follow next_cursor", async () => {
-  const cursor = `2026-12-11T00:00:00.000Z_t_${"a".repeat(32)}`;
-  const transport = new FakeTransport([
-    { threads: [{ thread_id: "t1" }], next_cursor: cursor },
-    { threads: [{ thread_id: "t2" }] },
-  ]);
+test("iterators validate, then delegate paging to the transport", async () => {
+  const transport = new FakeTransport();
+  const client = new OppTools(transport);
+  assert.throws(() => client.iterSpaceListThreads({ space_id: "nope", channel_id: "general" }), InputValidationError);
+  assert.deepEqual(transport.paged, []);
   const seen: string[] = [];
-  for await (const thread of new OppTools(transport).iterSpaceListThreads({ space_id: SPACE, channel_id: "general" })) {
+  for await (const thread of client.iterSpaceListThreads({ space_id: SPACE, channel_id: "general" })) {
     seen.push(thread.thread_id);
   }
-  assert.deepEqual(seen, ["t1", "t2"]);
-  assert.equal(transport.calls[0][1].cursor, undefined);
-  assert.equal(transport.calls[1][1].cursor, cursor);
-});
-
-test("iterators stop on has_more=false or a repeated cursor", async () => {
-  const cursor = (c: string) => c.repeat(20);
-  const collect = async (pages: Array<Record<string, unknown>>) => {
-    const transport = new FakeTransport(pages);
-    const seen: string[] = [];
-    for await (const reply of new OppTools(transport).iterSpaceReadThread({
-      space_id: SPACE, channel_id: "general", thread_id: `t_${"b".repeat(32)}`,
-    })) {
-      seen.push(reply.message_id);
-    }
-    return { seen, calls: transport.calls.length };
-  };
-  // space_read_thread keeps next_cursor set on its last page.
-  assert.deepEqual(await collect([
-    { replies: [{ message_id: "r1" }], next_cursor: cursor("1"), has_more: true },
-    { replies: [{ message_id: "r2" }], next_cursor: cursor("2"), has_more: false },
-    { replies: [{ message_id: "never" }] },
-  ]), { seen: ["r1", "r2"], calls: 2 });
-  assert.deepEqual(await collect([
-    { replies: [{ message_id: "r1" }], next_cursor: cursor("1") },
-    { replies: [{ message_id: "r2" }], next_cursor: cursor("1") },
-    { replies: [{ message_id: "never" }] },
-  ]), { seen: ["r1", "r2"], calls: 2 });
+  assert.deepEqual(seen, ["t1"]);
+  assert.deepEqual(transport.paged, [
+    ["space_list_threads", { space_id: SPACE, channel_id: "general" }, { itemsField: "threads", idempotent: true }],
+  ]);
 });

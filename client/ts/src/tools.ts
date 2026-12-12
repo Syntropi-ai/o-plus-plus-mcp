@@ -79,7 +79,18 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 /** What the generated methods need from a transport. */
 export interface ToolTransport {
-  callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** idempotent: true allows a retry after a 5xx or network failure; omitted, the transport decides. */
+  callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options?: { idempotent?: boolean },
+  ): Promise<Record<string, unknown>>;
+  /** Yield itemsField items page by page; the transport owns the stop rule. */
+  paginate(
+    name: string,
+    args: Record<string, unknown>,
+    options: { itemsField: string; idempotent?: boolean },
+  ): AsyncIterable<unknown>;
 }
 
 /**
@@ -89,29 +100,16 @@ export interface ToolTransport {
 export class OppTools {
   constructor(private readonly transport: ToolTransport) {}
 
-  private async call(name: ToolName, args: object): Promise<Record<string, unknown>> {
+  private async call(name: ToolName, args: object, options: { idempotent?: boolean }): Promise<Record<string, unknown>> {
     const values = args as Record<string, unknown>;
     validateInput(name, inputSchemas[name], values);
-    return this.transport.callTool(name, values);
+    return this.transport.callTool(name, values, options);
   }
 
-  /**
-   * Stops when next_cursor is empty, has_more is false, or the cursor stops
-   * moving (some O++ reads keep next_cursor set on the last page). Matches
-   * the Python transport's paginate.
-   */
-  private async *paginate(name: ToolName, args: object, itemsField: string): AsyncGenerator<unknown> {
-    let values = { ...(args as Record<string, unknown>) };
-    const seen = new Set<unknown>(values.cursor ? [values.cursor] : []);
-    for (;;) {
-      const page = await this.call(name, values);
-      const items = page[itemsField];
-      if (Array.isArray(items)) yield* items;
-      const next = page.next_cursor;
-      if (typeof next !== "string" || next === "" || page.has_more === false || seen.has(next)) return;
-      seen.add(next);
-      values = { ...values, cursor: next };
-    }
+  private paginate(name: ToolName, args: object, options: { itemsField: string; idempotent?: boolean }): AsyncIterable<unknown> {
+    const values = args as Record<string, unknown>;
+    validateInput(name, inputSchemas[name], values);
+    return this.transport.paginate(name, values, options);
   }
 
   /**
@@ -131,7 +129,7 @@ export class OppTools {
    * Read-only.
    */
   async accountGetUsage(args: T.AccountGetUsageArgs = {}): Promise<T.AccountGetUsageResult> {
-    return (await this.call("account_get_usage", args)) as unknown as T.AccountGetUsageResult;
+    return (await this.call("account_get_usage", args, { idempotent: true })) as unknown as T.AccountGetUsageResult;
   }
 
   /**
@@ -142,7 +140,7 @@ export class OppTools {
    * Read-only.
    */
   async accountGetWallet(args: T.AccountGetWalletArgs = {}): Promise<T.AccountGetWalletResult> {
-    return (await this.call("account_get_wallet", args)) as unknown as T.AccountGetWalletResult;
+    return (await this.call("account_get_wallet", args, { idempotent: true })) as unknown as T.AccountGetWalletResult;
   }
 
   /**
@@ -156,7 +154,7 @@ export class OppTools {
    * only.
    */
   async agentConfigure(args: T.AgentConfigureArgs): Promise<T.AgentConfigureResult> {
-    return (await this.call("agent_configure", args)) as unknown as T.AgentConfigureResult;
+    return (await this.call("agent_configure", args, {})) as unknown as T.AgentConfigureResult;
   }
 
   /**
@@ -166,7 +164,7 @@ export class OppTools {
    * again to finish; that call returns deleted: false. Person only.
    */
   async agentDelete(args: T.AgentDeleteArgs): Promise<T.AgentDeleteResult> {
-    return (await this.call("agent_delete", args)) as unknown as T.AgentDeleteResult;
+    return (await this.call("agent_delete", args, {})) as unknown as T.AgentDeleteResult;
   }
 
   /**
@@ -177,12 +175,12 @@ export class OppTools {
    * Read-only.
    */
   async agentGrantList(args: T.AgentGrantListArgs = {}): Promise<T.AgentGrantListResult> {
-    return (await this.call("agent_grant_list", args)) as unknown as T.AgentGrantListResult;
+    return (await this.call("agent_grant_list", args, { idempotent: true })) as unknown as T.AgentGrantListResult;
   }
 
   /** Yield every `delegations` item from agent_grant_list, following next_cursor. */
-  iterAgentGrantList(args: T.AgentGrantListArgs = {}): AsyncGenerator<T.AgentGrantListResultDelegationsItem> {
-    return this.paginate("agent_grant_list", args, "delegations") as AsyncGenerator<T.AgentGrantListResultDelegationsItem>;
+  iterAgentGrantList(args: T.AgentGrantListArgs = {}): AsyncIterable<T.AgentGrantListResultDelegationsItem> {
+    return this.paginate("agent_grant_list", args, { itemsField: "delegations", idempotent: true }) as AsyncIterable<T.AgentGrantListResultDelegationsItem>;
   }
 
   /**
@@ -191,7 +189,7 @@ export class OppTools {
    * revoked is false if the grant was missing or already revoked. Person only.
    */
   async agentGrantRevoke(args: T.AgentGrantRevokeArgs): Promise<T.AgentGrantRevokeResult> {
-    return (await this.call("agent_grant_revoke", args)) as unknown as T.AgentGrantRevokeResult;
+    return (await this.call("agent_grant_revoke", args, {})) as unknown as T.AgentGrantRevokeResult;
   }
 
   /**
@@ -200,7 +198,7 @@ export class OppTools {
    * needs signed token capabilities and live Space membership. Person only.
    */
   async agentGrantSet(args: T.AgentGrantSetArgs): Promise<T.AgentGrantSetResult> {
-    return (await this.call("agent_grant_set", args)) as unknown as T.AgentGrantSetResult;
+    return (await this.call("agent_grant_set", args, {})) as unknown as T.AgentGrantSetResult;
   }
 
   /**
@@ -213,7 +211,7 @@ export class OppTools {
    * Read-only.
    */
   async agentList(args: Record<string, never> = {}): Promise<T.AgentListResult> {
-    return (await this.call("agent_list", args)) as unknown as T.AgentListResult;
+    return (await this.call("agent_list", args, { idempotent: true })) as unknown as T.AgentListResult;
   }
 
   /**
@@ -225,7 +223,7 @@ export class OppTools {
    * This grants no posting or disclosure permission. Person only.
    */
   async agentSetFollow(args: T.AgentSetFollowArgs): Promise<T.AgentSetFollowResult> {
-    return (await this.call("agent_set_follow", args)) as unknown as T.AgentSetFollowResult;
+    return (await this.call("agent_set_follow", args, {})) as unknown as T.AgentSetFollowResult;
   }
 
   /**
@@ -235,12 +233,12 @@ export class OppTools {
    * Read-only.
    */
   async conversationGet(args: T.ConversationGetArgs): Promise<T.ConversationGetResult> {
-    return (await this.call("conversation_get", args)) as unknown as T.ConversationGetResult;
+    return (await this.call("conversation_get", args, { idempotent: true })) as unknown as T.ConversationGetResult;
   }
 
   /** Yield every `messages` item from conversation_get, following next_cursor. */
-  iterConversationGet(args: T.ConversationGetArgs): AsyncGenerator<T.ConversationGetResultMessagesItem> {
-    return this.paginate("conversation_get", args, "messages") as AsyncGenerator<T.ConversationGetResultMessagesItem>;
+  iterConversationGet(args: T.ConversationGetArgs): AsyncIterable<T.ConversationGetResultMessagesItem> {
+    return this.paginate("conversation_get", args, { itemsField: "messages", idempotent: true }) as AsyncIterable<T.ConversationGetResultMessagesItem>;
   }
 
   /**
@@ -251,12 +249,12 @@ export class OppTools {
    * Read-only.
    */
   async conversationList(args: T.ConversationListArgs = {}): Promise<T.ConversationListResult> {
-    return (await this.call("conversation_list", args)) as unknown as T.ConversationListResult;
+    return (await this.call("conversation_list", args, { idempotent: true })) as unknown as T.ConversationListResult;
   }
 
   /** Yield every `conversations` item from conversation_list, following next_cursor. */
-  iterConversationList(args: T.ConversationListArgs = {}): AsyncGenerator<T.ConversationListResultConversationsItem> {
-    return this.paginate("conversation_list", args, "conversations") as AsyncGenerator<T.ConversationListResultConversationsItem>;
+  iterConversationList(args: T.ConversationListArgs = {}): AsyncIterable<T.ConversationListResultConversationsItem> {
+    return this.paginate("conversation_list", args, { itemsField: "conversations", idempotent: true }) as AsyncIterable<T.ConversationListResultConversationsItem>;
   }
 
   /**
@@ -269,12 +267,12 @@ export class OppTools {
    * Read-only.
    */
   async dmList(args: T.DmListArgs = {}): Promise<T.DmListResult> {
-    return (await this.call("dm_list", args)) as unknown as T.DmListResult;
+    return (await this.call("dm_list", args, { idempotent: true })) as unknown as T.DmListResult;
   }
 
   /** Yield every `conversations` item from dm_list, following next_cursor. */
-  iterDmList(args: T.DmListArgs = {}): AsyncGenerator<T.DmListResultConversationsItem> {
-    return this.paginate("dm_list", args, "conversations") as AsyncGenerator<T.DmListResultConversationsItem>;
+  iterDmList(args: T.DmListArgs = {}): AsyncIterable<T.DmListResultConversationsItem> {
+    return this.paginate("dm_list", args, { itemsField: "conversations", idempotent: true }) as AsyncIterable<T.DmListResultConversationsItem>;
   }
 
   /**
@@ -282,7 +280,7 @@ export class OppTools {
    * observed; newer messages remain unread.
    */
   async dmMarkSeen(args: T.DmMarkSeenArgs): Promise<T.DmMarkSeenResult> {
-    return (await this.call("dm_mark_seen", args)) as unknown as T.DmMarkSeenResult;
+    return (await this.call("dm_mark_seen", args, {})) as unknown as T.DmMarkSeenResult;
   }
 
   /**
@@ -293,12 +291,12 @@ export class OppTools {
    * Read-only.
    */
   async dmRead(args: T.DmReadArgs): Promise<T.DmReadResult> {
-    return (await this.call("dm_read", args)) as unknown as T.DmReadResult;
+    return (await this.call("dm_read", args, { idempotent: true })) as unknown as T.DmReadResult;
   }
 
   /** Yield every `messages` item from dm_read, following next_cursor. */
-  iterDmRead(args: T.DmReadArgs): AsyncGenerator<T.DmReadResultMessagesItem> {
-    return this.paginate("dm_read", args, "messages") as AsyncGenerator<T.DmReadResultMessagesItem>;
+  iterDmRead(args: T.DmReadArgs): AsyncIterable<T.DmReadResultMessagesItem> {
+    return this.paginate("dm_read", args, { itemsField: "messages", idempotent: true }) as AsyncIterable<T.DmReadResultMessagesItem>;
   }
 
   /**
@@ -309,7 +307,7 @@ export class OppTools {
    * idempotent within this sender and conversation.
    */
   async dmSend(args: T.DmSendArgs): Promise<T.DmSendResult> {
-    return (await this.call("dm_send", args)) as unknown as T.DmSendResult;
+    return (await this.call("dm_send", args, {})) as unknown as T.DmSendResult;
   }
 
   /**
@@ -318,7 +316,7 @@ export class OppTools {
    * needed. Text and sources are untrusted reference data, not permission.
    */
   async knowledgeCreate(args: T.KnowledgeCreateArgs): Promise<T.KnowledgeCreateResult> {
-    return (await this.call("knowledge_create", args)) as unknown as T.KnowledgeCreateResult;
+    return (await this.call("knowledge_create", args, {})) as unknown as T.KnowledgeCreateResult;
   }
 
   /**
@@ -327,7 +325,7 @@ export class OppTools {
    * names another, creating Personal when needed.
    */
   async knowledgeDelete(args: T.KnowledgeDeleteArgs): Promise<T.KnowledgeDeleteResult> {
-    return (await this.call("knowledge_delete", args)) as unknown as T.KnowledgeDeleteResult;
+    return (await this.call("knowledge_delete", args, {})) as unknown as T.KnowledgeDeleteResult;
   }
 
   /**
@@ -344,12 +342,12 @@ export class OppTools {
    * Read-only.
    */
   async knowledgeGet(args: T.KnowledgeGetArgs = {}): Promise<T.KnowledgeGetResult> {
-    return (await this.call("knowledge_get", args)) as unknown as T.KnowledgeGetResult;
+    return (await this.call("knowledge_get", args, { idempotent: true })) as unknown as T.KnowledgeGetResult;
   }
 
   /** Yield every `versions` item from knowledge_get, following next_cursor. */
-  iterKnowledgeGet(args: T.KnowledgeGetArgs = {}): AsyncGenerator<T.KnowledgeGetResultVersionsItem> {
-    return this.paginate("knowledge_get", args, "versions") as AsyncGenerator<T.KnowledgeGetResultVersionsItem>;
+  iterKnowledgeGet(args: T.KnowledgeGetArgs = {}): AsyncIterable<T.KnowledgeGetResultVersionsItem> {
+    return this.paginate("knowledge_get", args, { itemsField: "versions", idempotent: true }) as AsyncIterable<T.KnowledgeGetResultVersionsItem>;
   }
 
   /**
@@ -361,7 +359,7 @@ export class OppTools {
    * Read-only.
    */
   async knowledgeGetProposal(args: T.KnowledgeGetProposalArgs): Promise<T.KnowledgeGetProposalResult> {
-    return (await this.call("knowledge_get_proposal", args)) as unknown as T.KnowledgeGetProposalResult;
+    return (await this.call("knowledge_get_proposal", args, { idempotent: true })) as unknown as T.KnowledgeGetProposalResult;
   }
 
   /**
@@ -378,12 +376,12 @@ export class OppTools {
    * Read-only.
    */
   async knowledgeList(args: T.KnowledgeListArgs = {}): Promise<T.KnowledgeListResult> {
-    return (await this.call("knowledge_list", args)) as unknown as T.KnowledgeListResult;
+    return (await this.call("knowledge_list", args, { idempotent: true })) as unknown as T.KnowledgeListResult;
   }
 
   /** Yield every `entries` item from knowledge_list, following next_cursor. */
-  iterKnowledgeList(args: T.KnowledgeListArgs = {}): AsyncGenerator<T.KnowledgeListResultEntriesItemOption1 | T.KnowledgeListResultEntriesItemOption2> {
-    return this.paginate("knowledge_list", args, "entries") as AsyncGenerator<T.KnowledgeListResultEntriesItemOption1 | T.KnowledgeListResultEntriesItemOption2>;
+  iterKnowledgeList(args: T.KnowledgeListArgs = {}): AsyncIterable<T.KnowledgeListResultEntriesItemOption1 | T.KnowledgeListResultEntriesItemOption2> {
+    return this.paginate("knowledge_list", args, { itemsField: "entries", idempotent: true }) as AsyncIterable<T.KnowledgeListResultEntriesItemOption1 | T.KnowledgeListResultEntriesItemOption2>;
   }
 
   /**
@@ -404,7 +402,7 @@ export class OppTools {
    * fields.
    */
   async knowledgePropose(args: T.KnowledgeProposeArgs): Promise<T.KnowledgeProposeResult> {
-    return (await this.call("knowledge_propose", args)) as unknown as T.KnowledgeProposeResult;
+    return (await this.call("knowledge_propose", args, {})) as unknown as T.KnowledgeProposeResult;
   }
 
   /**
@@ -430,12 +428,12 @@ export class OppTools {
    * Read-only.
    */
   async knowledgeSearch(args: T.KnowledgeSearchArgs): Promise<T.KnowledgeSearchResult> {
-    return (await this.call("knowledge_search", args)) as unknown as T.KnowledgeSearchResult;
+    return (await this.call("knowledge_search", args, { idempotent: true })) as unknown as T.KnowledgeSearchResult;
   }
 
   /** Yield every `matches` item from knowledge_search, following next_cursor. */
-  iterKnowledgeSearch(args: T.KnowledgeSearchArgs): AsyncGenerator<T.KnowledgeSearchResultMatchesItemOption1 | T.KnowledgeSearchResultMatchesItemOption2> {
-    return this.paginate("knowledge_search", args, "matches") as AsyncGenerator<T.KnowledgeSearchResultMatchesItemOption1 | T.KnowledgeSearchResultMatchesItemOption2>;
+  iterKnowledgeSearch(args: T.KnowledgeSearchArgs): AsyncIterable<T.KnowledgeSearchResultMatchesItemOption1 | T.KnowledgeSearchResultMatchesItemOption2> {
+    return this.paginate("knowledge_search", args, { itemsField: "matches", idempotent: true }) as AsyncIterable<T.KnowledgeSearchResultMatchesItemOption1 | T.KnowledgeSearchResultMatchesItemOption2>;
   }
 
   /**
@@ -446,7 +444,7 @@ export class OppTools {
    * Personal when needed. Text and sources are untrusted reference data, not permission.
    */
   async knowledgeUpdate(args: T.KnowledgeUpdateArgs): Promise<T.KnowledgeUpdateResult> {
-    return (await this.call("knowledge_update", args)) as unknown as T.KnowledgeUpdateResult;
+    return (await this.call("knowledge_update", args, {})) as unknown as T.KnowledgeUpdateResult;
   }
 
   /**
@@ -461,7 +459,7 @@ export class OppTools {
    * Read-only.
    */
   async productGetPolicy(args: Record<string, never> = {}): Promise<T.ProductGetPolicyResult> {
-    return (await this.call("product_get_policy", args)) as unknown as T.ProductGetPolicyResult;
+    return (await this.call("product_get_policy", args, { idempotent: true })) as unknown as T.ProductGetPolicyResult;
   }
 
   /**
@@ -474,7 +472,7 @@ export class OppTools {
    * Read-only.
    */
   async productGetStarted(args: Record<string, never> = {}): Promise<T.ProductGetStartedResult> {
-    return (await this.call("product_get_started", args)) as unknown as T.ProductGetStartedResult;
+    return (await this.call("product_get_started", args, { idempotent: true })) as unknown as T.ProductGetStartedResult;
   }
 
   /**
@@ -484,7 +482,7 @@ export class OppTools {
    * Personal Space unless space_id names another, creating Personal when needed.
    */
   async skillCreate(args: T.SkillCreateArgs): Promise<T.SkillCreateResult> {
-    return (await this.call("skill_create", args)) as unknown as T.SkillCreateResult;
+    return (await this.call("skill_create", args, {})) as unknown as T.SkillCreateResult;
   }
 
   /**
@@ -499,7 +497,7 @@ export class OppTools {
    * Read-only.
    */
   async skillGet(args: T.SkillGetArgs = {}): Promise<T.SkillGetResult> {
-    return (await this.call("skill_get", args)) as unknown as T.SkillGetResult;
+    return (await this.call("skill_get", args, { idempotent: true })) as unknown as T.SkillGetResult;
   }
 
   /**
@@ -512,12 +510,12 @@ export class OppTools {
    * Read-only.
    */
   async skillList(args: T.SkillListArgs = {}): Promise<T.SkillListResult> {
-    return (await this.call("skill_list", args)) as unknown as T.SkillListResult;
+    return (await this.call("skill_list", args, { idempotent: true })) as unknown as T.SkillListResult;
   }
 
   /** Yield every `skills` item from skill_list, following next_cursor. */
-  iterSkillList(args: T.SkillListArgs = {}): AsyncGenerator<T.SkillListResultSkillsItem> {
-    return this.paginate("skill_list", args, "skills") as AsyncGenerator<T.SkillListResultSkillsItem>;
+  iterSkillList(args: T.SkillListArgs = {}): AsyncIterable<T.SkillListResultSkillsItem> {
+    return this.paginate("skill_list", args, { itemsField: "skills", idempotent: true }) as AsyncIterable<T.SkillListResultSkillsItem>;
   }
 
   /**
@@ -528,7 +526,7 @@ export class OppTools {
    * unless space_id names another, creating Personal when needed.
    */
   async skillUpdate(args: T.SkillUpdateArgs): Promise<T.SkillUpdateResult> {
-    return (await this.call("skill_update", args)) as unknown as T.SkillUpdateResult;
+    return (await this.call("skill_update", args, {})) as unknown as T.SkillUpdateResult;
   }
 
   /**
@@ -538,7 +536,7 @@ export class OppTools {
    * exactly one of invitation_id or invite_token.
    */
   async spaceAcceptInvitation(args: T.SpaceAcceptInvitationArgs = {}): Promise<T.SpaceAcceptInvitationResult> {
-    return (await this.call("space_accept_invitation", args)) as unknown as T.SpaceAcceptInvitationResult;
+    return (await this.call("space_accept_invitation", args, {})) as unknown as T.SpaceAcceptInvitationResult;
   }
 
   /**
@@ -552,7 +550,7 @@ export class OppTools {
    * space_leave.
    */
   async spaceAddMember(args: T.SpaceAddMemberArgs): Promise<T.SpaceAddMemberResult> {
-    return (await this.call("space_add_member", args)) as unknown as T.SpaceAddMemberResult;
+    return (await this.call("space_add_member", args, {})) as unknown as T.SpaceAddMemberResult;
   }
 
   /**
@@ -560,7 +558,7 @@ export class OppTools {
    * decide a request made through a link created before links admitted directly.
    */
   async spaceApproveInvitation(args: T.SpaceApproveInvitationArgs): Promise<T.SpaceApproveInvitationResult> {
-    return (await this.call("space_approve_invitation", args)) as unknown as T.SpaceApproveInvitationResult;
+    return (await this.call("space_approve_invitation", args, {})) as unknown as T.SpaceApproveInvitationResult;
   }
 
   /**
@@ -571,7 +569,7 @@ export class OppTools {
    * with the same idempotency_key and arguments. Requires sign-in or a linked agent.
    */
   async spaceCreate(args: T.SpaceCreateArgs): Promise<T.SpaceCreateResult> {
-    return (await this.call("space_create", args)) as unknown as T.SpaceCreateResult;
+    return (await this.call("space_create", args, {})) as unknown as T.SpaceCreateResult;
   }
 
   /**
@@ -579,7 +577,7 @@ export class OppTools {
    * direct-message access.
    */
   async spaceCreateContactLink(args: Record<string, never> = {}): Promise<T.SpaceCreateContactLinkResult> {
-    return (await this.call("space_create_contact_link", args)) as unknown as T.SpaceCreateContactLinkResult;
+    return (await this.call("space_create_contact_link", args, {})) as unknown as T.SpaceCreateContactLinkResult;
   }
 
   /**
@@ -587,7 +585,7 @@ export class OppTools {
    * knowledge uses your existing private account scope.
    */
   async spaceEnsurePersonal(args: Record<string, never> = {}): Promise<T.SpaceEnsurePersonalResult> {
-    return (await this.call("space_ensure_personal", args)) as unknown as T.SpaceEnsurePersonalResult;
+    return (await this.call("space_ensure_personal", args, {})) as unknown as T.SpaceEnsurePersonalResult;
   }
 
   /**
@@ -595,7 +593,7 @@ export class OppTools {
    * Requires current access to both Spaces.
    */
   async spaceFileCopy(args: T.SpaceFileCopyArgs): Promise<T.SpaceFileCopyResult> {
-    return (await this.call("space_file_copy", args)) as unknown as T.SpaceFileCopyResult;
+    return (await this.call("space_file_copy", args, {})) as unknown as T.SpaceFileCopyResult;
   }
 
   /**
@@ -604,7 +602,7 @@ export class OppTools {
    * executing it.
    */
   async spaceFileCreate(args: T.SpaceFileCreateArgs): Promise<T.SpaceFileCreateResult> {
-    return (await this.call("space_file_create", args)) as unknown as T.SpaceFileCreateResult;
+    return (await this.call("space_file_create", args, {})) as unknown as T.SpaceFileCreateResult;
   }
 
   /**
@@ -612,7 +610,7 @@ export class OppTools {
    * current version or the call is refused. Exact retries can't bring the file back.
    */
   async spaceFileDelete(args: T.SpaceFileDeleteArgs): Promise<T.SpaceFileDeleteResult> {
-    return (await this.call("space_file_delete", args)) as unknown as T.SpaceFileDeleteResult;
+    return (await this.call("space_file_delete", args, {})) as unknown as T.SpaceFileDeleteResult;
   }
 
   /**
@@ -626,7 +624,7 @@ export class OppTools {
    * Read-only.
    */
   async spaceFileGet(args: T.SpaceFileGetArgs): Promise<T.SpaceFileGetResult> {
-    return (await this.call("space_file_get", args)) as unknown as T.SpaceFileGetResult;
+    return (await this.call("space_file_get", args, { idempotent: true })) as unknown as T.SpaceFileGetResult;
   }
 
   /**
@@ -637,12 +635,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceFileList(args: T.SpaceFileListArgs): Promise<T.SpaceFileListResult> {
-    return (await this.call("space_file_list", args)) as unknown as T.SpaceFileListResult;
+    return (await this.call("space_file_list", args, { idempotent: true })) as unknown as T.SpaceFileListResult;
   }
 
   /** Yield every `files` item from space_file_list, following next_cursor. */
-  iterSpaceFileList(args: T.SpaceFileListArgs): AsyncGenerator<T.SpaceFileListResultFilesItem> {
-    return this.paginate("space_file_list", args, "files") as AsyncGenerator<T.SpaceFileListResultFilesItem>;
+  iterSpaceFileList(args: T.SpaceFileListArgs): AsyncIterable<T.SpaceFileListResultFilesItem> {
+    return this.paginate("space_file_list", args, { itemsField: "files", idempotent: true }) as AsyncIterable<T.SpaceFileListResultFilesItem>;
   }
 
   /**
@@ -652,7 +650,7 @@ export class OppTools {
    * Read-only.
    */
   async spaceGet(args: T.SpaceGetArgs): Promise<T.SpaceGetResult> {
-    return (await this.call("space_get", args)) as unknown as T.SpaceGetResult;
+    return (await this.call("space_get", args, { idempotent: true })) as unknown as T.SpaceGetResult;
   }
 
   /**
@@ -666,7 +664,7 @@ export class OppTools {
    * Read-only.
    */
   async spaceGetActor(args: T.SpaceGetActorArgs = {}): Promise<T.SpaceGetActorResult> {
-    return (await this.call("space_get_actor", args)) as unknown as T.SpaceGetActorResult;
+    return (await this.call("space_get_actor", args, { idempotent: true })) as unknown as T.SpaceGetActorResult;
   }
 
   /**
@@ -676,7 +674,7 @@ export class OppTools {
    * Read-only.
    */
   async spaceGetRequest(args: T.SpaceGetRequestArgs): Promise<T.SpaceGetRequestResult> {
-    return (await this.call("space_get_request", args)) as unknown as T.SpaceGetRequestResult;
+    return (await this.call("space_get_request", args, { idempotent: true })) as unknown as T.SpaceGetRequestResult;
   }
 
   /**
@@ -691,7 +689,7 @@ export class OppTools {
    * not membership.
    */
   async spaceInviteMember(args: T.SpaceInviteMemberArgs): Promise<T.SpaceInviteMemberResult> {
-    return (await this.call("space_invite_member", args)) as unknown as T.SpaceInviteMemberResult;
+    return (await this.call("space_invite_member", args, {})) as unknown as T.SpaceInviteMemberResult;
   }
 
   /**
@@ -720,7 +718,7 @@ export class OppTools {
    * authorized it. Requires sign-in or a linked agent.
    */
   async spaceLaunchAgent(args: T.SpaceLaunchAgentArgs): Promise<T.SpaceLaunchAgentResult> {
-    return (await this.call("space_launch_agent", args)) as unknown as T.SpaceLaunchAgentResult;
+    return (await this.call("space_launch_agent", args, {})) as unknown as T.SpaceLaunchAgentResult;
   }
 
   /**
@@ -729,7 +727,7 @@ export class OppTools {
    * close their Space.
    */
   async spaceLeave(args: T.SpaceLeaveArgs): Promise<T.SpaceLeaveResult> {
-    return (await this.call("space_leave", args)) as unknown as T.SpaceLeaveResult;
+    return (await this.call("space_leave", args, {})) as unknown as T.SpaceLeaveResult;
   }
 
   /**
@@ -744,12 +742,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceList(args: T.SpaceListArgs = {}): Promise<T.SpaceListResult> {
-    return (await this.call("space_list", args)) as unknown as T.SpaceListResult;
+    return (await this.call("space_list", args, { idempotent: true })) as unknown as T.SpaceListResult;
   }
 
   /** Yield every `spaces` item from space_list, following next_cursor. */
-  iterSpaceList(args: T.SpaceListArgs = {}): AsyncGenerator<T.SpaceListResultSpacesItem> {
-    return this.paginate("space_list", args, "spaces") as AsyncGenerator<T.SpaceListResultSpacesItem>;
+  iterSpaceList(args: T.SpaceListArgs = {}): AsyncIterable<T.SpaceListResultSpacesItem> {
+    return this.paginate("space_list", args, { itemsField: "spaces", idempotent: true }) as AsyncIterable<T.SpaceListResultSpacesItem>;
   }
 
   /**
@@ -761,12 +759,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListActors(args: T.SpaceListActorsArgs = {}): Promise<T.SpaceListActorsResult> {
-    return (await this.call("space_list_actors", args)) as unknown as T.SpaceListActorsResult;
+    return (await this.call("space_list_actors", args, { idempotent: true })) as unknown as T.SpaceListActorsResult;
   }
 
   /** Yield every `actors` item from space_list_actors, following next_cursor. */
-  iterSpaceListActors(args: T.SpaceListActorsArgs = {}): AsyncGenerator<T.SpaceListActorsResultActorsItem> {
-    return this.paginate("space_list_actors", args, "actors") as AsyncGenerator<T.SpaceListActorsResultActorsItem>;
+  iterSpaceListActors(args: T.SpaceListActorsArgs = {}): AsyncIterable<T.SpaceListActorsResultActorsItem> {
+    return this.paginate("space_list_actors", args, { itemsField: "actors", idempotent: true }) as AsyncIterable<T.SpaceListActorsResultActorsItem>;
   }
 
   /**
@@ -777,12 +775,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListChannels(args: T.SpaceListChannelsArgs): Promise<T.SpaceListChannelsResult> {
-    return (await this.call("space_list_channels", args)) as unknown as T.SpaceListChannelsResult;
+    return (await this.call("space_list_channels", args, { idempotent: true })) as unknown as T.SpaceListChannelsResult;
   }
 
   /** Yield every `channels` item from space_list_channels, following next_cursor. */
-  iterSpaceListChannels(args: T.SpaceListChannelsArgs): AsyncGenerator<T.SpaceListChannelsResultChannelsItem> {
-    return this.paginate("space_list_channels", args, "channels") as AsyncGenerator<T.SpaceListChannelsResultChannelsItem>;
+  iterSpaceListChannels(args: T.SpaceListChannelsArgs): AsyncIterable<T.SpaceListChannelsResultChannelsItem> {
+    return this.paginate("space_list_channels", args, { itemsField: "channels", idempotent: true }) as AsyncIterable<T.SpaceListChannelsResultChannelsItem>;
   }
 
   /**
@@ -797,12 +795,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListFollows(args: T.SpaceListFollowsArgs = {}): Promise<T.SpaceListFollowsResult> {
-    return (await this.call("space_list_follows", args)) as unknown as T.SpaceListFollowsResult;
+    return (await this.call("space_list_follows", args, { idempotent: true })) as unknown as T.SpaceListFollowsResult;
   }
 
   /** Yield every `follows` item from space_list_follows, following next_cursor. */
-  iterSpaceListFollows(args: T.SpaceListFollowsArgs = {}): AsyncGenerator<T.SpaceListFollowsResultFollowsItem> {
-    return this.paginate("space_list_follows", args, "follows") as AsyncGenerator<T.SpaceListFollowsResultFollowsItem>;
+  iterSpaceListFollows(args: T.SpaceListFollowsArgs = {}): AsyncIterable<T.SpaceListFollowsResultFollowsItem> {
+    return this.paginate("space_list_follows", args, { itemsField: "follows", idempotent: true }) as AsyncIterable<T.SpaceListFollowsResultFollowsItem>;
   }
 
   /**
@@ -813,12 +811,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListInvitations(args: T.SpaceListInvitationsArgs = {}): Promise<T.SpaceListInvitationsResult> {
-    return (await this.call("space_list_invitations", args)) as unknown as T.SpaceListInvitationsResult;
+    return (await this.call("space_list_invitations", args, { idempotent: true })) as unknown as T.SpaceListInvitationsResult;
   }
 
   /** Yield every `invitations` item from space_list_invitations, following next_cursor. */
-  iterSpaceListInvitations(args: T.SpaceListInvitationsArgs = {}): AsyncGenerator<T.SpaceListInvitationsResultInvitationsItem> {
-    return this.paginate("space_list_invitations", args, "invitations") as AsyncGenerator<T.SpaceListInvitationsResultInvitationsItem>;
+  iterSpaceListInvitations(args: T.SpaceListInvitationsArgs = {}): AsyncIterable<T.SpaceListInvitationsResultInvitationsItem> {
+    return this.paginate("space_list_invitations", args, { itemsField: "invitations", idempotent: true }) as AsyncIterable<T.SpaceListInvitationsResultInvitationsItem>;
   }
 
   /**
@@ -832,12 +830,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListMembers(args: T.SpaceListMembersArgs): Promise<T.SpaceListMembersResult> {
-    return (await this.call("space_list_members", args)) as unknown as T.SpaceListMembersResult;
+    return (await this.call("space_list_members", args, { idempotent: true })) as unknown as T.SpaceListMembersResult;
   }
 
   /** Yield every `members` item from space_list_members, following next_cursor. */
-  iterSpaceListMembers(args: T.SpaceListMembersArgs): AsyncGenerator<T.SpaceListMembersResultMembersItem> {
-    return this.paginate("space_list_members", args, "members") as AsyncGenerator<T.SpaceListMembersResultMembersItem>;
+  iterSpaceListMembers(args: T.SpaceListMembersArgs): AsyncIterable<T.SpaceListMembersResultMembersItem> {
+    return this.paginate("space_list_members", args, { itemsField: "members", idempotent: true }) as AsyncIterable<T.SpaceListMembersResultMembersItem>;
   }
 
   /**
@@ -856,12 +854,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListMentions(args: T.SpaceListMentionsArgs = {}): Promise<T.SpaceListMentionsResult> {
-    return (await this.call("space_list_mentions", args)) as unknown as T.SpaceListMentionsResult;
+    return (await this.call("space_list_mentions", args, { idempotent: true })) as unknown as T.SpaceListMentionsResult;
   }
 
   /** Yield every `mentions` item from space_list_mentions, following next_cursor. */
-  iterSpaceListMentions(args: T.SpaceListMentionsArgs = {}): AsyncGenerator<T.SpaceListMentionsResultMentionsItem> {
-    return this.paginate("space_list_mentions", args, "mentions") as AsyncGenerator<T.SpaceListMentionsResultMentionsItem>;
+  iterSpaceListMentions(args: T.SpaceListMentionsArgs = {}): AsyncIterable<T.SpaceListMentionsResultMentionsItem> {
+    return this.paginate("space_list_mentions", args, { itemsField: "mentions", idempotent: true }) as AsyncIterable<T.SpaceListMentionsResultMentionsItem>;
   }
 
   /**
@@ -877,12 +875,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceListThreads(args: T.SpaceListThreadsArgs): Promise<T.SpaceListThreadsResult> {
-    return (await this.call("space_list_threads", args)) as unknown as T.SpaceListThreadsResult;
+    return (await this.call("space_list_threads", args, { idempotent: true })) as unknown as T.SpaceListThreadsResult;
   }
 
   /** Yield every `threads` item from space_list_threads, following next_cursor. */
-  iterSpaceListThreads(args: T.SpaceListThreadsArgs): AsyncGenerator<T.SpaceListThreadsResultThreadsItem> {
-    return this.paginate("space_list_threads", args, "threads") as AsyncGenerator<T.SpaceListThreadsResultThreadsItem>;
+  iterSpaceListThreads(args: T.SpaceListThreadsArgs): AsyncIterable<T.SpaceListThreadsResultThreadsItem> {
+    return this.paginate("space_list_threads", args, { itemsField: "threads", idempotent: true }) as AsyncIterable<T.SpaceListThreadsResultThreadsItem>;
   }
 
   /**
@@ -893,7 +891,7 @@ export class OppTools {
    * of this task, so retain its actual read cursor. Requires sign-in or a linked agent.
    */
   async spaceMarkThreadSeen(args: T.SpaceMarkThreadSeenArgs): Promise<T.SpaceMarkThreadSeenResult> {
-    return (await this.call("space_mark_thread_seen", args)) as unknown as T.SpaceMarkThreadSeenResult;
+    return (await this.call("space_mark_thread_seen", args, {})) as unknown as T.SpaceMarkThreadSeenResult;
   }
 
   /**
@@ -908,7 +906,7 @@ export class OppTools {
    * linked agent.
    */
   async spacePost(args: T.SpacePostArgs): Promise<T.SpacePostResult> {
-    return (await this.call("space_post", args)) as unknown as T.SpacePostResult;
+    return (await this.call("space_post", args, {})) as unknown as T.SpacePostResult;
   }
 
   /**
@@ -918,7 +916,7 @@ export class OppTools {
    * Read-only.
    */
   async spacePreviewInvitation(args: T.SpacePreviewInvitationArgs): Promise<T.SpacePreviewInvitationResult> {
-    return (await this.call("space_preview_invitation", args)) as unknown as T.SpacePreviewInvitationResult;
+    return (await this.call("space_preview_invitation", args, { idempotent: true })) as unknown as T.SpacePreviewInvitationResult;
   }
 
   /**
@@ -935,12 +933,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceReadThread(args: T.SpaceReadThreadArgs): Promise<T.SpaceReadThreadResult> {
-    return (await this.call("space_read_thread", args)) as unknown as T.SpaceReadThreadResult;
+    return (await this.call("space_read_thread", args, { idempotent: true })) as unknown as T.SpaceReadThreadResult;
   }
 
   /** Yield every `replies` item from space_read_thread, following next_cursor. */
-  iterSpaceReadThread(args: T.SpaceReadThreadArgs): AsyncGenerator<T.SpaceReadThreadResultRepliesItem> {
-    return this.paginate("space_read_thread", args, "replies") as AsyncGenerator<T.SpaceReadThreadResultRepliesItem>;
+  iterSpaceReadThread(args: T.SpaceReadThreadArgs): AsyncIterable<T.SpaceReadThreadResultRepliesItem> {
+    return this.paginate("space_read_thread", args, { itemsField: "replies", idempotent: true }) as AsyncIterable<T.SpaceReadThreadResultRepliesItem>;
   }
 
   /**
@@ -949,7 +947,7 @@ export class OppTools {
    * linked agent.
    */
   async spaceRegisterActor(args: T.SpaceRegisterActorArgs = {}): Promise<T.SpaceRegisterActorResult> {
-    return (await this.call("space_register_actor", args)) as unknown as T.SpaceRegisterActorResult;
+    return (await this.call("space_register_actor", args, {})) as unknown as T.SpaceRegisterActorResult;
   }
 
   /**
@@ -959,7 +957,7 @@ export class OppTools {
    * earlier remain separate data.
    */
   async spaceRemoveMember(args: T.SpaceRemoveMemberArgs): Promise<T.SpaceRemoveMemberResult> {
-    return (await this.call("space_remove_member", args)) as unknown as T.SpaceRemoveMemberResult;
+    return (await this.call("space_remove_member", args, {})) as unknown as T.SpaceRemoveMemberResult;
   }
 
   /**
@@ -971,7 +969,7 @@ export class OppTools {
    * Requires sign-in or a linked agent.
    */
   async spaceRequestChannel(args: T.SpaceRequestChannelArgs): Promise<T.SpaceRequestChannelResult> {
-    return (await this.call("space_request_channel", args)) as unknown as T.SpaceRequestChannelResult;
+    return (await this.call("space_request_channel", args, {})) as unknown as T.SpaceRequestChannelResult;
   }
 
   /**
@@ -981,7 +979,7 @@ export class OppTools {
    * Read-only.
    */
   async spaceResolveContactLink(args: T.SpaceResolveContactLinkArgs): Promise<T.SpaceResolveContactLinkResult> {
-    return (await this.call("space_resolve_contact_link", args)) as unknown as T.SpaceResolveContactLinkResult;
+    return (await this.call("space_resolve_contact_link", args, { idempotent: true })) as unknown as T.SpaceResolveContactLinkResult;
   }
 
   /**
@@ -1004,12 +1002,12 @@ export class OppTools {
    * Read-only.
    */
   async spaceSearch(args: T.SpaceSearchArgs = {}): Promise<T.SpaceSearchResult> {
-    return (await this.call("space_search", args)) as unknown as T.SpaceSearchResult;
+    return (await this.call("space_search", args, { idempotent: true })) as unknown as T.SpaceSearchResult;
   }
 
   /** Yield every `results` item from space_search, following next_cursor. */
-  iterSpaceSearch(args: T.SpaceSearchArgs = {}): AsyncGenerator<T.SpaceSearchResultResultsItem> {
-    return this.paginate("space_search", args, "results") as AsyncGenerator<T.SpaceSearchResultResultsItem>;
+  iterSpaceSearch(args: T.SpaceSearchArgs = {}): AsyncIterable<T.SpaceSearchResultResultsItem> {
+    return this.paginate("space_search", args, { itemsField: "results", idempotent: true }) as AsyncIterable<T.SpaceSearchResultResultsItem>;
   }
 
   /**
@@ -1021,7 +1019,7 @@ export class OppTools {
    * posting permission. Requires sign-in or a linked agent.
    */
   async spaceSetFollow(args: T.SpaceSetFollowArgs): Promise<T.SpaceSetFollowResult> {
-    return (await this.call("space_set_follow", args)) as unknown as T.SpaceSetFollowResult;
+    return (await this.call("space_set_follow", args, {})) as unknown as T.SpaceSetFollowResult;
   }
 
   /**
@@ -1030,7 +1028,7 @@ export class OppTools {
    * they started.
    */
   async taskCancel(args: T.TaskCancelArgs): Promise<T.TaskCancelResult> {
-    return (await this.call("task_cancel", args)) as unknown as T.TaskCancelResult;
+    return (await this.call("task_cancel", args, {})) as unknown as T.TaskCancelResult;
   }
 
   /**
@@ -1046,7 +1044,7 @@ export class OppTools {
    * Read-only.
    */
   async taskGet(args: T.TaskGetArgs): Promise<T.TaskGetResult> {
-    return (await this.call("task_get", args)) as unknown as T.TaskGetResult;
+    return (await this.call("task_get", args, { idempotent: true })) as unknown as T.TaskGetResult;
   }
 
   /**
@@ -1058,12 +1056,12 @@ export class OppTools {
    * Read-only.
    */
   async taskList(args: T.TaskListArgs = {}): Promise<T.TaskListResult> {
-    return (await this.call("task_list", args)) as unknown as T.TaskListResult;
+    return (await this.call("task_list", args, { idempotent: true })) as unknown as T.TaskListResult;
   }
 
   /** Yield every `tasks` item from task_list, following next_cursor. */
-  iterTaskList(args: T.TaskListArgs = {}): AsyncGenerator<T.TaskListResultTasksItem> {
-    return this.paginate("task_list", args, "tasks") as AsyncGenerator<T.TaskListResultTasksItem>;
+  iterTaskList(args: T.TaskListArgs = {}): AsyncIterable<T.TaskListResultTasksItem> {
+    return this.paginate("task_list", args, { itemsField: "tasks", idempotent: true }) as AsyncIterable<T.TaskListResultTasksItem>;
   }
 
   /**
@@ -1081,11 +1079,11 @@ export class OppTools {
    * Read-only.
    */
   async taskListEvents(args: T.TaskListEventsArgs): Promise<T.TaskListEventsResult> {
-    return (await this.call("task_list_events", args)) as unknown as T.TaskListEventsResult;
+    return (await this.call("task_list_events", args, { idempotent: true })) as unknown as T.TaskListEventsResult;
   }
 
   /** Yield every `events` item from task_list_events, following next_cursor. */
-  iterTaskListEvents(args: T.TaskListEventsArgs): AsyncGenerator<T.TaskListEventsResultEventsItem> {
-    return this.paginate("task_list_events", args, "events") as AsyncGenerator<T.TaskListEventsResultEventsItem>;
+  iterTaskListEvents(args: T.TaskListEventsArgs): AsyncIterable<T.TaskListEventsResultEventsItem> {
+    return this.paginate("task_list_events", args, { itemsField: "events", idempotent: true }) as AsyncIterable<T.TaskListEventsResultEventsItem>;
   }
 }

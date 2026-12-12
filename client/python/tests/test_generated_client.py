@@ -19,23 +19,24 @@ SPACE = "s_" + "0" * 32
 
 
 class FakeTransport:
+    """Records calls; paging is the real transport's job, so paginate only records."""
+
     def __init__(self, responses: list[dict[str, Any]] | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.idempotent: list[bool | None] = []
+        self.paged: list[tuple[str, dict[str, Any], str | None, bool | None]] = []
         self.responses = list(responses or [])
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call_tool(self, name: str, arguments: dict[str, Any], *, idempotent: bool | None = None) -> dict[str, Any]:
         self.calls.append((name, dict(arguments)))
+        self.idempotent.append(idempotent)
         return self.responses.pop(0) if self.responses else {}
 
     def paginate(self, name: str, arguments: dict[str, Any], cursor_field: str = "cursor",
-                 next_field: str = "next_cursor", *, items_field: str) -> Iterator[Any]:
-        values = dict(arguments)
-        while True:
-            page = self.call_tool(name, values)
-            yield from page.get(items_field, [])
-            if not page.get(next_field):
-                return
-            values[cursor_field] = page[next_field]
+                 next_field: str = "next_cursor", items_field: str | None = None, *,
+                 idempotent: bool | None = True) -> Iterator[Any]:
+        self.paged.append((name, dict(arguments), items_field, idempotent))
+        return iter(["item"])
 
 
 class EveryToolHasAMethod(unittest.TestCase):
@@ -66,6 +67,9 @@ class EveryToolHasAMethod(unittest.TestCase):
                 else:
                     method()
                     self.assertEqual(transport.calls, [(tool["name"], {})])
+                    read_only = (tool.get("annotations") or {}).get("readOnlyHint") is True
+                    # Writes leave retry to the transport (it retries one only with an idempotency_key).
+                    self.assertEqual(transport.idempotent, [True if read_only else None])
 
     def test_cursor_paged_tools_get_an_iterator(self) -> None:
         paged = [tool["name"] for tool in SNAPSHOT
@@ -114,22 +118,18 @@ class RoundTrip(unittest.TestCase):
         transport = FakeTransport([result])
         self.assertEqual(OppTools(transport).knowledge_search(query="retry"), result)
 
-    def test_iterator_follows_next_cursor(self) -> None:
-        transport = FakeTransport([
-            {"threads": [{"thread_id": "t1"}], "next_cursor": "2026-12-11T00:00:00.000Z_t_" + "a" * 32},
-            {"threads": [{"thread_id": "t2"}]},
-        ])
-        threads = list(OppTools(transport).iter_space_list_threads(space_id=SPACE, channel_id="general"))
-        self.assertEqual([t["thread_id"] for t in threads], ["t1", "t2"])
-        self.assertEqual(len(transport.calls), 2)
-        self.assertNotIn("cursor", transport.calls[0][1])
-        self.assertTrue(transport.calls[1][1]["cursor"].endswith("_t_" + "a" * 32))
+    def test_iterator_delegates_paging_to_the_transport(self) -> None:
+        transport = FakeTransport()
+        items = list(OppTools(transport).iter_space_list_threads(space_id=SPACE, channel_id="general"))
+        self.assertEqual(items, ["item"])
+        self.assertEqual(transport.paged, [
+            ("space_list_threads", {"space_id": SPACE, "channel_id": "general"}, "threads", True)])
 
     def test_iterator_validates_before_the_first_call(self) -> None:
         transport = FakeTransport()
         with self.assertRaises(InputValidationError):
             OppTools(transport).iter_space_list_threads(space_id="nope", channel_id="general")
-        self.assertEqual(transport.calls, [])
+        self.assertEqual(transport.paged, [])
 
 
 if __name__ == "__main__":
