@@ -84,10 +84,12 @@ def _login(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) ->
     try:
         return auth.login(read_code=read_code)
     except OppError as error:
-        if not existed or error.code not in _CLAIM_GONE_CODES:
+        if error.code not in _CLAIM_GONE_CODES:
             raise
-        if auth.status()["claimed"]:  # a concurrent --replace swapped a claimed registration in: nothing to redo
+        if auth.status()["claimed"]:  # another run claimed or swapped in a registration meanwhile: nothing to redo
             return auth.status()
+        if not existed:
+            raise
         raise OppAuthError(error.code, f"{error.message} The saved registration can't be claimed; start over with "
                            f"`opp agent login {auth.agent_name} --replace`.") from error
 
@@ -111,13 +113,7 @@ def clear_leftovers(server: str, name: str) -> list[dict[str, Any]]:
 
 def _clear_leftover(auth: AgentCredentialAuth, side: AgentCredentialAuth) -> dict[str, Any] | None:
     working = _registration_id(auth.store.read())
-    try:
-        record = side.store.read()
-    except (OppError, ValueError) as error:  # unreadable (not JSON, not UTF-8): nothing in it can be revoked
-        record, outcome = None, {"registration_id": None, "error": getattr(error, "code", "credentials_corrupt"),
-                                 "kept": False}
-    else:
-        outcome = None
+    record, outcome = _read_side(side), None
     if record is not None and _registration_id(record) != working:
         outcome = {"registration_id": _registration_id(record), "error": None, "kept": False}
         try:
@@ -128,6 +124,24 @@ def _clear_leftover(auth: AgentCredentialAuth, side: AgentCredentialAuth) -> dic
                 return outcome
     side.store.path.unlink(missing_ok=True)
     return outcome
+
+
+def _read_side(side: AgentCredentialAuth) -> Any:
+    """The one reader of side files (leftovers, stale and resumed pending registrations): the record, or None when
+    there is none. A damaged file (empty, not JSON, not UTF-8) can be neither revoked from nor resumed, so it is
+    deleted, and side_file_damaged names it; running the command again starts clean (as #17 did for a pending
+    file)."""
+    try:
+        return side.store.read()
+    except (OppError, ValueError) as error:
+        if isinstance(error, OppError) and error.code != "credentials_corrupt":  # e.g. an unsafe directory: not damage
+            raise
+        side.store.path.unlink(missing_ok=True)
+        detail = error.code if isinstance(error, OppError) else type(error).__name__
+        raise OppAuthError("side_file_damaged", f"{side.store.path} was damaged ({detail}), so opp deleted it. "
+                           "Nothing in it could be revoked or resumed: a registration it held keeps any grant until "
+                           f"the account owner revokes it. Run `opp agent login {side.agent_name}` (with --replace if "
+                           "you used it) again.") from error
 
 
 def _registration_id(record: Any) -> Any:
@@ -172,9 +186,10 @@ def _pending(auth: AgentCredentialAuth, working: Any) -> AgentCredentialAuth:
 def _discard(side: AgentCredentialAuth) -> None:
     """Best effort: revoke a side file's registration, then delete the file. Only --replace touches side files,
     and it holds the replace lock."""
+    record = _read_side(side)
     try:
-        AgentCredentialAuth.revoke_registration(side.store.read())
-    except (OppError, ValueError):  # unreadable, never claimed or never swapped in; deleting it is what matters
+        AgentCredentialAuth.revoke_registration(record)
+    except OppError:  # never claimed or never swapped in; deleting it is what matters
         pass
     side.store.path.unlink(missing_ok=True)
 
@@ -188,6 +203,7 @@ def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) 
     for stale in auth.store.path.parent.glob(f".{auth.store.path.stem}.replacing-*.json"):
         if stale != pending.store.path:  # left for a registration that is no longer the working one
             _discard(_side(auth, stale.stem.split(".", 2)[2]))
+    _read_side(pending)  # a damaged one is deleted and named before it is resumed
     try:
         pending.login(read_code=read_code)
     except OppError as error:
@@ -209,8 +225,8 @@ def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) 
             except KeyboardInterrupt as error:
                 raise _revoke_unfinished(auth, old, "interrupted") from error
         os.replace(pending.store.path, auth.store.path)
-    return {**auth.status(), "swapped": True, "old_registration_id": _registration_id(old),
-            "revoke_error": revoke_error}
+    return {**auth.status(), "swapped": True, "old_saved": old is not None,
+            "old_registration_id": _registration_id(old), "revoke_error": revoke_error}
 
 
 def _revoke_unfinished(auth: AgentCredentialAuth, old: Any, code: str) -> OppAuthError:

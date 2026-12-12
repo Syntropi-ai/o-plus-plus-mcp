@@ -344,7 +344,13 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 Others you may meet:
 - `credentials_dir_unsafe`: the config directory isn't yours with mode 0700.
 - `replace_in_progress`: another `opp agent login <name> --replace` is running
-  for that agent. Finish it, or press Ctrl-C there; nothing was changed.
+  for that agent. Finish it, or press Ctrl-C there. The working credential and
+  the other run's claim are left as they were.
+- `side_file_damaged`: a hidden side file beside an agent's credential (a
+  registration waiting to be claimed, or a copy an older opp left) was
+  damaged, so opp deleted it and names it. Nothing in it could be revoked; a
+  registration it held keeps any grant until the account owner revokes it.
+  Run the same command again.
 - `invalid_request` (CLI) / `InputValidationError` (client): a generated
   method refused the arguments against the tool's input schema; nothing was
   sent.

@@ -146,7 +146,7 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     name = plain(args.name)
     for leftover in _client.clear_leftovers(server, args.name):
         copy = f"An earlier opp agent login {name} --replace left a copy of registration " \
-               f"{plain(leftover['registration_id'] or '(unreadable copy)')}"
+               f"{plain(leftover['registration_id'] or '(no id saved)')}"
         if leftover["kept"]:
             print(f"{copy}. Its revoke didn't finish ({plain(leftover['error'])}), so it may already be revoked; its "
                   "copy is kept and the next opp agent login tries again.", flush=True)
@@ -160,8 +160,10 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
                          "so and discards it).") from None
     if status.get("swapped"):
         old = f"the old registration {plain(status['old_registration_id'] or '(no id saved)')}"
+        outcome = _revoke_outcome(old, status["revoke_error"]) if status["old_saved"] else \
+            "No old registration was saved at the swap, so nothing was revoked."
         print(f"Agent {args.name!r} has a NEW registration, {plain(status.get('registration_id'))}. "
-              f"{_revoke_outcome(old, status['revoke_error'])} Put the new one in the setup file's --var for "
+              f"{outcome} Put the new one in the setup file's --var for "
               f"agents.{name}.registration_id, and the account owner approves its grant again with opp approve. It "
               f"follows nothing yet: run opp apply --as-agent {name} <file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
