@@ -1032,7 +1032,7 @@ class FakeProvider:
         return self.reply(200, {})
 
 
-class AgentLoginTests(unittest.TestCase):
+class CredentialHarness(unittest.TestCase):
     """The real AgentCredentialAuth and credential file; only the provider's HTTP is stubbed."""
 
     def setUp(self):
@@ -1072,6 +1072,9 @@ class AgentLoginTests(unittest.TestCase):
         self.assertEqual(err.splitlines(), ["opp: agent login needs an interactive terminal: the agent's person runs "
                                             "it as the agent's OS user and types the code the claim page shows"])
 
+
+
+class AgentLoginTests(CredentialHarness):
     def test_without_a_terminal_nothing_is_registered_or_started(self):
         for stdin in (io.StringIO(""), None):  # a pipe, and a closed stdin (0<&-)
             with self.subTest(stdin=stdin):
@@ -1136,6 +1139,64 @@ class AgentLoginTests(unittest.TestCase):
         self.assertEqual(self.provider.calls, [(f"{FakeProvider.BASE}/revoke",
                                                 {"token": "refresh-1", "token_type_hint": "refresh_token"})])
         self.assertFalse(retired.exists())
+
+
+class ReplaceFollowUpTests(CredentialHarness):
+    """95bd's PASS at 562025ff on #16: the fix-forward list, in its order."""
+
+    def test_a_run_killed_between_the_retired_copy_and_the_rename_never_revokes_the_working_credential(self):
+        before = self.claimed_kit()
+        tty = mock.Mock(isatty=lambda: True)
+        pid = os.fork()
+        if pid == 0:  # the run that dies: kill -9 between writing the retired copy and the rename
+            try:
+                real_replace = os.replace
+
+                def die_at_the_swap(src, dst):
+                    if str(src).endswith(".replacing.json"):
+                        os.kill(os.getpid(), 9)
+                    real_replace(src, dst)
+
+                with mock.patch("os.replace", die_at_the_swap):
+                    self.login(["kit", "--replace"], tty, ["RIGHT"])
+            finally:
+                os._exit(1)  # not reached
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFSIGNALED(status) and os.WTERMSIG(status) == 9)
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        self.assertTrue(retired.exists(), "the killed run left a copy of the working credential")
+        self.provider.calls.clear()
+        code, out, _ = self.login(["kit"], io.StringIO(""))
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertEqual([url for url, _ in self.provider.calls if url.endswith("/revoke")], [],
+                         "the working registration was not revoked")
+        self.assertFalse(retired.exists())
+        self.assertEqual(self.credential().read_bytes(), before)
+
+    def test_two_replace_runs_resuming_one_claimed_registration_swap_once(self):
+        self.claimed_kit()
+        tty = mock.Mock(isatty=lambda: True)
+        from opp_cli import _client
+        real_login = _client.AgentCredentialAuth.login
+        outputs: list = []
+        other_started = []
+
+        def login_then_let_the_other_run_finish(auth, **kwargs):
+            status = real_login(auth, **kwargs)
+            if auth.store.path.name.endswith(".replacing.json") and not other_started:
+                other_started.append(True)
+                outputs.append(self.login(["kit", "--replace"], tty, []))  # the other run: claimed, so it swaps
+            return status
+
+        with mock.patch.object(_client.AgentCredentialAuth, "login", login_then_let_the_other_run_finish):
+            code, out, err = self.login(["kit", "--replace"], tty, ["RIGHT"])
+        self.assertEqual((code, outputs[0][0]), (EXIT_OK, EXIT_OK), out + err + outputs[0][1] + outputs[0][2])
+        self.assertIn("already swapped in this new registration", out)
+        self.assertIn("The old registration agent_reg_1 was revoked.", outputs[0][1])
+        revokes = [form["token"] for url, form in self.provider.calls if url.endswith("/revoke")]
+        self.assertEqual(revokes, ["refresh-1"], "only the old registration is revoked, once")
+        self.assertEqual(json.loads(self.credential().read_text())["registration"]["id"], "agent_reg_2")
+        self.assertFalse(self.credential().with_name(".agent-kit.retired.json").exists())
 
 
 class AgentNameTests(unittest.TestCase):

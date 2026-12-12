@@ -163,7 +163,7 @@ class DocumentedCommandsRun(unittest.TestCase):
             real_serve_stdio(name, transport, stdin=mcp_input, stdout=mcp_output)
 
         with tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "OPP_CONFIG_DIR": state}), \
                 mock.patch.object(cli, "LiveSessions", lambda server: sessions[role]), \
                 mock.patch.object(cli._client, "login_owner", login_owner), \
                 mock.patch.object(AgentCredentialAuth, "register", lambda auth, replace=False: None), \
@@ -267,6 +267,23 @@ class DocumentedCommandsRun(unittest.TestCase):
         self.assertNotIn("! ", final_plan, "the owner approved the grant")
         self.assert_agents_set_their_own_follows()
 
+    def test_the_documented_commands_never_touch_the_callers_config_directory(self) -> None:
+        """A retired credential in the developer's own config would otherwise be revoked at the real provider."""
+        with tempfile.TemporaryDirectory() as real:
+            planted = Path(real) / "credentials" / "qa.agent.syntropi.ai" / ".agent-kit.retired.json"
+            planted.parent.mkdir(parents=True, mode=0o700)
+            os.chmod(planted.parent.parent, 0o700)
+            record = {"kind": "agent", "revocation_endpoint": "https://auth.example.test/revoke",
+                      "registration": {"id": "agent_reg_real", "identity": {"refresh_token": {"value": "real"}}}}
+            planted.write_text(json.dumps(record))
+            sent: list[str] = []
+            with mock.patch.dict(os.environ, {"OPP_CONFIG_DIR": real}), \
+                    mock.patch("opp_client.auth._http.post_form", lambda url, form, **_: sent.append(url)):
+                self.run_documented(BUILDER)
+                self.run_documented(SKILL)
+            self.assertEqual(sent, [])
+            self.assertEqual(json.loads(planted.read_text()), record)
+
     def test_agent_cannot_run_the_owner_steps(self) -> None:
         """What the docs tell agents not to do: plan, apply or approve without the owner, or log in with no terminal."""
         for doc in DOCS:
@@ -277,7 +294,9 @@ class DocumentedCommandsRun(unittest.TestCase):
                     fake = FakeServer()
                     out = io.StringIO()
                     argv = [str(REPO / a) if a.startswith("examples/") else a for a in argv]
-                    with mock.patch.object(cli, "LiveSessions", lambda server: AgentSessions(fake)), \
+                    with tempfile.TemporaryDirectory() as config, \
+                            mock.patch.dict(os.environ, {"OPP_CONFIG_DIR": config}), \
+                            mock.patch.object(cli, "LiveSessions", lambda server: AgentSessions(fake)), \
                             mock.patch.object(AgentCredentialAuth, "register", lambda auth, replace=False: None), \
                             mock.patch.object(AgentCredentialAuth, "status",
                                               lambda auth: {"claimed": False, "registration_id": None}), \

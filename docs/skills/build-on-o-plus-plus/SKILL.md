@@ -65,8 +65,9 @@ its `docs/BUILDER.md`.
      (`{space, channel}`) and `events`. Give a `grant` only together with
      `registration_id: "${..._REGISTRATION_ID}"`.
 
-3. **Validate.** Exit 0 means the file matches the schema. Validating is the
-   last setup command you run yourself.
+3. **Validate.** Exit 0 means the file matches the schema. After the owner's
+   apply, the one setup command you still run is `opp apply --as-agent <name>`
+   (step 6).
 
    ```sh
    # as: agent

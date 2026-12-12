@@ -110,6 +110,9 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
         status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
     except EOFError:  # end of input at the code prompt of a real terminal
         raise SystemExit("opp: claim abandoned; nothing changed. Run the same command again to resume.") from None
+    if status.get("swapped_by_another_run"):
+        print(f"Another `opp agent login {plain(args.name)} --replace` already swapped in this new registration; "
+              "it said what the old one needs.")
     if args.replace and status.get("old_registration_id"):
         old = plain(status["old_registration_id"])
         revoked = (f"The old registration {old} was revoked." if status.get("revoke_error") is None else
