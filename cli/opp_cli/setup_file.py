@@ -124,6 +124,11 @@ def schema() -> dict[str, Any]:
     return json.loads(importlib.resources.files("opp_cli").joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8"))
 
 
+def is_key(text: str) -> bool:
+    """A setup-file key, as the schema defines it: what a linked agent's name must be to be named in a file."""
+    return jsonschema.Draft202012Validator(schema()["$defs"]["key"]).is_valid(text)
+
+
 def _check_references(data: dict[str, Any]) -> None:
     spaces = data.get("spaces", {})
 
@@ -187,7 +192,8 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
     if not isinstance(raw, dict):
         raise SetupError("a setup file is a YAML or JSON object")
     used: dict[str, list[str]] = {}
-    data = _join_surrogates(_substitute(raw, variables or {}, used))
+    # Joined before substituting, so From --var paths show a hosted name as the plan does; and after, for --var values.
+    data = _join_surrogates(_substitute(_join_surrogates(raw), variables or {}, used))
     _trim_free_text(data)
     errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
     if errors:

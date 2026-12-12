@@ -52,6 +52,11 @@ def apply(plan: Plan, sessions: Sessions, setup_path: str, out: TextIO | None = 
         except OppToolError as error:
             hint = " Run apply signed in as the account owner (opp login)." if error.code == "person_required" else ""
             print(f"x {action.summary}: {plain(error.code)}: {plain(error.message)}.{hint}", file=out)
+            if error.code == SETUP_DELETED and action.rebuild_after_delete is not None:
+                print(f"apply stopped after {changed} change(s): this file's {MAX_RECREATE_GENERATIONS} create keys for "
+                      "that setup are used up (each made a setup that was then deleted). Rename the setup or change "
+                      "the file to get new keys.", file=out)
+                return EXIT_ERROR
             print(f"apply stopped after {changed} change(s); run it again to continue.", file=out)
             return EXIT_ERROR
         if action.record is not None:

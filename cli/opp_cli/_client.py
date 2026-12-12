@@ -9,6 +9,7 @@ change, only this file changes.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable
 
 from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, DeviceCodeAuth, InputValidationError,
@@ -17,7 +18,7 @@ from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, 
 from . import __version__
 
 __all__ = ["PROTOCOL_VERSION", "InputValidationError", "OppAuthError", "OppError", "OppToolError", "OppTools", "ToolTransport", "Transport", "agent_transport",
-           "call_tool_raw", "check_arguments", "list_tools", "login_agent", "login_owner", "owner_transport", "server_host"]
+           "call_tool_raw", "check_arguments", "list_tools", "agent_status", "login_agent", "login_owner", "owner_transport", "server_host"]
 
 # Events go through the generated OppTools.space_set_event_subscription / space_pull_events (SYN-300), which
 # check arguments against the tool schema and mark both calls safe to retry.
@@ -53,14 +54,49 @@ def login_owner(server: str) -> None:
     DeviceCodeAuth(server, client_name="opp").login()
 
 
+def agent_status(server: str, name: str) -> dict[str, Any]:
+    """The saved registration's status, read from disk only: nothing is sent."""
+    return AgentCredentialAuth(server, agent_name=name).status()
+
+
 def login_agent(server: str, name: str, *, replace: bool = False,
                 read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
-    """Register the agent if needed (a new registration with replace) and have its person claim it;
-    returns the client's status. read_code reads the code from the claim page."""
+    """Register the agent if needed and have its person claim it; returns the client's status.
+    With replace, a saved registration is swapped for a new one only once that one is claimed (see _replace).
+    read_code reads the code from the claim page."""
     auth = AgentCredentialAuth(server, agent_name=name)
-    if replace:
-        auth.register(replace=True)
+    if replace and auth.has_credential():
+        return _replace(auth, read_code)
     return auth.login(read_code=read_code)
+
+
+def _side(auth: AgentCredentialAuth, label: str) -> AgentCredentialAuth:
+    """The same agent on a hidden file beside its credential (no agent name can start with a dot)."""
+    path = auth.store.path
+    return AgentCredentialAuth(auth.resource, agent_name=auth.agent_name,
+                               store=CredentialStore(path.with_name(f".{path.stem}.{label}.json")))
+
+
+def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+    """Register and claim the new registration in a side file while the working credential stays in place, then
+    move it over the credential in one rename and revoke the old registration (best effort). A claim the person
+    abandons leaves the working credential as it was; the next --replace resumes the side file's registration."""
+    pending, retired = _side(auth, "replacing"), _side(auth, "retired")
+    pending.login(read_code=read_code)
+    with auth.store.locked():
+        old = auth.store.read()
+        if old is not None:
+            retired.store.write(old)
+        os.replace(pending.store.path, auth.store.path)
+    replaced: dict[str, Any] = {"old_registration_id": ((old or {}).get("registration") or {}).get("id"),
+                                "revoke_error": None}
+    if old is not None:
+        try:
+            retired.revoke()  # deletes the retired copy once the provider has revoked it
+        except OppError as error:
+            replaced["revoke_error"] = error.code
+            retired.store.path.unlink(missing_ok=True)  # never leave a second copy of a secret behind
+    return {**auth.status(), **replaced}
 
 
 def server_host(server: str) -> str:

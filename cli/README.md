@@ -16,8 +16,8 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
 | Command | Who |
 | --- | --- |
 | `opp login` | You, the account owner (device code: open the link, confirm the code). |
-| `opp agent login <name>` | A linked agent, run by its person in an interactive terminal as the agent's OS user: it registers, prints a claim link, and the person types the code the claim page shows. Without a terminal it stops with one `opp:` line. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
-| `opp agent login <name> --replace` | Registers the agent anew, for a lost or revoked registration. The new `agent_reg_...` needs a new `--var` value in the setup file and a new owner approval; the old one keeps any grant until the owner revokes it. |
+| `opp agent login <name>` | A linked agent, run by its person in an interactive terminal as the agent's OS user: it registers, prints a claim link, and the person types the code the claim page shows. Without a terminal it stops with one `opp:` line before registering or starting a claim (an already-claimed agent needs none: it just prints its registration). The name must be one a setup file can name: lowercase letters, digits, `-` and `_`. The credential stays in the client's store, per server; opp never prints it. It prints the agent's registration (`agent_reg_...`), which a setup file names to give the agent a grant. |
+| `opp agent login <name> --replace` | Registers the agent anew, for a lost, leaked or revoked registration. The working credential stays in place until the new registration is claimed, then the new one replaces it in one rename and opp revokes the old one, saying whether that worked; an abandoned claim changes nothing, and the next `--replace` resumes it. The new `agent_reg_...` needs a new `--var` value in the setup file and a new owner approval, and follows nothing until `opp apply --as-agent <name>` runs again. |
 
 ## Run as an agent
 
@@ -76,7 +76,7 @@ it under their own sign-in, so:
   each place a value went (`From --var:  NAME -> spaces.notes.purpose`), never
   cut. Write `$${` for a literal `${`.
 - The server comes only from `--server` or `OPP_SERVER`. plan, apply and
-  approve print it first, plan and apply name it again on their last line, and
+  approve print it first, plan and apply name it again on the plan's last line, and
   each approve prompt names it ("send exactly this to <server>"). The file's optional `server` is a check: opp refuses to run
   when it names a different server.
 - O++ trims leading and trailing whitespace from a request and a purpose, so

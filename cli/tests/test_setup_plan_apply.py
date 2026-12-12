@@ -994,64 +994,186 @@ class AgentOwnFollowsTests(unittest.TestCase):
         self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit` as that agent\n")
 
 
-class FakeAgentAuth:
-    """opp_client.AgentCredentialAuth's login surface, recording what opp asked of it."""
-    calls: list = []
-    claimed = False
+class FakeProvider:
+    """WorkOS agent registration as the real AgentCredentialAuth calls it: every request recorded."""
+    BASE = "https://auth.example.test"
+    META = {"issuer": BASE, "token_endpoint": f"{BASE}/token", "revocation_endpoint": f"{BASE}/revoke",
+            "agent_auth": {"identity_types_supported": ["anonymous"], "identity_endpoint": f"{BASE}/identity",
+                           "claim_endpoint": f"{BASE}/claim"}}
 
-    def __init__(self, server, agent_name):
-        self.name = agent_name
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.registered = 0
 
-    def register(self, *, replace=False):
-        FakeAgentAuth.calls.append(("register", replace))
+    @staticmethod
+    def reply(status: int, body: dict):
+        from opp_client._http import HttpResponse
+        return HttpResponse(status, {}, json.dumps(body).encode())
 
-    def login(self, *, read_code=None):
-        FakeAgentAuth.calls.append(("login",))
-        if not FakeAgentAuth.claimed:
-            assert read_code is not None
-            read_code("Code shown on the claim page: ")
-        replaced = ("register", True) in FakeAgentAuth.calls
-        return {"claimed": True, "registration_id": "agent_reg_new" if replaced else "agent_reg_kit"}
+    def post_json(self, url, payload, **_):
+        self.calls.append((url, dict(payload)))
+        if url.endswith("/identity"):
+            self.registered += 1
+            n = self.registered
+            return self.reply(200, {"id": f"agent_reg_{n}", "identity": {"assertion": f"assertion-{n}"},
+                                    "claim": {"token": f"claim-{n}"}})
+        if url.endswith("/claim"):
+            return self.reply(200, {"attempt": {"verification_uri": f"{self.BASE}/claim/page"}})
+        if url.endswith("/claim/complete"):
+            if payload["user_code"] != "RIGHT":
+                return self.reply(400, {"error": "invalid_user_code", "error_description": "That code is wrong."})
+            n = payload["claim_token"].split("-")[1]
+            return self.reply(200, {"id": f"agent_reg_{n}", "identity": {
+                "assertion": f"assertion-{n}", "refresh_token": {"value": f"refresh-{n}"}}})
+        raise AssertionError(url)
+
+    def post_form(self, url, form, **_):
+        self.calls.append((url, dict(form)))
+        return self.reply(200, {})
 
 
 class AgentLoginTests(unittest.TestCase):
-    def login(self, argv, stdin, claimed=False):
+    """The real AgentCredentialAuth and credential file; only the provider's HTTP is stubbed."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = Path(directory.name)
+        self.provider = FakeProvider()
+        from opp_client import auth
+        for patch in (mock.patch.dict(os.environ, {"OPP_CONFIG_DIR": str(self.config), "OPP_SERVER": ""}),
+                      mock.patch.object(auth, "discover", lambda resource: FakeProvider.META),
+                      mock.patch.object(auth._http, "post_json", self.provider.post_json),
+                      mock.patch.object(auth._http, "post_form", self.provider.post_form)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def credential(self) -> Path:
+        from opp_client import CredentialStore
+        return CredentialStore.for_resource(SERVER, "agent-kit").path
+
+    def login(self, argv, stdin, codes=()):
         from opp_cli import main as cli
-        FakeAgentAuth.calls, FakeAgentAuth.claimed = [], claimed
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(cli._client, "AgentCredentialAuth", FakeAgentAuth), mock.patch("sys.stdin", stdin), \
+        with mock.patch("sys.stdin", stdin), mock.patch("builtins.input", side_effect=list(codes)), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             code = cli.main(["--server", SERVER, "agent", "login", *argv])
         return code, out.getvalue(), err.getvalue()
 
-    def test_without_a_terminal_it_stops_with_one_line(self):
-        code, out, err = self.login(["kit"], io.StringIO(""))
+    def claimed_kit(self) -> bytes:
+        tty = mock.Mock(isatty=lambda: True)
+        self.assertEqual(self.login(["kit"], tty, ["RIGHT"])[0], EXIT_OK)
+        self.provider.calls.clear()
+        return self.credential().read_bytes()
+
+    def assert_needs_terminal(self, result):
+        code, out, err = result
         self.assertEqual((code, out), (EXIT_ERROR, ""))
-        self.assertEqual(err.splitlines(), [err.strip()])
-        self.assertIn("opp: agent login needs an interactive terminal", err)
+        self.assertEqual(err.splitlines(), ["opp: agent login needs an interactive terminal: the agent's person runs "
+                                            "it as the agent's OS user and types the code the claim page shows"])
+
+    def test_without_a_terminal_nothing_is_registered_or_started(self):
+        for stdin in (io.StringIO(""), None):  # a pipe, and a closed stdin (0<&-)
+            with self.subTest(stdin=stdin):
+                self.assert_needs_terminal(self.login(["kit"], stdin))
+                self.assertEqual(self.provider.calls, [])
+                self.assertFalse(self.credential().exists())
+
+    def test_replace_without_a_terminal_keeps_the_claimed_credential(self):
+        before = self.claimed_kit()
+        for stdin in (io.StringIO(""), None):
+            with self.subTest(stdin=stdin):
+                self.assert_needs_terminal(self.login(["kit", "--replace"], stdin))
+                self.assertEqual(self.provider.calls, [])
+                self.assertEqual(self.credential().read_bytes(), before)
+
+    def test_an_already_claimed_agent_needs_no_terminal(self):
+        self.claimed_kit()
+        code, out, _ = self.login(["kit"], io.StringIO(""))
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("agent_reg_1", out)
+        self.assertEqual(self.provider.calls, [])
 
     def test_end_of_input_at_the_code_prompt_is_one_line(self):
-        tty = mock.Mock(isatty=lambda: True)
-        with mock.patch("builtins.input", side_effect=EOFError):
-            code, _, err = self.login(["kit"], tty)
+        code, _, err = self.login(["kit"], mock.Mock(isatty=lambda: True), [EOFError])
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("opp: agent login needs an interactive terminal", err)
         self.assertNotIn("Traceback", err)
 
-    def test_an_already_claimed_agent_needs_no_terminal(self):
-        code, out, _ = self.login(["kit"], io.StringIO(""), claimed=True)
-        self.assertEqual(code, EXIT_OK)
-        self.assertIn("agent_reg_kit", out)
-
-    def test_replace_registers_anew_and_says_what_the_new_registration_needs(self):
-        code, out, _ = self.login(["kit", "--replace"], io.StringIO(""), claimed=True)
-        self.assertEqual(code, EXIT_OK)
-        self.assertEqual(FakeAgentAuth.calls[0], ("register", True))
+    def test_an_abandoned_replace_keeps_the_old_credential_and_the_next_one_finishes_it(self):
+        before = self.claimed_kit()
+        tty = mock.Mock(isatty=lambda: True)
+        for codes in ([EOFError], [KeyboardInterrupt], ["wrong"] * 3):
+            with self.subTest(codes=codes):
+                self.assertNotEqual(self.login(["kit", "--replace"], tty, codes)[0], EXIT_OK)
+                self.assertEqual(self.credential().read_bytes(), before)
+        self.assertEqual(self.provider.registered, 2, "every abandoned try resumed the same new registration")
+        code, out, _ = self.login(["kit", "--replace"], tty, ["RIGHT"])
+        self.assertEqual(code, EXIT_OK, out)
+        saved = json.loads(self.credential().read_text())
+        self.assertEqual((saved["registration"]["id"], saved["claimed"]), ("agent_reg_2", True))
+        self.assertEqual(self.provider.calls[-1], (f"{FakeProvider.BASE}/revoke",
+                                                   {"token": "refresh-1", "token_type_hint": "refresh_token"}))
+        self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"),
+                         ["agent-kit.json"], "no side copy of a secret is left")
         self.assertIn("NEW registration", out)
-        self.assertIn("--var", out)
-        self.assertIn("opp approve", out)
-        self.assertIn("agent_reg_new", out)
+        self.assertIn("The old registration agent_reg_1 was revoked.", out)
+        self.assertIn("opp apply --as-agent kit <file>", out)
+        self.assertIn("agent_reg_2", out)
 
+    def test_a_failed_revoke_is_said_and_leaves_no_copy(self):
+        self.claimed_kit()
+        self.provider.post_form = lambda url, form, **_: FakeProvider.reply(503, {"error": "unavailable"})
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", self.provider.post_form):
+            code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("could NOT be revoked (unavailable)", out)
+        self.assertEqual([p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"],
+                         ["agent-kit.json"])
+
+
+class AgentNameTests(unittest.TestCase):
+    def test_an_empty_or_blank_agent_name_is_refused_before_anything(self):
+        class NoOwner(FakeSessions):
+            def owner(self):
+                raise AssertionError("the owner's sign-in was opened")
+
+        for command in ("plan", "apply"):
+            for name in ("", "  ", "Kit", "kit\n"):
+                with self.subTest(command=command, name=name):
+                    server = FakeServer()
+                    assert_refused(self, "^opp: agent name .* isn't one a setup file can name", server,
+                                   [command, "--server", SERVER, "--as-agent", name, "FILE"], NOTES,
+                                   {"GITHUB_TOKEN": "x"}, sessions=NoOwner)
+                    self.assertEqual(server.calls, [])
+        for argv in (["agent", "login", ""], ["agent", "mcp", " "], ["agent", "run", "", "--on-event", "true"]):
+            with self.subTest(argv=argv):
+                assert_refused(self, "^opp: agent name", FakeServer(), ["--server", SERVER, *argv], NOTES)
+
+
+class Pass2f6162Tests(unittest.TestCase):
+    """95bd's FIX FIRST at 2f6162a8 on #16: the NITs (items 1 and 2 are AgentLoginTests and AgentNameTests)."""
+
+    def test_past_the_recreate_cap_apply_says_the_keys_are_used_up(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        with mock.patch("opp_cli.apply.MAX_RECREATE_GENERATIONS", 1):
+            server.delete_setup(server.setups[0]["id"])
+            run_apply(server, setup=hosted())  # generation 1
+            server.delete_setup(server.setups[0]["id"])
+            out = io.StringIO()
+            code = apply(build_plan(hosted(), FakeSessions(server)), FakeSessions(server), "f", out)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("create keys for that setup are used up", out.getvalue())
+        self.assertIn("Rename the setup or change the file", out.getvalue())
+        self.assertNotIn("run it again", out.getvalue())
+
+    def test_a_var_path_shows_an_escaped_hosted_name_as_the_plan_does(self):
+        text = HOSTED.replace("  study-curator:", '  "study-\\ud83d\\ude80":').replace(
+            "Curate finished studies into knowledge.", '"Curate for ${WHO}."')
+        setup = parse(text, {"WHO": "me"})
+        self.assertEqual(setup.variables, {"WHO": ("hosted_agents['study-\U0001f680'].request",)})
 
 
 class PassD5e81Tests(unittest.TestCase):

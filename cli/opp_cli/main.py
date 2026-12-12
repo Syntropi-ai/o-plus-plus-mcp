@@ -12,7 +12,7 @@ from .display import SafeText, plain
 from .apply import EXIT_ERROR, EXIT_OK
 
 EXIT_INTERRUPTED = 130  # the shell's convention for Ctrl-C
-from .setup_file import Setup, SetupError, load
+from .setup_file import Setup, SetupError, is_key, load
 
 if TYPE_CHECKING:
     from .agent import EventRunner
@@ -85,21 +85,40 @@ NEEDS_TERMINAL = ("opp: agent login needs an interactive terminal: the agent's p
                   "and types the code the claim page shows")
 
 
+def _has_terminal() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()  # stdin is None when it was closed (0<&-)
+
+
 def _read_claim_code(prompt: str) -> str:
-    if not sys.stdin.isatty():
+    if not _has_terminal():
         raise SystemExit(NEEDS_TERMINAL)
     return input(prompt)
 
 
+def _check_agent_name(name: str) -> None:
+    if not is_key(name):
+        raise SystemExit(f"opp: agent name {name!r} isn't one a setup file can name: 1-63 lowercase letters, digits, "
+                         "- or _, starting with a letter or digit")
+
+
 def cmd_agent_login(args: argparse.Namespace) -> int:
+    server = _server(args)
+    # Before anything is registered or a claim started: without a terminal nobody can type the claim code.
+    if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
+        raise SystemExit(NEEDS_TERMINAL)
     try:
-        status = _client.login_agent(_server(args), args.name, replace=args.replace, read_code=_read_claim_code)
+        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
     except EOFError:
         raise SystemExit(NEEDS_TERMINAL) from None
-    if args.replace:
+    if args.replace and status.get("old_registration_id"):
+        old = plain(status["old_registration_id"])
+        revoked = (f"The old registration {old} was revoked." if status.get("revoke_error") is None else
+                   f"The old registration {old} could NOT be revoked ({plain(status['revoke_error'])}); it keeps any "
+                   "grant until the owner revokes it.")
         print(f"Agent {args.name!r} has a NEW registration. Put it in the setup file's --var for "
               f"agents.{plain(args.name)}.registration_id, and the account owner approves its grant again with "
-              "opp approve. The old registration keeps any grant until the owner revokes it.")
+              f"opp approve. {revoked} The new registration follows nothing yet: run opp apply --as-agent "
+              f"{plain(args.name)} <file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "
@@ -159,7 +178,7 @@ def _run_events(runner: "EventRunner", once: bool) -> int:
 def _plan(args: argparse.Namespace, setup: Setup, sessions: LiveSessions) -> "Plan":
     from .plan import build_agent_plan, build_plan
 
-    return build_agent_plan(setup, sessions, args.as_agent) if args.as_agent else build_plan(setup, sessions)
+    return build_agent_plan(setup, sessions, args.as_agent) if args.as_agent is not None else build_plan(setup, sessions)
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -271,6 +290,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _main(argv: Sequence[str] | None) -> int:
     args = parser().parse_args(argv)
     try:
+        for name in (getattr(args, "name", None), getattr(args, "as_agent", None)):
+            if name is not None:  # "" too: an empty --as-agent must never fall through to the owner's plan
+                _check_agent_name(name)
         return args.run(args)
     except SystemExit as stop:  # opp's own one-line refusals, printed here so they pass through SafeText
         if isinstance(stop.code, str):
