@@ -140,8 +140,16 @@ Python.
 - To start over (a lost, leaked or refused registration), the person runs
   `opp agent login <name> --replace --server ...` in an interactive terminal as
   the agent's OS user. The working credential stays in place until the new
-  registration is claimed; then opp swaps it in and revokes the old one,
-  saying whether that worked. An abandoned claim changes nothing.
+  registration is claimed. Then opp tries to revoke the old one and, unless
+  that revoke didn't finish, swaps the new one in. If it didn't finish (no
+  connection, 408, 429 or 5xx, Ctrl-C), nothing is swapped, but the old
+  registration may already be revoked: run `--replace` again at once, and it
+  retries with the same claimed registration. Any other answer swaps: if the
+  old registration could NOT be revoked, opp says so with the code; it may
+  still work and keeps any grant until the account owner revokes it. An
+  abandoned claim keeps the working credential, and the same command resumes
+  it. One `--replace` per agent runs at a time, even when no credential is
+  saved.
 - A new registration is a new `agent_reg_...`. The owner then passes the new
   `--var` value and approves its grant again with `opp approve`.
 - **Follows belong to the registration, not the name.** The new identity
@@ -335,10 +343,14 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 
 Others you may meet:
 - `credentials_dir_unsafe`: the config directory isn't yours with mode 0700.
-- `retired_not_revoked`: an earlier `opp agent login --replace` couldn't yet
-  revoke the old registration (the sign-in service didn't answer). Its copy is
-  kept; run the command again once the service answers. Any `opp agent login`
-  retries the revoke first.
+- `replace_in_progress`: another `opp agent login <name> --replace` is running
+  for that agent. Finish it, or press Ctrl-C there. The working credential and
+  the other run's claim are left as they were.
+- `side_file_damaged`: a hidden side file beside an agent's credential (a
+  registration waiting to be claimed, or a copy an older opp left) was
+  damaged, so opp deleted it and names it. Nothing in it could be revoked; a
+  registration it held keeps any grant until the account owner revokes it.
+  Run the same command again.
 - `invalid_request` (CLI) / `InputValidationError` (client): a generated
   method refused the arguments against the tool's input schema; nothing was
   sent.

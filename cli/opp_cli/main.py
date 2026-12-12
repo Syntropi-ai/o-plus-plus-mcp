@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from . import __version__, _client
 from .display import SafeText, plain
@@ -74,6 +74,8 @@ def _load(args: argparse.Namespace) -> Setup:
         return load(args.file, _variables(args.var))
     except SetupError as error:
         raise SystemExit(f"opp: {args.file}: {error}") from error
+    except UnicodeDecodeError:
+        raise SystemExit(f"opp: {args.file}: not valid UTF-8; save the setup file as UTF-8") from None
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -123,16 +125,17 @@ def _check_agent_name(args: argparse.Namespace, name: str) -> None:
     raise SystemExit(rule)
 
 
-def _retired_line(label: str, result: dict[str, Any]) -> str:
-    registration = plain(result["registration_id"] or "(unreadable copy)")
-    error = plain(result["error"])
-    if result["outcome"] == "revoked":
-        return f"{label} {registration}: revoked."
-    if result["outcome"] == "kept":
-        return (f"{label} {registration}: could NOT be revoked yet ({error}); its copy is kept and the next "
-                "opp agent login tries again.")
-    return (f"{label} {registration}: could NOT be revoked ({error}) and its copy was deleted; it keeps any grant "
-            "until the owner revokes it.")
+def _revoke_outcome(named: str, error: str | None) -> str:
+    """One sentence on what is known about a revoke the provider answered. Under RFC 7009 a provider accepts a
+    revoke of a token it doesn't know, so its acceptance is reported as that, not as proof."""
+    if error is None:
+        return f"The sign-in service accepted the revoke of {named}."
+    if error == "invalid_token":
+        return f"The sign-in service says {named} is already revoked (invalid_token)."
+    why = "not_revocable: it names no https revocation endpoint or no token, so nothing was sent" if error == "not_revocable" \
+        else plain(error)
+    return (f"{named[0].upper()}{named[1:]} could NOT be revoked ({why}); it may still work, and keeps any grant "
+            "until the account owner revokes it.")
 
 
 def cmd_agent_login(args: argparse.Namespace) -> int:
@@ -141,26 +144,28 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
         raise SystemExit(NEEDS_TERMINAL)
     name = plain(args.name)
-
-    def announce_new_registration(swapped: dict[str, Any]) -> None:
-        print(f"Agent {args.name!r} has a NEW registration, {plain(swapped.get('registration_id'))}. Put it in the "
-              f"setup file's --var for agents.{name}.registration_id, and the account owner approves its grant again "
-              f"with opp approve. It follows nothing yet: run opp apply --as-agent {name} <file> again.", flush=True)
-
+    for leftover in _client.clear_leftovers(server, args.name):
+        copy = f"An earlier opp agent login {name} --replace left a copy of registration " \
+               f"{plain(leftover['registration_id'] or '(no id saved)')}"
+        if leftover["kept"]:
+            print(f"{copy}. Its revoke didn't finish ({plain(leftover['error'])}), so it may already be revoked; its "
+                  "copy is kept and the next opp agent login tries again.", flush=True)
+        else:
+            print(f"{copy}; the copy is deleted. {_revoke_outcome('that registration', leftover['error'])}", flush=True)
     try:
-        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code,
-                                     on_swapped=announce_new_registration)
+        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
     except EOFError:  # end of input at the code prompt of a real terminal
         raise SystemExit("opp: claim abandoned. The credential you were using is unchanged; the registration waiting "
                          "to be claimed is kept, and the same command resumes it (if its claim has expired, opp says "
                          "so and discards it).") from None
-    if status.get("swapped_by_another_run"):
-        print(f"Another `opp agent login {name} --replace` already swapped in this new registration; "
-              "it said what the old one needs.")
-    for label, result in (("An earlier --replace retired", status.get("leftover")),
-                          ("The old registration", status.get("revoke"))):
-        if result is not None:
-            print(_retired_line(label, result))
+    if status.get("swapped"):
+        old = f"the old registration {plain(status['old_registration_id'] or '(no id saved)')}"
+        outcome = _revoke_outcome(old, status["revoke_error"]) if status["old_saved"] else \
+            "No old registration was saved at the swap, so nothing was revoked."
+        print(f"Agent {args.name!r} has a NEW registration, {plain(status.get('registration_id'))}. "
+              f"{outcome} Put the new one in the setup file's --var for "
+              f"agents.{name}.registration_id, and the account owner approves its grant again with opp approve. It "
+              f"follows nothing yet: run opp apply --as-agent {name} <file> again.")
     state = "claimed by its person" if status.get("claimed") else "registered, not yet claimed"
     print(f"Agent {args.name!r} is {state}. Its credential stays in the client's credential store.")
     print(f"Its registration is {plain(status.get('registration_id'))}: name it as agents.{args.name}.registration_id in a "

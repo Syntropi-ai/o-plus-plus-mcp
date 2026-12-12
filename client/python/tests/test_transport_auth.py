@@ -695,6 +695,30 @@ class ClientContractTests(Base):
         self.state.tools["t"] = lambda args, i: FakeOpp.ok({"ok": True})
         self.assertEqual(self.transport(auth).call_tool("t", {}), {"ok": True})
 
+    def test_revoke_registration_revokes_a_record_and_leaves_its_file(self) -> None:
+        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+                                   clock=self.clock.time)
+        with redirect_stderr(io.StringIO()):
+            auth.login(read_code=lambda prompt: "RIGHT-CODE", on_prompt=lambda uri: None)
+        saved = auth.store.read()
+        assert saved is not None
+        AgentCredentialAuth.revoke_registration(saved)
+        self.assertEqual(self.state.revoke_requests, [{"token": "agent-refresh-0", "token_type_hint": "refresh_token"}])
+        self.assertEqual(auth.store.read(), saved, "no file is changed")
+        registration = saved["registration"]
+        unclaimed = {**saved, "registration": {**registration, "identity": {"assertion": "an-assertion"}}}
+        AgentCredentialAuth.revoke_registration(unclaimed)  # no refresh token: the assertion, named as such
+        self.assertEqual(self.state.revoke_requests[-1], {"token": "an-assertion",
+                                                          "token_type_hint": "identity_assertion"})
+        for record in ({**saved, "revocation_endpoint": None}, {**saved, "revocation_endpoint": "nonsense"},
+                       {**saved, "revocation_endpoint": "http://auth.example.test/revoke"}, ["not", "a", "record"],
+                       {**saved, "registration": {**registration, "identity": "not a mapping"}},
+                       {**saved, "registration": {**registration, "identity": {"refresh_token": "flat"}}}):
+            with self.subTest(record=record), self.assertRaises(OppAuthError) as ctx:
+                AgentCredentialAuth.revoke_registration(record)
+            self.assertEqual(ctx.exception.code, "not_revocable")
+        self.assertEqual(len(self.state.revoke_requests), 2, "nothing sent for a record that can't be revoked")
+
 
 if __name__ == "__main__":
     unittest.main()

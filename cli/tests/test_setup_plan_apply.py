@@ -1005,7 +1005,9 @@ class FakeProvider:
         self.calls: list[tuple[str, dict]] = []
         self.registered = 0
         self.claim_reply: tuple[int, dict] = (200, {"attempt": {"verification_uri": f"{self.BASE}/claim/page"}})
-        self.revoke_reply: tuple[int, dict] = (200, {})
+        self.revoke_reply: tuple[int, dict] | BaseException = (200, {})
+        self.revoked_tokens: set[str] = set()
+        self.refused_assertions: set[str] = set()  # token exchanges answered invalid_grant
 
     @staticmethod
     def reply(status: int, body: dict):
@@ -1014,6 +1016,10 @@ class FakeProvider:
 
     def post_json(self, url, payload, **_):
         self.calls.append((url, dict(payload)))
+        if url.endswith("/identity") and payload.get("type") == "refresh":  # rotates the identity's refresh token
+            n = payload["refresh_token"].split("-")[1]
+            return self.reply(200, {"id": f"agent_reg_{n}", "identity": {
+                "assertion": f"assertion-{n}r", "refresh_token": {"value": f"{payload['refresh_token']}r"}}})
         if url.endswith("/identity"):
             self.registered += 1
             n = self.registered
@@ -1031,11 +1037,21 @@ class FakeProvider:
 
     def post_form(self, url, form, **_):
         self.calls.append((url, dict(form)))
+        if url.endswith("/token"):
+            if form["assertion"] in self.refused_assertions:
+                return self.reply(400, {"error": "invalid_grant"})
+            return self.reply(200, {"access_token": f"access-for-{form['assertion']}", "expires_in": 300})
+        assert url.endswith("/revoke"), url
         if isinstance(self.revoke_reply, BaseException):
             raise self.revoke_reply
+        if form["token"] in self.revoked_tokens:
+            return self.reply(400, {"error": "invalid_token"})
+        if 200 <= self.revoke_reply[0] < 300:
+            self.revoked_tokens.add(form["token"])
         return self.reply(*self.revoke_reply)
 
     def revoked(self) -> list[str]:
+        """Every revoke request sent, refused or not."""
         return [form["token"] for url, form in self.calls if url.endswith("/revoke")]
 
 
@@ -1128,166 +1144,564 @@ class AgentLoginTests(CredentialHarness):
         self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"),
                          ["agent-kit.json"], "no side copy of a secret is left")
         self.assertIn("NEW registration", out)
-        self.assertIn("The old registration agent_reg_1: revoked.", out)
+        self.assertIn("The sign-in service accepted the revoke of the old registration agent_reg_1.", out)
         self.assertIn("opp apply --as-agent kit <file>", out)
         self.assertIn("agent_reg_2", out)
 
-    def test_a_failed_revoke_is_said_and_the_next_login_retries_it(self):
+
+class ReplaceTests(CredentialHarness):
+    """--replace, one run per agent at a time: the old registration is revoked under the credential's lock, before
+    the rename (the Lead's redesign after 95bd's FIX FIRST at d6d8fd3d on #18)."""
+
+    TTY = mock.Mock(isatty=lambda: True)
+    LOCKS = (".agent-kit.json.lock", ".agent-kit.json.replace.lock")
+    MAY_STILL_WORK = "; it may still work, and keeps any grant until the account owner revokes it."
+
+    def side_files(self) -> list[str]:
+        return sorted(p.name for p in self.credential().parent.iterdir()
+                      if p.name != "agent-kit.json" and p.name not in self.LOCKS)
+
+    def registration(self) -> str:
+        return json.loads(self.credential().read_text())["registration"]["id"]
+
+    def test_a_revoke_that_may_yet_succeed_swaps_nothing_and_the_next_replace_retries_it(self):
+        from opp_client import OppTransportError
+        for failure, code_said in (((503, {"error": "unavailable"}), "unavailable"), ((500, {}), "server_error"),
+                                   ((429, {"error": "rate_limited"}), "rate_limited"), ((408, {}), "request_timeout"),
+                                   (OppTransportError("network_error", "Could not reach auth.example.test.",
+                                                      retryable=True), "network_error"),
+                                   (KeyboardInterrupt(), "interrupted")):
+            with self.subTest(failure=failure):
+                self.setUp()
+                before = self.claimed_kit()
+                self.provider.revoke_reply = failure
+                code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                self.assertEqual(code, EXIT_ERROR, out + err)
+                self.assertIn(f"The revoke of the old registration agent_reg_1 didn't finish ({code_said}), ", err)
+                self.assertIn("so it may already be revoked. Nothing was swapped; the new registration is claimed and "
+                              "kept. Run `opp agent login kit --replace` again now to finish.", err)
+                self.assertNotIn("NEW registration", out)
+                self.assertEqual(self.credential().read_bytes(), before, "the working credential is untouched")
+                self.assertEqual(self.side_files(), [".agent-kit.replacing-agent_reg_1.json"])
+                self.provider.revoke_reply = (200, {})
+                self.provider.calls.clear()
+                code, out, _ = self.login(["kit", "--replace"], self.TTY, [])  # no code: the claim is resumed
+                self.assertEqual(code, EXIT_OK, out)
+                self.assertEqual(self.provider.revoked(), ["refresh-1"])
+                self.assertEqual(self.registration(), "agent_reg_2")
+                self.assertIn("NEW registration, agent_reg_2. The sign-in service accepted the revoke of the old registration agent_reg_1.", out)
+                self.assertEqual(self.side_files(), [])
+
+    def test_any_other_answer_swaps_and_says_only_what_is_known(self):
+        old = "the old registration agent_reg_1"
+        for reply, said in (((200, {}), f"The sign-in service accepted the revoke of {old}."),
+                            ((204, {}), f"The sign-in service accepted the revoke of {old}."),
+                            ((400, {"error": "invalid_token"}),
+                             f"The sign-in service says {old} is already revoked (invalid_token)."),
+                            ((300, {}), "The old registration agent_reg_1 could NOT be revoked (http_300)"),
+                            ((401, {"error": "invalid_client"}),
+                             "The old registration agent_reg_1 could NOT be revoked (invalid_client)"),
+                            ((403, {}), "The old registration agent_reg_1 could NOT be revoked (http_403)"),
+                            ((404, {}), "The old registration agent_reg_1 could NOT be revoked (http_404)")):
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.claimed_kit()
+                self.provider.revoke_reply = reply
+                code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                self.assertEqual(code, EXIT_OK, out)
+                self.assertEqual(self.registration(), "agent_reg_2")
+                tail = self.MAY_STILL_WORK if "could NOT" in said else ""
+                self.assertIn(f"Agent 'kit' has a NEW registration, agent_reg_2. {said}{tail} Put the new one in the "
+                              "setup file's --var for agents.kit.registration_id, and the account owner approves its "
+                              "grant again with opp approve. It follows nothing yet: run opp apply --as-agent kit "
+                              "<file> again.\n", out)
+                self.assertEqual(self.side_files(), [])
+
+    def test_an_old_record_nothing_can_revoke_still_swaps_and_says_nothing_was_sent(self):
+        record = json.loads(self.claimed_kit())
+        for broken in ({**record, "revocation_endpoint": None},
+                       {**record, "registration": {"id": "agent_reg_1", "identity": "not a mapping"}},
+                       {**record, "registration": {"id": "agent_reg_1", "identity": {"refresh_token": "flat"}}}):
+            with self.subTest(broken=broken):
+                self.setUp()
+                self.claimed_kit()
+                self.credential().write_text(json.dumps(broken))
+                code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                self.assertEqual(code, EXIT_OK, out + err)
+                self.assertIn("The old registration agent_reg_1 could NOT be revoked (not_revocable: it names no "
+                              "https revocation endpoint or no token, so nothing was sent)" + self.MAY_STILL_WORK, out)
+                self.assertEqual(self.provider.revoked(), [])
+                self.assertEqual(self.side_files(), [])
+
+    def test_a_run_killed_between_the_revoke_and_the_rename_is_finished_by_the_next_replace(self):
+        """Also: the dead run's replace lock is released by the OS, so the next --replace runs."""
         self.claimed_kit()
-        self.provider.post_form = lambda url, form, **_: FakeProvider.reply(503, {"error": "unavailable"})
-        from opp_client import auth
-        with mock.patch.object(auth._http, "post_form", self.provider.post_form):
-            code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"])
-        self.assertEqual(code, EXIT_OK)
-        self.assertIn("The old registration agent_reg_1: could NOT be revoked yet (unavailable); its copy is kept", out)
-        retired = self.credential().with_name(".agent-kit.retired.json")
-        self.assertTrue(retired.exists(), "kept, so the old registration can still be revoked")
-        self.provider.calls.clear()
-        self.assertEqual(self.login(["kit"], io.StringIO(""))[0], EXIT_OK)  # any later login revokes it first
-        self.assertEqual(self.provider.calls, [(f"{FakeProvider.BASE}/revoke",
-                                                {"token": "refresh-1", "token_type_hint": "refresh_token"})])
-        self.assertFalse(retired.exists())
-
-
-class ReplaceFollowUpTests(CredentialHarness):
-    """95bd's PASS at 562025ff on #16: the fix-forward list, in its order."""
-
-    def test_a_run_killed_between_the_retired_copy_and_the_rename_never_revokes_the_working_credential(self):
-        before = self.claimed_kit()
-        tty = mock.Mock(isatty=lambda: True)
         pid = os.fork()
-        if pid == 0:  # the run that dies: kill -9 between writing the retired copy and the rename
+        if pid == 0:  # the run that dies: kill -9 after revoking the old registration, before the rename
             try:
                 real_replace = os.replace
 
                 def die_at_the_swap(src, dst):
-                    if ".replacing-" in str(src) and not str(src).endswith(".tmp"):  # the swap itself
+                    if ".replacing-" in str(src) and not str(src).endswith(".tmp"):
                         os.kill(os.getpid(), 9)
                     real_replace(src, dst)
 
                 with mock.patch("os.replace", die_at_the_swap):
-                    self.login(["kit", "--replace"], tty, ["RIGHT"])
+                    self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
             finally:
                 os._exit(1)  # not reached
         _, status = os.waitpid(pid, 0)
         self.assertTrue(os.WIFSIGNALED(status) and os.WTERMSIG(status) == 9)
-        retired = self.credential().with_name(".agent-kit.retired.json")
-        self.assertTrue(retired.exists(), "the killed run left a copy of the working credential")
-        self.provider.calls.clear()
-        code, out, _ = self.login(["kit"], io.StringIO(""))
+        self.assertEqual(self.registration(), "agent_reg_1", "the rename never happened")
+        self.provider.revoked_tokens.add("refresh-1")  # the dead run's revoke went through
+        code, out, _ = self.login(["kit", "--replace"], self.TTY, [])
         self.assertEqual(code, EXIT_OK, out)
-        self.assertEqual([url for url, _ in self.provider.calls if url.endswith("/revoke")], [],
-                         "the working registration was not revoked")
-        self.assertFalse(retired.exists())
-        self.assertEqual(self.credential().read_bytes(), before)
+        self.assertEqual(self.registration(), "agent_reg_2")
+        self.assertIn("The sign-in service says the old registration agent_reg_1 is already revoked (invalid_token).", out)
 
-    def test_two_replace_runs_resuming_one_claimed_registration_swap_once(self):
+    def test_a_second_replace_while_one_runs_fails_at_once_and_changes_nothing(self):
+        before = self.claimed_kit()
+        other = []
+
+        def the_other_terminal_runs_replace_at_the_prompt(prompt):
+            calls = len(self.provider.calls)
+            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            other.append((self.side_files(), calls, self.credential().read_bytes()))
+            return "RIGHT"
+
+        with mock.patch("builtins.input", the_other_terminal_runs_replace_at_the_prompt):
+            from opp_cli import main as cli
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"])
+        (other_code, other_out, other_err), (sides, calls, working) = other
+        self.assertEqual((other_code, other_out), (EXIT_ERROR, ""))
+        self.assertEqual(other_err.splitlines(), ["opp: replace_in_progress: another `opp agent login kit --replace` "
+                                                  "is running; finish it or press Ctrl-C there."])
+        self.assertEqual(len(self.provider.calls), calls + 2, "only the first run's claim completion and revoke")
+        self.assertEqual(code, EXIT_OK, out.getvalue() + err.getvalue())
+        self.assertEqual(self.provider.revoked(), ["refresh-1"], "each run revokes exactly what it swapped out")
+        self.assertEqual(self.registration(), "agent_reg_2")
+        self.assertEqual((working, sides), (before, [".agent-kit.replacing-agent_reg_1.json"]),
+                         "the second run left the working credential and the first run's claim as they were")
+        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])  # the lock went with the first run
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("NEW registration, agent_reg_3. The sign-in service accepted the revoke of the old registration agent_reg_2.", out)
+
+    def run_replace_with(self, input_side_effect) -> tuple[int, str, str]:
+        from opp_cli import main as cli
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("builtins.input", input_side_effect), mock.patch("sys.stdin", self.TTY), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"])
+        return code, out.getvalue(), err.getvalue()
+
+    BUSY = ["opp: replace_in_progress: another `opp agent login kit --replace` is running; finish it or press "
+            "Ctrl-C there."]
+
+    def test_the_replace_lock_is_held_from_the_claim_to_the_swap(self):
+        """The resume path has no prompt: a second run started as the first locks the credential for the swap."""
+        from opp_client import CredentialStore
         self.claimed_kit()
-        tty = mock.Mock(isatty=lambda: True)
-        from opp_cli import _client
-        real_login = _client.AgentCredentialAuth.login
-        outputs: list = []
-        other_started = []
-
-        def login_then_let_the_other_run_finish(auth, **kwargs):
-            status = real_login(auth, **kwargs)
-            if ".replacing-" in auth.store.path.name and not other_started:
-                other_started.append(True)
-                outputs.append(self.login(["kit", "--replace"], tty, []))  # the other run: claimed, so it swaps
-            return status
-
-        with mock.patch.object(_client.AgentCredentialAuth, "login", login_then_let_the_other_run_finish):
-            code, out, err = self.login(["kit", "--replace"], tty, ["RIGHT"])
-        self.assertEqual((code, outputs[0][0]), (EXIT_OK, EXIT_OK), out + err + outputs[0][1] + outputs[0][2])
-        self.assertIn("already swapped in this new registration", out)
-        self.assertIn("The old registration agent_reg_1: revoked.", outputs[0][1])
-        revokes = [form["token"] for url, form in self.provider.calls if url.endswith("/revoke")]
-        self.assertEqual(revokes, ["refresh-1"], "only the old registration is revoked, once")
-        self.assertEqual(json.loads(self.credential().read_text())["registration"]["id"], "agent_reg_2")
-        self.assertFalse(self.credential().with_name(".agent-kit.retired.json").exists())
-
-
-class ReplaceLockoutAndMessageTests(CredentialHarness):
-    """95bd's items 4-6 at 562025ff, and the stale or unclaimable side file (F3)."""
-
-    TTY = mock.Mock(isatty=lambda: True)
-
-    def retired(self) -> Path:
-        return self.credential().with_name(".agent-kit.retired.json")
-
-    def replace_with_revoke(self, reply):
-        self.claimed_kit()
-        self.provider.revoke_reply = reply
-        result = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
-        self.provider.revoke_reply = (200, {})
-        return result
-
-    def side_files(self) -> list[str]:
-        return sorted(p.name for p in self.credential().parent.iterdir()
-                      if p.name not in ("agent-kit.json", ".agent-kit.json.lock"))
-
-    def test_a_revoke_refused_for_good_deletes_the_copy_and_never_locks_replace(self):
-        for reply in ((400, {"error": "invalid_grant"}), (401, {"error": "invalid_token"})):
-            with self.subTest(reply=reply):
-                self.setUp()
-                code, out, _ = self.replace_with_revoke(reply)
-                self.assertEqual(code, EXIT_OK)
-                self.assertIn(f"The old registration agent_reg_1: could NOT be revoked ({reply[1]['error']}) and its "
-                              "copy was deleted", out)
-                self.assertFalse(self.retired().exists())
-                self.assertEqual(self.login(["kit", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_OK)
-
-    def test_a_kept_copy_refuses_replace_until_it_is_revoked(self):
-        self.replace_with_revoke((503, {"error": "unavailable"}))
         self.provider.revoke_reply = (503, {"error": "unavailable"})
-        self.provider.calls.clear()
-        code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
-        self.assertEqual((code, out), (EXIT_ERROR, ""))
-        self.assertIn("opp: retired_not_revoked: The registration agent_reg_1 an earlier --replace retired could not "
-                      "be revoked yet (unavailable)", err)
-        self.assertEqual([url for url, _ in self.provider.calls if not url.endswith("/revoke")], [],
-                         "nothing new is registered or claimed")
+        self.login(["kit", "--replace"], self.TTY, ["RIGHT"])  # agent_reg_2 is claimed, waiting for a revoke
         self.provider.revoke_reply = (200, {})
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
-        self.assertEqual(code, EXIT_OK, out)
-        self.assertIn("An earlier --replace retired agent_reg_1: revoked.", out)
-        self.assertIn("The old registration agent_reg_2: revoked.", out)
+        self.provider.calls.clear()
+        real_locked, other = CredentialStore.locked, []
 
-    def test_an_unreadable_or_malformed_retired_copy_never_blocks_login(self):
-        for content in ("", '{"kind": "agent", "revocation_endpoint": "https://auth.example.test/revoke"}'):
-            with self.subTest(content=content):
+        def locked(store):
+            if store.path == self.credential() and not other:
+                other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            return real_locked(store)
+
+        with mock.patch.object(CredentialStore, "locked", locked):
+            code, out, err = self.login(["kit", "--replace"], self.TTY, [])
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual((other[0][0], other[0][2].splitlines()), (EXIT_ERROR, self.BUSY))
+        self.assertEqual(self.provider.revoked(), ["refresh-1"])
+        self.assertEqual(self.registration(), "agent_reg_2")
+
+    def test_a_lost_credentials_replace_takes_the_lock_too(self):
+        other = []
+
+        def the_other_terminal_runs_replace_at_the_prompt(prompt):
+            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            return "RIGHT"
+
+        code, out, err = self.run_replace_with(the_other_terminal_runs_replace_at_the_prompt)
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual((other[0][0], other[0][2].splitlines()), (EXIT_ERROR, self.BUSY))
+        self.assertEqual((self.provider.registered, self.provider.revoked()), (1, []))
+        self.assertEqual(self.registration(), "agent_reg_1")
+
+    def test_the_replace_lock_never_blocks(self):
+        import fcntl
+        import threading
+        self.claimed_kit()
+        fd = os.open(self.credential().with_name(".agent-kit.json.replace.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # another terminal's --replace
+        result = []
+        run = threading.Thread(target=lambda: result.append(self.login(["kit", "--replace"], self.TTY, [])),
+                               daemon=True)
+        run.start()
+        run.join(5)
+        self.assertFalse(run.is_alive(), "a second --replace waited on the lock instead of failing")
+        self.assertEqual(result[0][2].splitlines(), self.BUSY)
+
+    def test_a_plain_login_that_loses_to_a_replace_reports_the_claimed_registration(self):
+        self.login(["kit"], self.TTY, [EOFError])  # agent_reg_1 saved, not yet claimed
+        other = []
+
+        def a_replace_finishes_at_the_prompt(prompt):
+            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            return "RIGHT"
+
+        from opp_cli import main as cli
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("builtins.input", a_replace_finishes_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main(["--server", SERVER, "agent", "login", "kit"])
+        self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
+        self.assertNotIn("--replace", err.getvalue(), "never suggest revoking the registration that now works")
+        self.assertIn("is claimed by its person", out.getvalue())
+        self.assertEqual(self.registration(), "agent_reg_2")
+
+    def test_a_swapped_out_record_with_no_readable_id_is_still_announced(self):
+        record = json.loads(self.claimed_kit())
+        self.credential().write_text(json.dumps({**record, "registration": "not a mapping"}))
+        code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertIn("NEW registration, agent_reg_2. The old registration (no id saved) could NOT be revoked "
+                      "(not_revocable", out)
+        self.assertEqual(self.side_files(), [])
+
+    def test_the_revoke_and_the_rename_both_happen_under_the_credential_and_replace_locks(self):
+        import fcntl
+        self.claimed_kit()
+        held = {}
+
+        def credential_lock_is_held(lock: str = ".agent-kit.json.lock") -> bool:
+            fd = os.open(self.credential().with_name(lock), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+
+        real_post_form, real_replace = self.provider.post_form, os.replace
+
+        def revoke(url, form, **kwargs):
+            if url.endswith("/revoke"):
+                held["revoke"] = (credential_lock_is_held(), credential_lock_is_held(".agent-kit.json.replace.lock"))
+            return real_post_form(url, form, **kwargs)
+
+        def rename(src, dst):
+            if ".replacing-" in str(src) and not str(src).endswith(".tmp"):
+                held["rename"] = (credential_lock_is_held(), credential_lock_is_held(".agent-kit.json.replace.lock"))
+            real_replace(src, dst)
+
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", revoke), mock.patch("os.replace", rename):
+            self.assertEqual(self.login(["kit", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_OK)
+        self.assertEqual(held, {"revoke": (True, True), "rename": (True, True)}, "both locks, through the swap")
+
+    def test_the_revoke_sends_the_refresh_token_the_running_agent_holds_when_the_lock_is_taken(self):
+        """The running agent rotates its identity while the person types the code: the spent token is useless to
+        revoke (RFC 7009 servers answer 200 for it) and the rotated one would stay live."""
+        from opp_client import AgentCredentialAuth
+        self.claimed_kit()
+        running = AgentCredentialAuth(SERVER, agent_name="kit")
+
+        def rotate_at_the_prompt(prompt):
+            self.provider.refused_assertions.add("assertion-1")
+            self.assertEqual(running.token(force_refresh=True), "access-for-assertion-1r")
+            return "RIGHT"
+
+        with mock.patch("builtins.input", rotate_at_the_prompt):
+            from opp_cli import main as cli
+            with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"]), EXIT_OK)
+        self.assertEqual(self.provider.revoked(), ["refresh-1r"])
+
+    def test_leftovers_from_opp_16_and_17_are_revoked_once_and_named_on_any_login(self):
+        """#16 (2e6544fa) left .agent-NAME.retired.json and .agent-NAME.replacing.json; #17 (fc695d76) the retired
+        copy, and told its person the next login would revoke it."""
+        for label in ("retired", "replacing"):
+            for argv, codes in ((["kit"], []), (["kit", "--replace"], ["RIGHT"])):
+                with self.subTest(label=label, argv=argv):
+                    self.setUp()
+                    working = self.claimed_kit()
+                    leftover = self.credential().with_name(f".agent-kit.{label}.json")
+                    leftover.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1",
+                                                                                                 b"refresh-0"))
+                    code, out, err = self.login(argv, self.TTY, codes)
+                    self.assertEqual(code, EXIT_OK, out + err)
+                    self.assertEqual(out.splitlines()[0], "An earlier opp agent login kit --replace left a copy of "
+                                                          "registration agent_reg_0; the copy is deleted. The sign-in "
+                                                          "service accepted the revoke of that registration.")
+                    self.assertFalse(leftover.exists())
+                    self.assertEqual(self.provider.revoked()[0], "refresh-0")
+                    self.provider.calls.clear()
+                    code, out, _ = self.login(["kit"], self.TTY, [])
+                    self.assertEqual((code, self.provider.calls), (EXIT_OK, []), "once")
+                    self.assertNotIn("An earlier", out)
+
+    def test_a_leftover_of_the_working_registration_is_deleted_and_a_definite_answer_deletes_the_copy(self):
+        working = self.claimed_kit()
+        retired, replacing = (self.credential().with_name(f".agent-kit.{label}.json")
+                              for label in ("retired", "replacing"))
+        retired.write_bytes(working)
+        code, out, _ = self.login(["kit"], self.TTY, [])
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertEqual(self.provider.revoked(), [], "the working registration is never revoked")
+        self.assertNotIn("An earlier", out)
+        self.assertEqual(self.side_files(), [])
+        for refusal, code_said in (((403, {}), "http_403"), ((400, {"error": "invalid_token"}), None)):
+            with self.subTest(refusal=refusal):
+                retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+                self.provider.revoked_tokens.clear()
+                self.provider.revoke_reply = refusal
+                code, out, _ = self.login(["kit"], self.TTY, [])
+                self.assertEqual(code, EXIT_OK, out)
+                self.assertIn("left a copy of registration agent_reg_0; the copy is deleted. " + (
+                    f"That registration could NOT be revoked ({code_said})" + self.MAY_STILL_WORK if code_said else
+                    "The sign-in service says that registration is already revoked (invalid_token)."), out)
+                self.assertEqual(self.side_files(), [], "a definitive answer: the copy is deleted")
+
+    def test_a_leftover_whose_revoke_didnt_finish_is_kept_and_the_next_login_revokes_it(self):
+        """#17 kept the copy and retried at every agent login; a claimed agent's login needs no network, so the
+        revoke may fail with nothing sent. The copy is the only way opp still has to revoke that registration."""
+        from opp_client import OppTransportError
+        for failure in ((503, {"error": "unavailable"}), (429, {"error": "rate_limited"}), (408, {}),
+                        (400, {"error": "rate_limit_exceeded"}),
+                        OppTransportError("network_error", "Could not reach auth.example.test.", retryable=True,
+                                          details={"not_sent": True}), KeyboardInterrupt()):
+            with self.subTest(failure=failure):
+                self.setUp()
+                working = self.claimed_kit()
+                retired = self.credential().with_name(".agent-kit.retired.json")
+                retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+                self.provider.revoke_reply = failure
+                code, out, _ = self.login(["kit"], self.TTY, [])
+                if isinstance(failure, KeyboardInterrupt):
+                    self.assertEqual(code, 130)
+                else:
+                    self.assertEqual(code, EXIT_OK, out)
+                    self.assertIn("An earlier opp agent login kit --replace left a copy of registration agent_reg_0. "
+                                  "Its revoke didn't finish (", out)
+                    self.assertIn("so it may already be revoked; its copy is kept and the next opp agent login tries "
+                                  "again.", out)
+                self.assertNotIn("could NOT", out)
+                self.assertEqual(self.side_files(), [".agent-kit.retired.json"])
+                self.provider.revoke_reply = (200, {})
+                self.provider.calls.clear()
+                code, out, _ = self.login(["kit"], self.TTY, [])
+                self.assertEqual(code, EXIT_OK, out)
+                self.assertEqual(self.provider.revoked(), ["refresh-0"])
+                self.assertIn("The sign-in service accepted the revoke of that registration.", out)
+                self.assertEqual(self.side_files(), [])
+
+    def test_leftovers_are_cleared_under_the_credentials_lock_and_only_after_the_terminal_check(self):
+        import fcntl
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+        self.assert_needs_terminal(self.login(["kit", "--replace"], io.StringIO("")))
+        self.assertEqual((self.provider.calls, self.side_files()), ([], [".agent-kit.retired.json"]))
+        held = []
+        real_post_form = self.provider.post_form
+
+        def revoke(url, form, **kwargs):
+            fd = os.open(self.credential().with_name(".agent-kit.json.lock"), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            return real_post_form(url, form, **kwargs)
+
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", revoke):
+            self.assertEqual(self.login(["kit"], self.TTY, [])[0], EXIT_OK)
+        self.assertEqual(held, [True])
+
+    def test_a_damaged_side_file_is_deleted_and_named_by_every_reader_and_the_next_run_recovers(self):
+        """One reader for leftovers, stale pending files and the pending file --replace resumes: #17 discarded a
+        damaged pending file and the next --replace worked; every reader now does the same."""
+        for damage in (b"", b"{not json", b"\xff\xfe not utf-8", b'"x"', b"[1]", b'{"registration": "x"}'):
+            for name, argv, codes in ((".agent-kit.retired.json", ["kit"], []),
+                                      (".agent-kit.replacing.json", ["kit"], []),
+                                      (".agent-kit.replacing-agent_reg_0.json", ["kit", "--replace"], ["RIGHT"]),
+                                      (".agent-kit.replacing-agent_reg_1.json", ["kit", "--replace"], ["RIGHT"])):
+                with self.subTest(damage=damage, file=name):
+                    self.setUp()
+                    self.claimed_kit()
+                    damaged = self.credential().with_name(name)
+                    damaged.write_bytes(damage)
+                    code, out, err = self.login(argv, self.TTY, codes)
+                    self.assertEqual(code, EXIT_ERROR, out + err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertTrue(err.startswith(f"opp: side_file_damaged: {damaged} was damaged ("), err)
+                    self.assertIn("so opp deleted it.", err)
+                    self.assertEqual((self.side_files(), self.registration()), ([], "agent_reg_1"))
+                    code, out, err = self.login(argv, self.TTY, codes)
+                    self.assertEqual(code, EXIT_OK, out + err)
+                    if "--replace" in argv:
+                        self.assertIn("NEW registration, agent_reg_2.", out)
+
+    def test_a_stale_pending_file_whose_revoke_raises_anything_is_still_discarded(self):
+        """Discarding is best effort: whatever the revoke raises (but Ctrl-C), the stale file goes."""
+        working = self.claimed_kit()
+        stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
+        stale.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+        real_post_form = self.provider.post_form
+
+        def post_form(url, form, **kwargs):
+            if form.get("token") == "refresh-0":
+                raise ValueError("unknown url type")
+            return real_post_form(url, form, **kwargs)
+
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", post_form):
+            code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertFalse(stale.exists())
+        self.assertIn("NEW registration, agent_reg_2.", out)
+
+    def test_a_record_whose_revocation_endpoint_isnt_https_is_not_revocable_and_nothing_is_sent(self):
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        for endpoint in ("nonsense", "http://auth.example.test/revoke"):
+            with self.subTest(endpoint=endpoint):
+                record = json.loads(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+                retired.write_text(json.dumps({**record, "revocation_endpoint": endpoint}))
+                self.provider.calls.clear()
+                code, out, err = self.login(["kit"], self.TTY, [])
+                self.assertEqual(code, EXIT_OK, out + err)
+                self.assertIn("left a copy of registration agent_reg_0; the copy is deleted. That registration could "
+                              "NOT be revoked (not_revocable: it names no https revocation endpoint or no token, so "
+                              "nothing was sent)", out)
+                self.assertEqual((self.provider.calls, self.side_files()), ([], []))
+
+    def test_a_damaged_working_credential_is_refused_and_never_deleted(self):
+        for damage, at_the_prompt in ((b"", False), (b"{not json", False), (b"{not json", True)):
+            with self.subTest(damage=damage, at_the_prompt=at_the_prompt):
                 self.setUp()
                 self.claimed_kit()
-                self.retired().write_text(content)
-                code, out, err = self.login(["kit"], io.StringIO(""))
-                self.assertEqual(code, EXIT_OK, err)
-                self.assertIn("could NOT be revoked", out)
-                self.assertNotIn("Traceback", err)
-                self.assertFalse(self.retired().exists())
+                if not at_the_prompt:
+                    self.credential().write_bytes(damage)
 
-    def test_a_copy_nothing_can_revoke_is_never_kept(self):
-        """No revocation endpoint: on the swap's own revoke, and on a later login's retry."""
+                def prompt(_):
+                    if at_the_prompt:
+                        self.credential().write_bytes(damage)
+                    return "RIGHT"
+
+                code, out, err = self.run_replace_with(prompt)
+                self.assertEqual(code, EXIT_ERROR, out + err)
+                self.assertIn("opp: credentials_corrupt:", err)
+                self.assertEqual(self.credential().read_bytes(), damage, "the working credential is the person's to fix")
+
+    def test_a_side_file_opp_cannot_open_is_kept(self):
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0"))
+        os.chmod(retired, 0)
+        self.addCleanup(lambda: retired.exists() and os.chmod(retired, 0o600))
+        code, _, err = self.login(["kit"], self.TTY, [])
+        self.assertNotEqual(code, EXIT_OK)
+        self.assertNotIn("Traceback", err)
+        self.assertTrue(retired.exists(), "only damage deletes a side file")
+
+    def test_a_side_file_in_an_unsafe_directory_is_refused_not_deleted(self):
+        from opp_client import CredentialStore, OppAuthError as AuthError
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0"))
+        real_read = CredentialStore.read
+
+        def read(store):
+            if store.path == retired:
+                raise AuthError("credentials_dir_unsafe", "The directory isn't yours with mode 0700.")
+            return real_read(store)
+
+        with mock.patch.object(CredentialStore, "read", read):
+            code, _, err = self.login(["kit"], self.TTY, [])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("opp: credentials_dir_unsafe:", err)
+        self.assertTrue(retired.exists(), "only damage deletes a side file")
+
+    def test_a_swap_with_no_old_registration_saved_says_nothing_was_revoked(self):
         self.claimed_kit()
-        record = json.loads(self.credential().read_text())
-        self.credential().write_text(json.dumps({**record, "revocation_endpoint": None}))
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
-        self.assertEqual(code, EXIT_OK)
-        self.assertIn("agent_reg_1: could NOT be revoked (no revocation endpoint) and its copy was deleted", out)
-        self.assertEqual(self.side_files(), [])
-        self.retired().write_text(json.dumps({**record, "revocation_endpoint": None}))
-        code, out, _ = self.login(["kit"], io.StringIO(""))
-        self.assertIn("An earlier --replace retired agent_reg_1: could NOT be revoked (no revocation endpoint)", out)
-        self.assertFalse(self.retired().exists())
 
-    def test_the_new_registration_is_announced_before_the_revoke_that_ctrl_c_interrupts(self):
-        code, out, _ = self.replace_with_revoke(KeyboardInterrupt())
-        self.assertEqual(code, 130)
-        self.assertIn("Agent 'kit' has a NEW registration, agent_reg_2.", out)
-        self.assertTrue(self.retired().exists(), "kept, so the next login revokes it")
-        code, out, _ = self.login(["kit"], io.StringIO(""))
-        self.assertEqual(code, EXIT_OK)
-        self.assertIn("An earlier --replace retired agent_reg_1: revoked.", out)
-        self.assertEqual(self.provider.revoked(), ["refresh-1", "refresh-1"], "interrupted, then done by the login")
+        def the_credential_is_deleted_at_the_prompt(prompt):
+            self.credential().unlink()
+            return "RIGHT"
+
+        code, out, err = self.run_replace_with(the_credential_is_deleted_at_the_prompt)
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertIn("NEW registration, agent_reg_2. No old registration was saved at the swap, so nothing was "
+                      "revoked. Put the new one", out)
+        self.assertEqual(self.provider.revoked(), [])
+
+    def test_a_first_login_that_loses_the_claim_to_another_login_reports_the_claimed_agent(self):
+        other = []
+
+        def another_login_claims_at_the_prompt(prompt):
+            other.append(self.login(["kit"], self.TTY, ["RIGHT"]))
+            return "RIGHT"
+
+        from opp_cli import main as cli
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("builtins.input", another_login_claims_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.main(["--server", SERVER, "agent", "login", "kit"])
+        self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
+        self.assertIn("is claimed by its person", out.getvalue())
+        self.assertEqual(self.registration(), "agent_reg_1")
+
+    def test_a_running_agent_gets_tokens_during_the_claim_and_waits_only_for_the_revoke(self):
+        """The claim prompt holds only the replace lock, which token() never takes. The old registration's revoke
+        holds the credential's lock, so a token exchange the running agent needs then waits for that one request,
+        and gets its token right after."""
+        import threading
+        from opp_client import AgentCredentialAuth
+        self.claimed_kit()
+        running = AgentCredentialAuth(SERVER, agent_name="kit")
+        during_claim, during_revoke = [], {}
+
+        def code_prompt(prompt):
+            during_claim.extend(running.token(force_refresh=True) for _ in range(15))
+            return "RIGHT"
+
+        real_post_form = self.provider.post_form
+
+        def slow_revoke(url, form, **kwargs):
+            if url.endswith("/revoke") and not during_revoke:
+                exchange = threading.Thread(target=lambda: during_revoke.setdefault(
+                    "token", running.token(force_refresh=True)))
+                exchange.start()
+                exchange.join(0.5)
+                during_revoke["waited"] = exchange.is_alive()
+                during_revoke["thread"] = exchange
+            return real_post_form(url, form, **kwargs)
+
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", slow_revoke), mock.patch("builtins.input", code_prompt):
+            from opp_cli import main as cli
+            with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"]), EXIT_OK)
+        during_revoke["thread"].join(5)
+        self.assertEqual(len(during_claim), 15)
+        self.assertTrue(during_revoke["waited"], "the exchange waited for the revoke")
+        self.assertEqual(during_revoke["token"], "access-for-assertion-2", "then got a token, for the new one")
 
     def test_a_pending_registration_that_cant_be_claimed_is_discarded(self):
         self.claimed_kit()
@@ -1303,20 +1717,81 @@ class ReplaceLockoutAndMessageTests(CredentialHarness):
         self.assertEqual(code, EXIT_OK, out)
         self.assertIn("NEW registration, agent_reg_3", out)
 
-    def test_a_side_file_left_for_an_earlier_working_registration_is_never_swapped_in(self):
+    def test_a_side_file_is_deleted_even_when_its_revoke_fails(self):
         before = self.claimed_kit()
         stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
         stale.write_text(before.decode().replace("agent_reg_1", "agent_reg_0").replace("refresh-1", "refresh-0"))
+        self.provider.revoke_reply = (503, {"error": "unavailable"})
+        self.login(["kit", "--replace"], self.TTY, [EOFError])
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.provider.revoked(), ["refresh-0"])
+
+    def test_a_side_file_left_for_an_earlier_working_registration_is_never_swapped_in(self):
+        """Three runs: one leaves a pending registration for agent_reg_1; the credential is then signed in anew
+        (agent_reg_3); a third --replace must start fresh, not resume the first run's pending one."""
+        self.claimed_kit()
+        self.login(["kit", "--replace"], self.TTY, [EOFError])  # pending agent_reg_2, for agent_reg_1
+        self.credential().unlink()
+        self.assertEqual(self.login(["kit"], self.TTY, ["RIGHT"])[0], EXIT_OK)  # the credential is now agent_reg_3
+        self.provider.calls.clear()
         code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out)
-        self.assertIn("NEW registration, agent_reg_2", out, "a fresh registration, not the stale one")
-        self.assertEqual(self.provider.revoked(), ["refresh-0", "refresh-1"])
+        self.assertIn("NEW registration, agent_reg_4", out, "a fresh registration, not the stale agent_reg_2")
+        self.assertEqual(self.provider.revoked(), ["assertion-2", "refresh-3"])
         self.assertEqual(self.side_files(), [])
 
-    def test_no_lock_file_is_left_beside_the_credential(self):
-        self.replace_with_revoke((200, {}))
-        self.assertEqual([p.name for p in self.credential().parent.iterdir() if p.name.endswith(".lock")],
-                         [".agent-kit.json.lock"])
+    def test_the_only_lock_files_are_the_credentials_and_the_replace_lock(self):
+        self.claimed_kit()
+        self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.name.endswith(".lock")),
+                         list(self.LOCKS))
+
+    def test_each_claim_gone_code_discards_and_says_so_and_any_other_keeps_the_registration(self):
+        """F2: only an abandoned or expired claim (the claim-gone codes) is discarded, and only then is starting
+        over suggested; a refusal or an outage keeps the registration waiting to be claimed."""
+        gone = ("invalid_claim_token", "claim_expired", "not_claimable", "access_denied")
+        replies = [((400, {"error": code}), True) for code in gone] + [
+            ((403, {}), False), ((400, {"error": "invalid_request"}), False), ((503, {"error": "unavailable"}), False)]
+        for reply, discarded in replies:
+            with self.subTest(reply=reply, command="--replace"):
+                self.setUp()
+                self.claimed_kit()
+                self.login(["kit", "--replace"], self.TTY, [EOFError])  # agent_reg_2 waits to be claimed
+                self.provider.calls.clear()
+                self.provider.claim_reply = reply
+                code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                self.assertEqual(code, EXIT_ERROR)
+                self.assertEqual("so opp discarded it; run --replace again to start a new one" in err, discarded, err)
+                self.assertEqual(self.side_files(), [] if discarded else [".agent-kit.replacing-agent_reg_1.json"])
+                self.assertEqual(self.provider.revoked(), ["assertion-2"] if discarded else [])
+                self.assertEqual(self.registration(), "agent_reg_1")
+            with self.subTest(reply=reply, command="login"):
+                self.setUp()
+                self.login(["kit"], self.TTY, [EOFError])  # a saved registration, not yet claimed
+                self.provider.claim_reply = reply
+                code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])
+                self.assertEqual(code, EXIT_ERROR)
+                self.assertEqual("start over with `opp agent login kit --replace`" in err, discarded, err)
+                self.assertEqual(self.registration(), "agent_reg_1")
+
+    def test_use_replace_is_suggested_only_for_a_saved_registration_that_cant_be_claimed(self):
+        self.provider.claim_reply = (400, {"error": "invalid_claim_token", "error_description": "The claim expired."})
+        code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertNotIn("--replace", err, "a first login has no saved registration to start over from")
+        code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])  # now one is saved, and its claim has expired
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("The saved registration can't be claimed; start over with `opp agent login kit --replace`.", err)
+        from opp_client import OppAuthError as AuthError
+
+        def wrong_server(resource):
+            raise AuthError("discovery_failed", f"{resource} does not name an authorization server.")
+
+        with mock.patch("opp_client.auth.discover", wrong_server):
+            code, _, err = self.login(["other"], self.TTY, ["RIGHT"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("discovery_failed", err)
+        self.assertNotIn("--replace", err)
 
     def test_the_owner_s_follows_left_line_says_to_use_the_same_vars(self):
         _, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
@@ -1342,6 +1817,16 @@ class OneLineRefusalTests(CredentialHarness):
                 code, out, err = self.run_cli(["--server", SERVER, *argv])
                 self.assertEqual((code, out), (EXIT_ERROR, ""))
                 self.assertEqual(err.splitlines(), [f"opp: {missing}: No such file or directory"])
+
+    def test_a_setup_file_that_isnt_utf8_is_one_line(self):
+        latin1 = self.config / "latin1.yaml"
+        latin1.write_bytes("version: 1\nspaces:\n  notes: {title: Caf\u00e9}\n".encode("latin-1"))
+        for argv in (["validate", str(latin1)], ["plan", str(latin1)], ["apply", str(latin1)],
+                     ["approve", str(latin1)], ["agent", "run", "kit", "--setup", str(latin1), "--on-event", "true"]):
+            with self.subTest(command=argv[:2]):
+                code, out, err = self.run_cli(["--server", SERVER, *argv])
+                self.assertEqual((code, out), (EXIT_ERROR, ""))
+                self.assertEqual(err.splitlines(), [f"opp: {latin1}: not valid UTF-8; save the setup file as UTF-8"])
 
     def test_an_unreadable_credential_is_one_line(self):
         if os.geteuid() == 0:

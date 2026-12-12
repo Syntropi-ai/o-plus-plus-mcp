@@ -268,21 +268,36 @@ class DocumentedCommandsRun(unittest.TestCase):
         self.assert_agents_set_their_own_follows()
 
     def test_the_documented_commands_never_touch_the_callers_config_directory(self) -> None:
-        """A retired credential in the developer's own config would otherwise be revoked at the real provider."""
+        """A live agent credential in the developer's own config: the documented commands neither read it, change
+        it, nor send anything with it (a real provider would get the request)."""
+        from opp_client import CredentialStore
         with tempfile.TemporaryDirectory() as real:
-            planted = Path(real) / "credentials" / "qa.agent.syntropi.ai" / ".agent-kit.retired.json"
-            planted.parent.mkdir(parents=True, mode=0o700)
-            os.chmod(planted.parent.parent, 0o700)
-            record = {"kind": "agent", "revocation_endpoint": "https://auth.example.test/revoke",
-                      "registration": {"id": "agent_reg_real", "identity": {"refresh_token": {"value": "real"}}}}
-            planted.write_text(json.dumps(record))
-            sent: list[str] = []
+            canary = Path(real) / "credentials" / "qa.agent.syntropi.ai" / "agent-kit.json"
+            canary.parent.mkdir(parents=True, mode=0o700)
+            os.chmod(canary.parent.parent, 0o700)
+            canary.write_text(json.dumps({
+                "kind": "agent", "claimed": True, "revocation_endpoint": "https://auth.example.test/revoke",
+                "token_endpoint": "https://auth.example.test/token",
+                "registration": {"id": "agent_reg_real", "identity": {"assertion": "a",
+                                                                      "refresh_token": {"value": "real"}}}}))
+            before = sorted((p.name, p.read_bytes()) for p in canary.parent.iterdir())
+            read, sent = [], []
+            real_read = CredentialStore.read
+
+            def recording_read(store: CredentialStore) -> Any:
+                read.append(store.path)
+                return real_read(store)
+
             with mock.patch.dict(os.environ, {"OPP_CONFIG_DIR": real}), \
-                    mock.patch("opp_client.auth._http.post_form", lambda url, form, **_: sent.append(url)):
+                    mock.patch.object(CredentialStore, "read", recording_read), \
+                    mock.patch("opp_client.auth._http.post_form", lambda url, form, **_: sent.append(url)), \
+                    mock.patch("opp_client.auth._http.post_json", lambda url, body, **_: sent.append(url)):
                 self.run_documented(BUILDER)
                 self.run_documented(SKILL)
+            self.assertTrue(read, "the commands do read credentials: in their own directory")
+            self.assertEqual([path for path in read if str(path).startswith(real)], [])
             self.assertEqual(sent, [])
-            self.assertEqual(json.loads(planted.read_text()), record)
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in canary.parent.iterdir()), before)
 
     def test_agent_cannot_run_the_owner_steps(self) -> None:
         """What the docs tell agents not to do: plan, apply or approve without the owner, or log in with no terminal."""
