@@ -88,12 +88,27 @@ class Fake {
       if (body.user_code !== "RIGHT-CODE") return this.send(res, 400, { code: "invalid_user_code", message: "Wrong code." });
       return this.send(res, 200, { id: "reg_1", identity: { assertion: fakeJwt(Date.now() / 1000 + 3600), refresh_token: { value: "agent-refresh-0" } } });
     }
-    if (req.url === "/agent/identity") {
-      this.identityRequests.push(JSON.parse(raw));
+    if (req.url === "/agent/identity") return void this.identity(res, raw);
+    if (req.url === "/never") {
       return this.send(res, 200, { id: "reg_1", identity: { assertion: fakeJwt(Date.now() / 1000 + 3600) }, claim: { token: "claim-secret" } });
     }
     if (req.url === "/mcp") return this.mcp(req, res, raw);
     this.send(res, 404);
+  }
+
+  agentRefreshCurrent = "agent-refresh-0";
+  onAgentRefresh: ((body: Json) => Promise<void>) | null = null;
+
+  private async identity(res: http.ServerResponse, raw: string) {
+    const body = JSON.parse(raw);
+    this.identityRequests.push(body);
+    if (body.type === "refresh") {
+      if (this.onAgentRefresh) await this.onAgentRefresh(body);
+      if (body.refresh_token !== this.agentRefreshCurrent) return this.send(res, 400, { code: "invalid_refresh_token", message: "stale" });
+      this.agentRefreshCurrent = `agent-refresh-${this.identityRequests.length}`;
+      return this.send(res, 200, { id: "reg_1", identity: { assertion: fakeJwt(Date.now() / 1000 + 3600), refresh_token: { value: this.agentRefreshCurrent } } });
+    }
+    return this.send(res, 200, { id: "reg_1", identity: { assertion: fakeJwt(Date.now() / 1000 + 3600) }, claim: { token: "claim-secret" } });
   }
 
   private async token(res: http.ServerResponse, raw: string) {
@@ -325,7 +340,8 @@ describe("review fixes (S11, S12, NITs)", () => {
     const make = () => new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });
     await make().login();
     fake.refreshDelayMs = 300;
-    const results = await Promise.all([make(), make(), make()].map((auth) => auth.token({ forceRefresh: true })));
+    clock.t += 290_000; // the saved token is now inside the expiry margin
+    const results = await Promise.all([make(), make(), make()].map((auth) => auth.token()));
     assert.deepEqual(results, ["access-1", "access-1", "access-1"]);
     assert.equal(fake.tokenRequests.filter((r) => r.grant_type === "refresh_token").length, 1);
     assert.equal((await make().store.read())?.refresh_token, "refresh-1");
@@ -420,5 +436,87 @@ print("ready", store.path.name, DeviceCodeAuth(${JSON.stringify(fake.url)}, conf
 from opp_client.auth import CredentialStore
 print("ready", CredentialStore.for_resource(${JSON.stringify(fake.url)}, "default", Path(${JSON.stringify(dir)})).read()["refresh_token"], flush=True)`);
     assert.match(await check.done, /ready python-refresh/u);
+  });
+});
+
+describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)", () => {
+  const device = (extra: Json = {}) => new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock, ...extra });
+  const signIn = async () => {
+    fake.deviceScript.push({ access_token: "access-0", refresh_token: "refresh-0" });
+    await device().login();
+  };
+  const refreshes = () => fake.tokenRequests.filter((r) => r.grant_type === "refresh_token").length;
+
+  it("a revoked refresh token reports signed-out and leaves the file alone", async () => {
+    await signIn();
+    fake.refreshCounter = 9; // the server no longer accepts refresh-0
+    await assert.rejects(device().token({ forceRefresh: true }), (e: unknown) => e instanceof OppAuthError && e.code === "not_signed_in");
+    assert.equal((await device().store.read())?.refresh_token, "refresh-0");
+  });
+
+  it("an agent adopts an assertion another process rotated instead of failing", async () => {
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    await auth.store.write({
+      kind: "agent", resource: fake.url, issuer: fake.base, token_endpoint: `${fake.base}/oauth2/token`,
+      identity_endpoint: `${fake.base}/agent/identity`,
+      registration: { identity: { assertion: fakeJwt(Date.now() / 1000 + 30), refresh_token: { value: "agent-refresh-0" } } },
+      claimed: true,
+    });
+    fake.agentRefreshCurrent = "agent-refresh-peer";
+    fake.onAgentRefresh = async (body) => { // a peer process rotated it just before our refresh landed
+      if (body.refresh_token === "agent-refresh-0") {
+        await auth.store.write({ ...(await auth.store.read())!, registration: { identity: {
+          assertion: fakeJwt(Date.now() / 1000 + 3600), refresh_token: { value: "agent-refresh-peer" } } } });
+      }
+    };
+    assert.match(String(await auth.token()), /^agent-access-/u);
+    assert.equal((await auth.store.read())?.registration.identity.refresh_token.value, "agent-refresh-peer");
+  });
+
+  it("logout during a refresh stays logged out", async () => {
+    await signIn();
+    fake.refreshDelayMs = 300;
+    const refreshing = device().token({ forceRefresh: true });
+    await new Promise((r) => setTimeout(r, 50));
+    await device().logout();
+    await refreshing;
+    assert.equal(await device().store.read(), null);
+  });
+
+  it("a sign-in during a refresh is not overwritten", async () => {
+    await signIn();
+    fake.refreshDelayMs = 300;
+    const refreshing = device().token({ forceRefresh: true });
+    await new Promise((r) => setTimeout(r, 50));
+    fake.deviceScript.push({ access_token: "fresh-login", refresh_token: "fresh-refresh" });
+    await device().login();
+    await refreshing;
+    assert.equal((await device().store.read())?.refresh_token, "fresh-refresh");
+  });
+
+  it("a caller that read a stale token before a refresh finished does not rotate it again", async () => {
+    await signIn();
+    const stale = (await device().store.read())!;
+    clock.t += 290_000; // within the expiry margin
+    assert.equal(await device().token(), "access-1");
+    class StaleOnce extends CredentialStore {
+      private first = true;
+      async read() { if (this.first) { this.first = false; return stale; } return super.read(); }
+    }
+    const late = device({ store: new StaleOnce(device().store.file) });
+    assert.equal(await late.token(), "access-1");
+    assert.equal(refreshes(), 1);
+  });
+
+  it("a forced caller does not join a running plain refresh, and forced callers share one queued flight", async () => {
+    await signIn();
+    clock.t += 290_000;
+    fake.refreshDelayMs = 200;
+    const plain = device().token();
+    await new Promise((r) => setTimeout(r, 20));
+    const [forcedA, forcedB] = await Promise.all([device().token({ forceRefresh: true }), device().token({ forceRefresh: true }), plain]);
+    assert.equal(await plain, "access-1");
+    assert.deepEqual([forcedA, forcedB], ["access-2", "access-2"]);
+    assert.equal(refreshes(), 2);
   });
 });

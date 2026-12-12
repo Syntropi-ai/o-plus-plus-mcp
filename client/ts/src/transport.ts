@@ -10,8 +10,10 @@
  *   the request is repeated once.
  * - Retries with exponential backoff and jitter, only when repeating is safe: a tool error the server
  *   marked `retryable` (honouring `retry_after_seconds`); HTTP 429 (honouring `Retry-After`); HTTP 5xx
- *   or a network failure, but for `tools/call` only when the call carries an `idempotency_key` or the
- *   caller passed `idempotent: true`. Every retry sends identical arguments, so a write keeps its key.
+ *   or a network failure, but for `tools/call` only when the call carries a non-empty `idempotency_key`
+ *   or the caller passed `idempotent: true`, which the generated client does for tools whose
+ *   `readOnlyHint` or `idempotentHint` is set. Every retry sends identical arguments, so a write keeps
+ *   its key.
  * - Paging: `paginate()` follows `next_cursor` until the server says there is no more.
  */
 import { randomUUID } from "node:crypto";
@@ -43,7 +45,7 @@ export interface TransportOptions {
 }
 
 export interface CallOptions {
-  /** True for a read-only tool: allows retries after 5xx and network failures without a key. */
+  /** True allows retries after 5xx and network failures without a key (generated: readOnlyHint or idempotentHint). */
   idempotent?: boolean;
 }
 

@@ -123,8 +123,6 @@ def default_config_dir() -> Path:
     """``$OPP_CONFIG_DIR``, else the platform's per-user config directory plus ``opp``."""
     if os.environ.get("OPP_CONFIG_DIR"):
         return Path(os.environ["OPP_CONFIG_DIR"])
-    if sys.platform == "win32" and os.environ.get("APPDATA"):
-        return Path(os.environ["APPDATA"]) / "opp"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "opp"
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opp"
@@ -133,14 +131,17 @@ def default_config_dir() -> Path:
 class CredentialStore:
     """One JSON secret file, written atomically with mode 0600 in a 0700 directory.
 
-    ``locked()`` holds a kernel lock (``flock`` on POSIX, ``msvcrt.locking`` on Windows) on
-    ``.<name>.json.lock`` for the length of a token refresh, so concurrent Python processes
-    refresh a rotating token one at a time. The OS releases it when a process exits or dies; a
-    paused holder only makes the others wait. The TypeScript client keeps its own file
-    (``<name>.node.json``) and never touches this one.
+    ``locked()`` holds a kernel lock (``flock``) on ``.<name>.json.lock`` around every change
+    (refresh, sign-in, sign-out), so concurrent Python processes rotate a token one at a time.
+    The OS releases it when a process exits or dies; a paused holder only makes the others
+    wait. Reads of a still-valid token take no lock. The TypeScript client keeps its own file
+    (``<name>.node.json``) and never touches this one. Windows is not supported yet.
     """
 
     def __init__(self, path: Path):
+        if sys.platform == "win32":
+            raise OppAuthError("unsupported_platform",
+                               "Saved O++ credentials are not supported on Windows yet; use StaticTokenAuth.")
         self.path = Path(path)
         self.lock_path = self.path.with_name(f".{self.path.name}.lock")
 
@@ -184,17 +185,8 @@ class CredentialStore:
         self._ensure_dir()
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:  # a kernel lock: the OS releases it when the holder exits or dies
-            if sys.platform == "win32":  # pragma: no cover
-                import msvcrt
-                while True:
-                    try:
-                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                        break
-                    except OSError:  # LK_LOCK gives up after ~10 s; keep waiting like flock
-                        continue
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             os.close(fd)  # closing the descriptor releases the lock
@@ -311,7 +303,8 @@ class DeviceCodeAuth(AuthProvider):
                 else:  # expired_token, access_denied, invalid_grant...
                     raise
             else:
-                self._save(meta, client_id, tokens, refresh_token=None)
+                with self._lock, self.store.locked():  # never interleave with a refresh's write
+                    self._save(meta, client_id, tokens, refresh_token=None)
                 return self.status()
             if self._clock() + wait > deadline:
                 raise OppAuthError("expired_token", "The sign-in code expired before it was approved; sign in again.")
@@ -337,16 +330,27 @@ class DeviceCodeAuth(AuthProvider):
         return bool((self.store.read() or {}).get("refresh_token"))
 
     def logout(self) -> None:
-        self.store.delete()
+        with self._lock, self.store.locked():  # a refresh in flight can't write the sign-in back
+            self.store.delete()
+
+    def _valid_access(self, saved: Optional[Mapping[str, Any]]) -> Optional[str]:
+        if not saved or saved.get("kind") != "device":
+            raise OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.")
+        if saved.get("access_token") and float(saved.get("expires_at", 0)) - self._clock() > ACCESS_TOKEN_MARGIN:
+            return saved["access_token"]
+        return None
 
     def token(self, *, force_refresh: bool = False) -> Optional[str]:
+        if not force_refresh:  # a valid token needs no lock, so a slow refresher elsewhere blocks nobody
+            access = self._valid_access(self.store.read())
+            if access:
+                return access
         with self._lock, self.store.locked():
             saved = self.store.read()
-            if not saved or saved.get("kind") != "device":
-                raise OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.")
-            if not force_refresh and saved.get("access_token") and \
-                    float(saved.get("expires_at", 0)) - self._clock() > ACCESS_TOKEN_MARGIN:
-                return saved["access_token"]
+            access = self._valid_access(saved)
+            if access and not force_refresh:  # another process refreshed while we waited
+                return access
+            assert saved is not None
             for _ in range(2):
                 refresh_token = saved.get("refresh_token")
                 if not refresh_token:

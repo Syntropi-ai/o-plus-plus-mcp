@@ -173,8 +173,10 @@ export function defaultConfigDir(): string {
  * Python client (which locks its `<name>.json` with flock): its files are `<name>.node.json`, with
  * their own sign-in. Within one Node process, credential updates for a file run one at a time and a
  * token refresh is single-flight. Across Node processes there is no lock: use one Node process per
- * credential name, and give concurrent processes distinct names. If a refresh is refused because
- * another process rotated the token, the file is re-read and the refresh retried once.
+ * credential name, and give concurrent processes distinct names. If a refresh is refused, the file is
+ * re-read: when another process rotated the token meanwhile, the refresh is retried once with theirs;
+ * otherwise the client reports signed-out and leaves the file as it is (it never writes a null token,
+ * which could erase a peer's newer sign-in).
  */
 export class CredentialStore {
   constructor(readonly file: string) {}
@@ -216,7 +218,7 @@ export class CredentialStore {
 }
 
 const fileQueues = new Map<string, Promise<unknown>>();
-const inFlight = new Map<string, Promise<unknown>>();
+const flights = new Map<string, { running?: Promise<unknown>; queuedForced?: Promise<unknown> }>();
 
 /** Runs credential updates for one file one at a time within this process. */
 function serialized<T>(file: string, fn: () => Promise<T>): Promise<T> {
@@ -227,13 +229,28 @@ function serialized<T>(file: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/** One refresh per credential file at a time: concurrent callers share the in-flight result. */
-function singleFlight<T>(file: string, fn: () => Promise<T>): Promise<T> {
-  const running = inFlight.get(file) as Promise<T> | undefined;
-  if (running) return running;
-  const started = serialized(file, fn).finally(() => inFlight.delete(file));
-  inFlight.set(file, started);
-  return started;
+/**
+ * One refresh per credential file at a time, in this process. A plain caller joins the running (or
+ * queued) flight, whose body re-checks freshness before rotating anything. A forced caller (after a
+ * 401) never joins a flight that already started: it joins the queued forced flight, or queues one
+ * that runs after the current flight.
+ */
+function singleFlight<T>(file: string, forced: boolean, fn: (forced: boolean) => Promise<T>): Promise<T> {
+  let state = flights.get(file);
+  if (!state) flights.set(file, state = {});
+  const flight = state;
+  const joinable = forced ? flight.queuedForced : (flight.running ?? flight.queuedForced);
+  if (joinable) return joinable as Promise<T>;
+  const promise: Promise<T> = serialized(file, async () => {
+    if (flight.queuedForced === promise) {
+      flight.queuedForced = undefined;
+      flight.running = promise;
+    }
+    try { return await fn(forced); } finally { if (flight.running === promise) flight.running = undefined; }
+  });
+  if (forced && flight.running) flight.queuedForced = promise;
+  else flight.running = promise;
+  return promise;
 }
 
 // ------------------------------------------------------------------ providers
@@ -324,7 +341,7 @@ export class DeviceCodeAuth implements AuthProvider {
         const tokens = await authResponse(await postForm(meta.token_endpoint, {
           grant_type: DEVICE_CODE_GRANT, device_code: device.device_code, client_id: clientId, resource: this.resource,
         }), "Device sign-in");
-        await this.save(meta, clientId, tokens, null);
+        await serialized(this.store.file, () => this.save(meta, clientId, tokens, null)); // after any refresh's write
         return this.status();
       } catch (error) {
         if (error instanceof OppTransportError) { // 429, 5xx or network: the code is still valid, keep polling
@@ -363,23 +380,31 @@ export class DeviceCodeAuth implements AuthProvider {
     return Boolean((await this.store.read())?.refresh_token);
   }
 
+  /** Sign out. Runs after any refresh in flight, so the refresh can't write the sign-in back. */
   async logout(): Promise<void> {
-    await this.store.delete();
+    await serialized(this.store.file, () => this.store.delete());
   }
 
-  async token(options: TokenOptions = {}): Promise<string | null> {
-    const saved = await this.store.read();
+  private validAccess(saved: Json | null): string | null {
     if (!saved || saved.kind !== "device") {
       throw new OppAuthError("not_signed_in", "Not signed in; run the device-code sign-in first.");
     }
-    if (!options.forceRefresh && saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) {
-      return saved.access_token as string;
-    }
-    return singleFlight(this.store.file, () => this.refresh());
+    return saved.access_token && saved.expires_at - this.clock.now() > ACCESS_TOKEN_MARGIN_MS ? saved.access_token as string : null;
   }
 
-  private async refresh(): Promise<string> {
+  async token(options: TokenOptions = {}): Promise<string | null> {
+    const forced = Boolean(options.forceRefresh);
+    if (!forced) {
+      const access = this.validAccess(await this.store.read());
+      if (access) return access;
+    }
+    return singleFlight(this.store.file, forced, (force) => this.refresh(force));
+  }
+
+  private async refresh(forced: boolean): Promise<string> {
     let current: Json = (await this.store.read()) ?? {};
+    const access = this.validAccess(current);
+    if (access && !forced) return access; // another caller refreshed while this one waited
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const refreshToken = current.refresh_token;
       if (!refreshToken) throw new OppAuthError("not_signed_in", "The saved sign-in has no refresh token; sign in again.");
@@ -395,9 +420,7 @@ export class DeviceCodeAuth implements AuthProvider {
           current = latest; // another sign-in or refresh rotated it meanwhile: use theirs
           continue;
         }
-        if (latest.refresh_token === refreshToken) { // only forget the token that was refused
-          await this.store.write({ ...latest, refresh_token: null, access_token: null });
-        }
+        // Never write null here: a peer process may be renaming a newer sign-in into place right now.
         throw new OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.");
       }
     }
@@ -572,6 +595,20 @@ export class AgentCredentialAuth implements AuthProvider {
     return next;
   }
 
+  /** Refresh the assertion, or adopt the file's newer one if another process rotated it meanwhile. */
+  private async refreshAssertionOrLatest(saved: Json): Promise<Json> {
+    const used = saved.registration?.identity?.refresh_token?.value;
+    try {
+      return await this.refreshAssertion(saved);
+    } catch (error) {
+      if (!(error instanceof OppAuthError)) throw error;
+      const latest = await this.load();
+      const current = latest.registration?.identity?.refresh_token?.value;
+      if (current && current !== used) return latest;
+      throw error;
+    }
+  }
+
   private async exchange(saved: Json): Promise<Json> {
     return authResponse(await postForm(saved.token_endpoint, {
       grant_type: JWT_BEARER_GRANT, assertion: saved.registration.identity.assertion, resource: this.resource,
@@ -580,17 +617,19 @@ export class AgentCredentialAuth implements AuthProvider {
 
   async token(options: TokenOptions = {}): Promise<string | null> {
     if (!options.forceRefresh && this.access && this.accessExpiresAt - this.clock.now() > ACCESS_TOKEN_MARGIN_MS) return this.access;
-    const credential = await singleFlight(this.store.file, async () => {
+    const credential = await singleFlight(this.store.file, Boolean(options.forceRefresh), async (forced) => {
       let saved = await this.load();
       const identity = saved.registration.identity;
       const exp = jwtExpMs(identity.assertion);
       const expiring = exp > 0 && exp - this.clock.now() < ASSERTION_MARGIN_MS;
-      if (expiring || (options.forceRefresh && identity.refresh_token?.value)) saved = await this.refreshAssertion(saved);
+      if (expiring || (forced && identity.refresh_token?.value)) saved = await this.refreshAssertionOrLatest(saved);
       try {
         return await this.exchange(saved);
       } catch (error) {
         if (!(error instanceof OppAuthError) || error.code !== "invalid_grant") throw error;
-        return this.exchange(await this.refreshAssertion(saved));
+        const latest = await this.load(); // another process may have rotated the assertion
+        if (latest.registration?.identity?.assertion !== saved.registration.identity.assertion) return this.exchange(latest);
+        return this.exchange(await this.refreshAssertionOrLatest(saved));
       }
     });
     this.access = credential.access_token as string;

@@ -387,6 +387,7 @@ class HardeningTests(Base):
                 f"    time.sleep({seconds})\n"
                 f"    open({str(marker)!r}, 'w').write('done')\n")
         child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
         self.assertEqual(child.stdout.readline().strip(), "ready")
         return child
 
@@ -407,6 +408,61 @@ class HardeningTests(Base):
         with CredentialStore(store_path).locked():
             pass
         self.assertLess(time.monotonic() - started, 2)
+
+    def test_a_valid_token_is_read_without_waiting_for_a_slow_refresher(self) -> None:
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = self.device_auth()
+        auth.login()
+        child = self._hold_lock_in_another_process(auth.store.path, 2, Path(self.tmp.name) / "done")
+        started = time.monotonic()
+        self.assertEqual(auth.token(), "access-0")
+        self.assertLess(time.monotonic() - started, 0.5)
+        child.kill()
+        child.wait(10)
+
+    def _refresh_in_background(self):
+        import threading
+        self.state.refresh_delay = 0.5
+        refresher = DeviceCodeAuth(self.server.url, config_dir=Path(self.tmp.name))
+        errors: list = []
+
+        def run() -> None:
+            try:
+                refresher.token(force_refresh=True)
+            except OppAuthError as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=run)
+        thread.start()
+        while not self.state.token_requests or self.state.token_requests[-1]["grant_type"] != "refresh_token":
+            time.sleep(0.01)  # the refresh is now in flight, holding the lock
+        return thread, errors
+
+    def test_logout_during_a_refresh_stays_logged_out(self) -> None:
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"}]
+        auth = self.device_auth()
+        auth.login()
+        thread, _ = self._refresh_in_background()
+        auth.logout()
+        thread.join()
+        self.assertIsNone(auth.store.read())
+        self.assertFalse(auth.has_credential())
+
+    def test_login_during_a_refresh_is_not_overwritten(self) -> None:
+        self.state.device_script = [{"access_token": "access-0", "refresh_token": "refresh-0"},
+                                    {"access_token": "fresh-login", "refresh_token": "fresh-refresh"}]
+        auth = self.device_auth()
+        auth.login()
+        thread, _ = self._refresh_in_background()
+        auth.login()
+        thread.join()
+        self.assertEqual(auth.store.read()["refresh_token"], "fresh-refresh")
+
+    def test_saved_credentials_refuse_windows(self) -> None:
+        from unittest import mock
+        with mock.patch.object(sys, "platform", "win32"):
+            with self.assertRaises(OppAuthError) as ctx:
+                CredentialStore(Path(self.tmp.name) / "x.json")
+        self.assertEqual(ctx.exception.code, "unsupported_platform")
 
     def test_python_credentials_never_use_the_node_file(self) -> None:
         path = CredentialStore.for_resource(self.server.url, "default", Path(self.tmp.name)).path

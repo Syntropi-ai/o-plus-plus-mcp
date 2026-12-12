@@ -30,7 +30,8 @@ them, so a newer server can add fields without breaking an older 0.x client.
 `Transport` speaks MCP over streamable HTTP. It handles `initialize`, the
 session id, sign-in tokens, retries and paging, so generated methods only pass a
 tool name and arguments. Server URLs must be https; http is accepted only for
-localhost.
+localhost. The Python client's saved sign-ins don't support Windows yet; use
+`StaticTokenAuth` there.
 
 ```python
 from opp_client import AgentCredentialAuth, DeviceCodeAuth, OppTools, Transport
@@ -54,16 +55,22 @@ tools = OppTools(Transport(QA, auth=agent))
 TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)`,
 `new AgentCredentialAuth(url, { agentName })`, `login()`.
 
-- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, `%APPDATA%\opp`). QA and Production never share a token. Agent access tokens are kept only in memory. Nothing is printed except the sign-in URL and code.
+- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. Agent access tokens are kept only in memory. Nothing is printed except the sign-in URL and code.
 - **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
-- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again. A refresh token is cleared only if the file still holds the one that was refused.
+- **Refresh:** tokens refresh before they expire, and once on a 401. A refused refresh asks you to sign in again.
 - **Concurrent use:**
-  - **Python:** processes sharing a credential refresh one at a time under a kernel file lock (`flock`). The OS releases it if a process dies.
-  - **Node:** has no kernel file lock. Within one process, a refresh is shared by all callers. Across processes there is no lock, so **use one Node process per credential name, and give concurrent Node processes distinct names** (`name` / `agentName`). If a refresh is refused because another process rotated the token, the client re-reads the file and retries once.
+  - **Python:**
+    - Refresh, sign-in and sign-out take a kernel file lock (`flock`), so processes sharing a credential change it one at a time. The OS releases the lock if a process dies.
+    - Reading a still-valid token takes no lock, so a slow refresh doesn't hold up API calls.
+    - A refused refresh token is cleared only if the file still holds it.
+  - **Node:** has no kernel file lock.
+    - Within one process, refresh, sign-in and sign-out for a credential run one at a time. Callers share one refresh, and a refresh after a 401 always runs anew.
+    - Across processes there is no lock, so **use one Node process per credential name, and give concurrent Node processes distinct names** (`name` / `agentName`).
+    - If a refresh (sign-in or agent identity) is refused, the client re-reads the file. It retries once if another process rotated the token meanwhile, and otherwise reports signed-out without changing the file.
 - **Retries:** backoff with jitter, sending identical arguments, so a write keeps its `idempotency_key`. Only these are retried:
   - tool errors the server marks `retryable`;
   - HTTP 429, honouring `Retry-After`;
-  - 5xx and network failures, but only for read-only tools (generated calls pass `idempotent`) or calls that carry an `idempotency_key`.
+  - 5xx and network failures, but only for calls marked `idempotent` or carrying a non-empty `idempotency_key`. The generator marks tools whose `readOnlyHint` or `idempotentHint` is set.
 
   A write without a key is never repeated after an unclear failure. Use `new_idempotency_key()` / `newIdempotencyKey()` for a new write.
 - **Paging:** `iter_*` methods and `Transport.paginate` stop when there is no next cursor, `has_more` is false, or the cursor repeats.

@@ -11,7 +11,8 @@ an ``OppError``. The transport owns everything below that line:
   - the server marked the tool error ``retryable`` (it then honours ``retry_after_seconds``);
   - HTTP 429 (the request was refused, not run), honouring ``Retry-After``;
   - HTTP 5xx or a network failure, but for ``tools/call`` only when the call carries an
-    ``idempotency_key`` or the caller passed ``idempotent=True`` (read-only tools).
+    ``idempotency_key`` or the caller passed ``idempotent=True``. The generated client passes
+    it for tools whose ``readOnlyHint`` or ``idempotentHint`` is set.
   Every retry sends the identical arguments, so a write keeps its ``idempotency_key``.
 * Paging: ``paginate()`` follows ``next_cursor`` until the server says there is no more.
 """
@@ -100,9 +101,9 @@ class Transport:
                   idempotent: Optional[bool] = None) -> Dict[str, Any]:
         """Call a tool and return its ``structuredContent``.
 
-        ``idempotent`` lets a caller that knows the tool is read-only (its ``readOnlyHint``)
-        allow retries after 5xx and network failures; by default only calls that carry an
-        ``idempotency_key`` are repeated after an ambiguous failure.
+        ``idempotent=True`` allows retries after 5xx and network failures; the generated client
+        passes it for tools whose ``readOnlyHint`` or ``idempotentHint`` is set. Otherwise only
+        calls that carry a non-empty ``idempotency_key`` are repeated after an ambiguous failure.
         """
         args = dict(arguments or {})
         safe = idempotent if idempotent is not None else has_idempotency_key(args)
