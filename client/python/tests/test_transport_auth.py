@@ -163,10 +163,24 @@ class RetryTests(Base):
         self.assertEqual(self.transport().call_tool("t", {}), {"ok": 1})
         self.assertEqual(self.clock.sleeps, [7.0])
 
-    def test_jsonrpc_error_is_a_tool_error(self) -> None:
+    def test_jsonrpc_error_is_a_tool_error_that_keeps_the_raw_code(self) -> None:
         with self.assertRaises(OppToolError) as ctx:
             self.transport().call_tool("missing_tool", {})
         self.assertEqual(ctx.exception.code, "invalid_params")
+        self.assertEqual(ctx.exception.details["jsonrpc_code"], -32602)
+
+    def test_a_write_whose_key_is_none_or_empty_is_not_retried(self) -> None:
+        self.state.tools["dm_send"] = lambda args, i: (503, {}, b"")
+        t = self.transport()
+        for key in (None, ""):
+            self.state.calls.clear()
+            with self.assertRaises(OppTransportError):
+                t.call_tool("dm_send", {"body": "hi", "idempotency_key": key})
+            self.assertEqual(len(self.state.calls), 1, key)
+            with self.assertRaises(OppTransportError):
+                t.request("tools/call", {"name": "dm_send", "arguments": {"idempotency_key": key}})
+            self.assertEqual(len(self.state.calls), 2, key)
+        self.assertEqual(self.clock.sleeps, [])
 
 
 class AuthTests(Base):
@@ -321,11 +335,12 @@ class HardeningTests(Base):
                               sleep=self.clock.sleep, on_prompt=lambda *a: None)
 
     def test_device_polling_keeps_going_through_429_5xx(self) -> None:
-        self.state.device_script = [{"status": 503}, {"status": 429, "headers": {"Retry-After": "1"}},
-                                    {"error": "authorization_pending"},
+        self.state.device_script = [{"status": 503}, {"status": 429, "headers": {"Retry-After": "7"}},
+                                    {"status": 429}, {"error": "authorization_pending"},
                                     {"access_token": "access-0", "refresh_token": "refresh-0"}]
         self.assertTrue(self.device_auth().login()["signed_in"])
-        self.assertEqual(self.clock.sleeps, [1.0, 1.0, 6.0, 6.0])  # a 429 slows polling like slow_down
+        # 503: keep the interval; 429 + Retry-After: wait 7 s once; 429 without it: slow down by 5 s for good.
+        self.assertEqual(self.clock.sleeps, [1.0, 1.0, 7.0, 6.0, 6.0])
 
     def test_concurrent_slow_refreshes_never_sign_the_user_out(self) -> None:
         import threading
@@ -362,6 +377,52 @@ class HardeningTests(Base):
         self.state.on_refresh = other_writer
         self.assertEqual(auth.token(force_refresh=True), "access-2")
         self.assertEqual(store.read()["refresh_token"], "refresh-2")
+
+    def test_only_one_contender_takes_over_a_stale_lock(self) -> None:
+        import threading
+        store_path = Path(self.tmp.name) / "credentials" / "x" / "default.json"
+        first = CredentialStore(store_path, stale=0.2, renew=0.05)
+        first._ensure_dir()
+        first.lock_path.write_text("dead-process-nonce")
+        old = time.time() - 60
+        os.utime(first.lock_path, (old, old))
+        inside: list = []
+        overlaps: list = []
+
+        def contend() -> None:
+            with CredentialStore(store_path, stale=0.2, renew=0.05).locked():
+                inside.append(1)
+                if len(inside) > 1:
+                    overlaps.append(len(inside))
+                time.sleep(0.05)
+                inside.pop()
+        threads = [threading.Thread(target=contend) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(overlaps, [])
+        self.assertFalse(first.lock_path.exists())
+        self.assertEqual([p.name for p in first.lock_path.parent.iterdir() if ".stale." in p.name], [])
+
+    def test_a_held_lock_is_renewed_and_not_taken_over(self) -> None:
+        import threading
+        store_path = Path(self.tmp.name) / "credentials" / "x" / "default.json"
+        events: list = []
+        held = threading.Event()
+
+        def holder() -> None:
+            with CredentialStore(store_path, stale=0.15, renew=0.03).locked():
+                held.set()
+                time.sleep(0.6)  # four stale periods
+                events.append("holder-done")
+        thread = threading.Thread(target=holder)
+        thread.start()
+        held.wait()
+        with CredentialStore(store_path, stale=0.15, renew=0.03).locked():
+            events.append("contender-in")
+        thread.join()
+        self.assertEqual(events, ["holder-done", "contender-in"])
 
     def test_requires_https_except_for_localhost(self) -> None:
         from opp_client.auth import discover

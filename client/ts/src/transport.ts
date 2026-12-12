@@ -54,6 +54,11 @@ export interface PaginateOptions extends CallOptions {
   maxPages?: number;
 }
 
+/** True only for a non-empty string key; `undefined` is dropped from the JSON and protects nothing. */
+export function hasIdempotencyKey(args: Record<string, unknown>): boolean {
+  return typeof args.idempotency_key === "string" && args.idempotency_key !== "";
+}
+
 function retryAfterSeconds(value: string | null): number | null {
   if (!value) return null;
   const seconds = Number(value);
@@ -115,7 +120,7 @@ export class Transport {
 
   async callTool(name: string, args: Record<string, unknown> = {}, options: CallOptions = {}): Promise<Record<string, unknown>> {
     const frozen = { ...args };
-    const safe = options.idempotent ?? "idempotency_key" in frozen;
+    const safe = options.idempotent ?? hasIdempotencyKey(frozen);
     for (let attempt = 1; ; attempt += 1) {
       try {
         const result = await this.send("tools/call", { name, arguments: frozen }, safe);
@@ -138,7 +143,7 @@ export class Transport {
     const current: Record<string, unknown> = { ...args };
     const seen = new Set<unknown>(current[cursorField] ? [current[cursorField]] : []);
     for (let pages = 1; ; pages += 1) {
-      const page = await this.callTool(name, current, { idempotent: options.idempotent ?? true });
+      const page = await this.callTool(name, current, { idempotent: options.idempotent });
       if (options.itemsField === undefined) yield page;
       else yield* ((page[options.itemsField] as unknown[] | undefined) ?? []);
       const cursor = page[nextField];
@@ -156,7 +161,7 @@ export class Transport {
    */
   async request(method: string, params: Record<string, unknown> = {}, options: CallOptions = {}): Promise<Json> {
     const args = (params.arguments ?? {}) as Record<string, unknown>;
-    const safe = options.idempotent ?? (method !== "tools/call" || "idempotency_key" in args);
+    const safe = options.idempotent ?? (method !== "tools/call" || hasIdempotencyKey(args));
     return this.send(method, { ...params }, safe);
   }
 

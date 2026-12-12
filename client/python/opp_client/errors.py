@@ -76,6 +76,7 @@ def tool_error_from_jsonrpc(error: Mapping[str, Any]) -> OppToolError:
     raw = error.get("code")
     code = _JSONRPC_CODES.get(raw, f"jsonrpc_{raw}") if isinstance(raw, int) else str(raw or "jsonrpc_error")
     message = error.get("message") if isinstance(error.get("message"), str) else "The request failed."
-    data = error.get("data")
-    return OppToolError(code, message, retryable=False,
-                        details={"data": data} if data is not None else None)
+    details: dict = {"jsonrpc_code": raw}  # the raw code, so a proxy can forward the error unchanged
+    if error.get("data") is not None:
+        details["data"] = error["data"]
+    return OppToolError(code, message, retryable=False, details=details)

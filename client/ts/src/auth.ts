@@ -180,7 +180,11 @@ export interface LockTiming {
 const DEFAULT_LOCK_TIMING: LockTiming = { staleMs: 30_000, renewMs: 5_000, waitMs: 300_000 };
 
 export class CredentialStore {
-  constructor(readonly file: string, private readonly lockTiming: LockTiming = DEFAULT_LOCK_TIMING) {}
+  readonly lockFile: string;
+
+  constructor(readonly file: string, private readonly lockTiming: LockTiming = DEFAULT_LOCK_TIMING) {
+    this.lockFile = path.join(path.dirname(file), `.${path.basename(file)}.lock`);
+  }
 
   static forResource(resource: string, name: string, configDir?: string): CredentialStore {
     if (!name || /[\\/]/u.test(name) || name.startsWith(".")) throw new Error("credential name must be a plain file name");
@@ -217,17 +221,43 @@ export class CredentialStore {
     await fs.rm(this.file, { force: true });
   }
 
+  private async readText(file: string): Promise<string | null> {
+    return fs.readFile(file, "utf8").catch(() => null);
+  }
+
+  private async takeOverIfStale(lock: string, nonce: string, staleMs: number): Promise<void> {
+    const owner = await this.readText(lock);
+    const stat = await fs.stat(lock).catch(() => null);
+    if (owner === null || !stat || Date.now() - stat.mtimeMs <= staleMs) return;
+    const aside = `${lock}.stale.${nonce}`;
+    try {
+      await fs.rename(lock, aside);
+    } catch (error: any) {
+      if (error?.code === "ENOENT") return; // another contender took it first
+      throw error;
+    }
+    if ((await this.readText(aside)) !== owner) { // we moved a live owner's fresh lock: put it back
+      await fs.link(aside, lock).catch((error: any) => { if (error?.code !== "EEXIST") throw error; });
+    }
+    await fs.rm(aside, { force: true });
+  }
+
   /**
-   * A cross-process lock around a token refresh: an exclusive-create lock file holding the owner's
-   * nonce. The holder renews its mtime every `renewMs`, so a slow refresh never looks stale; only a
-   * lock left by a crashed process (mtime older than `staleMs`) is taken over. Release removes the
-   * file only if it still holds our nonce.
+   * The cross-process lock around a token refresh. The protocol is the same in the Python client
+   * (`auth.py` `CredentialStore.locked`), so a Python CLI and a Node client sharing a credential
+   * file exclude each other:
+   * - the lock is the file `.<name>.json.lock` holding the owner's random nonce, created O_EXCL;
+   * - the owner renews its mtime every `renewMs` while held, so a slow refresh never looks stale;
+   * - a lock older than `staleMs` belongs to a dead process. A contender takes it over atomically:
+   *   rename it to a unique name, then check the renamed file still holds the nonce it judged stale;
+   *   if a live owner's file was moved instead, link it back without clobbering and keep waiting;
+   * - release removes the lock only if it still holds the owner's nonce.
    */
   async locked<T>(fn: () => Promise<T>): Promise<T> {
     await this.ensureDir();
     const { staleMs, renewMs, waitMs } = this.lockTiming;
-    const lock = path.join(path.dirname(this.file), `.${path.basename(this.file)}.lock`);
-    const nonce = randomUUID();
+    const lock = this.lockFile;
+    const nonce = randomUUID().replace(/-/gu, "");
     const deadline = Date.now() + waitMs;
     for (;;) {
       try {
@@ -235,22 +265,24 @@ export class CredentialStore {
         break;
       } catch (error: any) {
         if (error?.code !== "EEXIST") throw error;
-        const stat = await fs.stat(lock).catch(() => null);
-        if (stat && Date.now() - stat.mtimeMs > staleMs) await fs.rm(lock, { force: true });
-        else if (Date.now() > deadline) throw new OppAuthError("credentials_locked", `${lock} is held by another process.`);
-        else await new Promise((resolve) => setTimeout(resolve, 25));
+        await this.takeOverIfStale(lock, nonce, staleMs);
+        if (Date.now() > deadline) throw new OppAuthError("credentials_locked", `${lock} is held by another process.`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
     }
     const renew = setInterval(() => {
-      const now = new Date();
-      fs.utimes(lock, now, now).catch(() => undefined);
+      void this.readText(lock).then((owner) => { // never renew someone else's lock
+        if (owner !== nonce) return undefined;
+        const now = new Date();
+        return fs.utimes(lock, now, now);
+      }).catch(() => undefined);
     }, renewMs);
     renew.unref();
     try {
       return await fn();
     } finally {
       clearInterval(renew);
-      if ((await fs.readFile(lock, "utf8").catch(() => null)) === nonce) await fs.rm(lock, { force: true });
+      if ((await this.readText(lock)) === nonce) await fs.rm(lock, { force: true });
     }
   }
 }
@@ -346,8 +378,10 @@ export class DeviceCodeAuth implements AuthProvider {
     let intervalMs = Number(device.interval || 5) * 1000;
     const expiresMs = Number(device.expires_in || 900) * 1000;
     const deadline = this.clock.now() + Math.min(expiresMs, options.timeoutMs ?? expiresMs);
+    let waitMs = intervalMs;
     for (;;) {
-      await this.clock.sleep(intervalMs);
+      await this.clock.sleep(waitMs);
+      waitMs = intervalMs;
       try {
         const tokens = await authResponse(await postForm(meta.token_endpoint, {
           grant_type: DEVICE_CODE_GRANT, device_code: device.device_code, client_id: clientId, resource: this.resource,
@@ -356,16 +390,17 @@ export class DeviceCodeAuth implements AuthProvider {
         return this.status();
       } catch (error) {
         if (error instanceof OppTransportError) { // 429, 5xx or network: the code is still valid, keep polling
-          if (error.status === 429 || error.code === "rate_limit_exceeded") intervalMs += 5_000;
+          if (error.retryAfter !== null) waitMs = Math.max(intervalMs, error.retryAfter * 1000); // Retry-After: once
+          else if (error.status === 429 || error.code === "rate_limit_exceeded") intervalMs = waitMs = intervalMs + 5_000;
         } else if (!(error instanceof OppAuthError)) {
           throw error;
         } else if (error.code === "slow_down") {
-          intervalMs += 5_000; // RFC 8628 section 3.5
+          intervalMs = waitMs = intervalMs + 5_000; // RFC 8628 section 3.5
         } else if (error.code !== "authorization_pending") {
           throw error; // expired_token, access_denied...
         }
       }
-      if (this.clock.now() + intervalMs > deadline) {
+      if (this.clock.now() + waitMs > deadline) {
         throw new OppAuthError("expired_token", "The sign-in code expired before it was approved; sign in again.");
       }
     }

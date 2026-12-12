@@ -39,6 +39,12 @@ def new_idempotency_key(prefix: str = "opp") -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
+def has_idempotency_key(arguments: Optional[Mapping[str, Any]]) -> bool:
+    """True only for a non-empty string key; ``None`` is dropped from the JSON and protects nothing."""
+    key = (arguments or {}).get("idempotency_key")
+    return isinstance(key, str) and key != ""
+
+
 def _retry_after_header(value: Optional[str]) -> Optional[float]:
     if not value:
         return None
@@ -99,7 +105,7 @@ class Transport:
         ``idempotency_key`` are repeated after an ambiguous failure.
         """
         args = dict(arguments or {})
-        safe = idempotent if idempotent is not None else "idempotency_key" in args
+        safe = idempotent if idempotent is not None else has_idempotency_key(args)
         attempt = 0
         while True:
             attempt += 1
@@ -115,7 +121,7 @@ class Transport:
 
     def paginate(self, name: str, arguments: Optional[Mapping[str, Any]] = None, cursor_field: str = "cursor",
                  next_field: str = "next_cursor", items_field: Optional[str] = None, *,
-                 max_pages: Optional[int] = None, idempotent: Optional[bool] = True) -> Iterator[Any]:
+                 max_pages: Optional[int] = None, idempotent: Optional[bool] = None) -> Iterator[Any]:
         """Yield each page (or each item of ``items_field``) until the server has no more.
 
         Stops when ``next_field`` is empty, ``has_more`` is false, or the cursor stops
@@ -150,7 +156,7 @@ class Transport:
         """
         params = dict(params or {})
         if idempotent is None:
-            idempotent = method != "tools/call" or "idempotency_key" in (params.get("arguments") or {})
+            idempotent = method != "tools/call" or has_idempotency_key(params.get("arguments"))
         return self._request(method, params, safe=idempotent)
 
     def list_tools(self) -> List[Dict[str, Any]]:

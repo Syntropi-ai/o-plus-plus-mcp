@@ -76,5 +76,6 @@ export function toolErrorFromJsonRpc(error: Record<string, unknown>): OppToolErr
   const raw = error.code;
   const code = typeof raw === "number" ? (JSONRPC_CODES[raw] ?? `jsonrpc_${raw}`) : String(raw ?? "jsonrpc_error");
   const message = typeof error.message === "string" ? error.message : "The request failed.";
-  return new OppToolError(code, message, error.data === undefined ? {} : { details: { data: error.data } });
+  // The raw code stays in details, so a proxy can forward the error unchanged.
+  return new OppToolError(code, message, { details: { jsonrpc_code: raw, ...(error.data === undefined ? {} : { data: error.data }) } });
 }

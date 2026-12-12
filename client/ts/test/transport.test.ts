@@ -6,8 +6,10 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
-  AgentCredentialAuth, type Clock, CredentialStore, DeviceCodeAuth, discover, OppAuthError, OppToolError, OppTransportError, StaticTokenAuth,
+  AgentCredentialAuth, type Clock, CredentialStore, DeviceCodeAuth, discover, OppTools, OppAuthError, OppToolError, OppTransportError, StaticTokenAuth,
   Transport,
 } from "../src/index.js";
 
@@ -310,11 +312,12 @@ describe("review fixes (S11, S12, NITs)", () => {
   });
 
   it("device polling keeps going through 503 and 429", async () => {
-    fake.deviceScript = [{ status: 503 }, { status: 429, headers: { "Retry-After": "1" } }, { error: "authorization_pending" },
-      { access_token: "access-0", refresh_token: "refresh-0" }];
+    fake.deviceScript = [{ status: 503 }, { status: 429, headers: { "Retry-After": "7" } }, { status: 429 },
+      { error: "authorization_pending" }, { access_token: "access-0", refresh_token: "refresh-0" }];
     const auth = new DeviceCodeAuth(fake.url, { configDir: dir, clock, onPrompt: () => undefined });
     assert.equal((await auth.login()).signed_in, true);
-    assert.deepEqual(clock.sleeps, [1000, 1000, 6000, 6000]);
+    // 503: keep the interval; 429 + Retry-After: wait 7 s once; 429 without it: slow down by 5 s for good.
+    assert.deepEqual(clock.sleeps, [1000, 1000, 7000, 6000, 6000]);
   });
 
   it("concurrent refreshes slower than the stale time stay serialized and never sign the user out", async () => {
@@ -351,5 +354,105 @@ describe("review fixes (S11, S12, NITs)", () => {
   it("listTools stops on a repeated cursor", async () => {
     fake.toolsListLoop = true;
     assert.equal((await transport().listTools()).length, 2);
+  });
+});
+
+const PYTHON_CLIENT = fileURLToPath(new URL("../../../python", import.meta.url));
+
+/** Run a Python snippet with the Python client importable; resolves with its stdout once it prints `ready`. */
+function python(code: string): { ready: Promise<void>; done: Promise<string> } {
+  const child = spawn("python3", ["-c", `import sys; sys.path.insert(0, ${JSON.stringify(PYTHON_CLIENT)})\n${code}`]);
+  let out = "";
+  let err = "";
+  let signal: () => void;
+  const ready = new Promise<void>((resolve) => { signal = resolve; });
+  child.stdout.on("data", (chunk) => { out += chunk; if (out.includes("ready")) signal(); });
+  child.stderr.on("data", (chunk) => { err += chunk; });
+  const done = new Promise<string>((resolve, reject) => child.on("close", (status) =>
+    status === 0 ? resolve(out) : reject(new Error(`python exited ${status}: ${err}`))));
+  return { ready, done };
+}
+
+describe("round 2 (key rule, one lock protocol, raw JSON-RPC code, generated iterators)", () => {
+  it("a write whose idempotency_key is undefined or empty is not retried", async () => {
+    fake.tools.set("dm_send", () => ({ raw: [503, {}, ""] }));
+    const t = transport();
+    for (const key of [undefined, ""]) {
+      fake.calls = [];
+      await assert.rejects(t.callTool("dm_send", { body: "hi", idempotency_key: key }), OppTransportError);
+      assert.equal(fake.calls.length, 1);
+      await assert.rejects(t.request("tools/call", { name: "dm_send", arguments: { idempotency_key: key } }), OppTransportError);
+      assert.equal(fake.calls.length, 2);
+    }
+    assert.deepEqual(clock.sleeps, []);
+  });
+
+  it("a JSON-RPC error keeps its raw code in details", async () => {
+    await assert.rejects(transport().callTool("missing_tool", {}),
+      (e: unknown) => e instanceof OppToolError && e.code === "invalid_params" && e.details.jsonrpc_code === -32602);
+  });
+
+  it("a generated OppTools iterator pages through the real Transport", async () => {
+    const pages: Record<string, [string[], string | null]> = { "": [["e1", "e2"], "n1"], n1: [["e3"], null] };
+    fake.tools.set("knowledge_list", (args) => {
+      const [paths, next] = pages[String(args.cursor ?? "")];
+      return ok({ entries: paths.map((p) => ({ path: p })), next_cursor: next, has_more: next !== null });
+    });
+    const entries: unknown[] = [];
+    for await (const entry of new OppTools(transport()).iterKnowledgeList({})) entries.push((entry as Json).path);
+    assert.deepEqual(entries, ["e1", "e2", "e3"]);
+  });
+
+  it("only one contender takes over a stale lock", async () => {
+    const file = CredentialStore.forResource(fake.url, "default", dir).file;
+    const timing = { staleMs: 200, renewMs: 50, waitMs: 10_000 };
+    const first = new CredentialStore(file, timing);
+    await first.write({});
+    await fs.writeFile(first.lockFile, "dead-process-nonce");
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(first.lockFile, old, old);
+    let inside = 0;
+    let maxInside = 0;
+    await Promise.all(Array.from({ length: 6 }, () => new CredentialStore(file, timing).locked(async () => {
+      inside += 1;
+      maxInside = Math.max(maxInside, inside);
+      await new Promise((r) => setTimeout(r, 50));
+      inside -= 1;
+    })));
+    assert.equal(maxInside, 1);
+    assert.deepEqual((await fs.readdir(path.dirname(file))).filter((n) => n.includes(".lock")), []);
+  });
+
+  it("a Python holder excludes a TS contender, beyond the stale time", async () => {
+    const file = CredentialStore.forResource(fake.url, "default", dir).file;
+    const marker = path.join(dir, "python-done");
+    const holder = python(`import time
+from opp_client.auth import CredentialStore
+with CredentialStore(${JSON.stringify(file)}, stale=0.15, renew=0.03).locked():
+    print("ready", flush=True)
+    time.sleep(0.6)
+    open(${JSON.stringify(marker)}, "w").write("done")`);
+    await holder.ready;
+    const sawMarker = await new CredentialStore(file, { staleMs: 150, renewMs: 30, waitMs: 10_000 })
+      .locked(async () => fs.access(marker).then(() => true, () => false));
+    await holder.done;
+    assert.equal(sawMarker, true);
+  });
+
+  it("a TS holder excludes a Python contender, beyond the stale time", async () => {
+    const file = CredentialStore.forResource(fake.url, "default", dir).file;
+    const marker = path.join(dir, "ts-done");
+    let contender!: ReturnType<typeof python>;
+    await new CredentialStore(file, { staleMs: 150, renewMs: 30, waitMs: 10_000 }).locked(async () => {
+      contender = python(`import os
+from opp_client.auth import CredentialStore
+print("ready", flush=True)
+with CredentialStore(${JSON.stringify(file)}, stale=0.15, renew=0.03).locked():
+    print("saw-marker" if os.path.exists(${JSON.stringify(marker)}) else "too-early", flush=True)`);
+      await contender.ready;
+      await new Promise((r) => setTimeout(r, 600));
+      await fs.writeFile(marker, "done");
+    });
+    assert.match(await contender.done, /saw-marker/u);
   });
 });

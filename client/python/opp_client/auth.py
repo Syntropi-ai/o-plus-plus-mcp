@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional
@@ -32,10 +33,6 @@ from typing import Any, Callable, Dict, Iterator, Mapping, Optional
 from . import _http
 from .errors import OppAuthError, OppTransportError
 
-try:  # POSIX advisory locks keep concurrent processes from racing a rotating refresh token.
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -133,10 +130,27 @@ def default_config_dir() -> Path:
 
 
 class CredentialStore:
-    """One JSON secret file, written atomically with mode 0600 in a 0700 directory."""
+    """One JSON secret file, written atomically with mode 0600 in a 0700 directory.
 
-    def __init__(self, path: Path):
+    ``locked()`` is the cross-process lock around a token refresh. The protocol is the same in the
+    Python and TypeScript clients (``auth.ts`` ``CredentialStore.locked``), so a Python CLI and a
+    Node client sharing a credential file exclude each other:
+
+    * the lock is the file ``.<name>.json.lock`` holding the owner's random nonce, created with
+      O_CREAT|O_EXCL;
+    * the owner renews its mtime every ``renew`` seconds while it holds the lock, so a slow
+      refresh never looks stale;
+    * a lock whose mtime is older than ``stale`` seconds belongs to a dead process. A contender
+      takes it over atomically: it renames the file to a unique name, then checks that the
+      renamed file still holds the nonce it judged stale. If a live owner's file was moved
+      instead, it is linked back without clobbering, and the contender keeps waiting.
+    * release removes the lock only if it still holds the owner's nonce.
+    """
+
+    def __init__(self, path: Path, *, stale: float = 30.0, renew: float = 5.0, wait: float = 300.0):
         self.path = Path(path)
+        self.lock_path = self.path.with_name(f".{self.path.name}.lock")
+        self._stale, self._renew, self._wait = stale, renew, wait
 
     @classmethod
     def for_resource(cls, resource: str, name: str, config_dir: Optional[Path] = None) -> "CredentialStore":
@@ -173,18 +187,68 @@ class CredentialStore:
     def delete(self) -> None:
         self.path.unlink(missing_ok=True)
 
+    @staticmethod
+    def _read_text(path: Path) -> Optional[str]:
+        try:
+            return path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def _take_over_if_stale(self, nonce: str) -> None:
+        owner = self._read_text(self.lock_path)
+        try:
+            mtime = self.lock_path.stat().st_mtime
+        except FileNotFoundError:
+            return
+        if owner is None or time.time() - mtime <= self._stale:
+            return
+        aside = self.lock_path.with_name(f"{self.lock_path.name}.stale.{nonce}")
+        try:
+            os.rename(self.lock_path, aside)
+        except FileNotFoundError:
+            return  # another contender took it first
+        if self._read_text(aside) != owner:  # we moved a live owner's fresh lock: put it back
+            try:
+                os.link(aside, self.lock_path)
+            except FileExistsError:  # pragma: no cover - a third process created one meanwhile
+                pass
+        aside.unlink(missing_ok=True)
+
     @contextmanager
     def locked(self) -> Iterator[None]:
         self._ensure_dir()
-        if fcntl is None:  # pragma: no cover - Windows: single-process use only
-            yield
-            return
-        with open(self.path.with_name(f".{self.path.name}.lock"), "a") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+        nonce = uuid.uuid4().hex
+        deadline = time.monotonic() + self._wait
+        while True:
             try:
-                yield
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+                fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                self._take_over_if_stale(nonce)
+                if time.monotonic() > deadline:
+                    raise OppAuthError("credentials_locked", f"{self.lock_path} is held by another process.")
+                time.sleep(0.025)
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(nonce)
+            break
+        stop = threading.Event()
+
+        def renew() -> None:
+            while not stop.wait(self._renew):
+                if self._read_text(self.lock_path) == nonce:  # never renew someone else's lock
+                    try:
+                        os.utime(self.lock_path)
+                    except FileNotFoundError:  # pragma: no cover
+                        pass
+        renewer = threading.Thread(target=renew, daemon=True)
+        renewer.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            renewer.join()
+            if self._read_text(self.lock_path) == nonce:
+                self.lock_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- providers
@@ -276,27 +340,31 @@ class DeviceCodeAuth(AuthProvider):
         interval = float(device.get("interval") or 5)
         expires_in = float(device.get("expires_in") or 900)
         deadline = self._clock() + (min(expires_in, timeout) if timeout is not None else expires_in)
+        wait = interval
         while True:
-            self._sleep(interval)
+            self._sleep(wait)
+            wait = interval
             try:
                 tokens = _auth_response(_http.post_form(meta["token_endpoint"], {
                     "grant_type": DEVICE_CODE_GRANT, "device_code": device["device_code"],
                     "client_id": client_id, "resource": self.resource,
                 }), "Device sign-in")
             except OppTransportError as exc:  # 429, 5xx or network: the code is still valid, keep polling
-                if exc.status == 429 or exc.code == "rate_limit_exceeded":
-                    interval += 5
+                if exc.retry_after is not None:  # 429 with Retry-After: wait that long once
+                    wait = max(interval, exc.retry_after)
+                elif exc.status == 429 or exc.code == "rate_limit_exceeded":
+                    interval = wait = interval + 5
             except OppAuthError as exc:
                 if exc.code == "authorization_pending":
                     pass
                 elif exc.code == "slow_down":
-                    interval += 5  # RFC 8628 section 3.5
+                    interval = wait = interval + 5  # RFC 8628 section 3.5
                 else:  # expired_token, access_denied, invalid_grant...
                     raise
             else:
                 self._save(meta, client_id, tokens, refresh_token=None)
                 return self.status()
-            if self._clock() + interval > deadline:
+            if self._clock() + wait > deadline:
                 raise OppAuthError("expired_token", "The sign-in code expired before it was approved; sign in again.")
 
     def _save(self, meta: Mapping[str, Any], client_id: str, tokens: Mapping[str, Any],
