@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import secrets
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from ._client import OppAuthError, OppTools
-from .display import fit, plain
+from .display import plain
 from .setup_file import Setup
 
 # Dependency order. Apply runs phases in this order; within a phase, file order.
@@ -66,8 +65,9 @@ class Action:
     record: Callable[[Ids, dict[str, Any]], None] | None = None
     # live -> new lines: an update's changed fields, or an owner approval's heading then its terms
     lines: list[str] = field(default_factory=list)
-    # For a create O++ may refuse because a setup made with its key was deleted: the same create with a fresh key.
-    rebuild_after_delete: Callable[[Ids], dict[str, Any]] | None = None
+    # For a create O++ may refuse because a setup made with its key was deleted: the same create with the key of
+    # generation n (1, 2, ...). Deterministic, so overlapping applies send the same key and O++ replays one setup.
+    rebuild_after_delete: Callable[[Ids, int], dict[str, Any]] | None = None
     waits_for_apply: bool = False  # an owner approval for a setup whose configuration apply hasn't sent yet
     # For an owner approval: True while the live state still equals what the owner was shown.
     recheck: Callable[[OppTools], bool] | None = None
@@ -419,17 +419,17 @@ def _diff_hosted(plan: Plan, live: LiveState) -> None:
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
                     "idempotency_key": idempotency_key(setup, f"hosted:{name}:create")},
-                rebuild_after_delete=lambda ids, name=name, declared=declared: {
+                rebuild_after_delete=lambda ids, generation, name=name, declared=declared: {
                     "action": "create", "name": name, "agent": declared["agent"],
                     "configuration": hosted_configuration(declared, ids),
-                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{secrets.token_hex(8)}")},
+                    "idempotency_key": idempotency_key(setup, f"hosted:{name}:create:{generation}")},
                 record=lambda ids, result, name=name: ids.__setitem__(f"hosted:{name}", result["setup"])))
             reconfigured = True
         else:
             plan.ids[f"hosted:{name}"] = current
             if current.get("agent") != declared["agent"]:
                 plan.actions.append(Action(HOSTED, f"hosted:{name}", "conflict",
-                                           f"hosted setup {name!r} is a {current.get('agent')} setup; the file says "
+                                           f"hosted setup {name!r} is a {plain(current.get('agent'))} setup; the file says "
                                            f"{declared['agent']}. Delete it or use a new name"))
                 continue
             changes = configuration_changes(desired_now, current.get("configuration") or {})
@@ -474,7 +474,8 @@ def _live_continuation(current: dict[str, Any] | None, subscription: dict[str, A
         state = (f"disabled (reason {shown(subscription.get('disabled_reason'))}), "
                  f"{shown(subscription['committed_credits'])} Credits committed")
     return [f"  live continuation now: {state}",
-            f"  hosted {current['agent']} setup {current['name']!r}, id {current['id']}, live revision {current['revision']}"]
+            f"  hosted {plain(current['agent'])} setup {current['name']!r}, id {plain(current['id'])}, "
+            f"live revision {plain(current['revision'])}"]
 
 
 def _price_lines(pricing: dict[str, Any]) -> list[str]:
@@ -520,7 +521,7 @@ def _plan_enable(plan: Plan, live: LiveState, name: str, current: dict[str, Any]
     def build(ids: Ids) -> dict[str, Any]:
         live_setup = ids[f"hosted:{name}"]
         return {"action": "enable", "setup_id": live_setup["id"], "expected_revision": live_setup["revision"], **terms,
-                "idempotency_key": idempotency_key(plan.setup, f"{key}:enable:{live_setup['revision']}:"
+                "idempotency_key": idempotency_key(plan.setup, f"{key}:enable:{live_setup['id']}:{live_setup['revision']}:"
                                                                f"{json.dumps(terms, sort_keys=True)}")}
 
     plan.actions.append(Action(
@@ -536,7 +537,7 @@ def _plan_disable(plan: Plan, name: str, current: dict[str, Any], subscription: 
     def build(ids: Ids) -> dict[str, Any]:
         live_setup = ids[f"hosted:{name}"]
         return {"action": "disable", "setup_id": live_setup["id"], "expected_revision": live_setup["revision"],
-                "idempotency_key": idempotency_key(plan.setup, f"{key}:disable:{live_setup['revision']}")}
+                "idempotency_key": idempotency_key(plan.setup, f"{key}:disable:{live_setup['id']}:{live_setup['revision']}")}
 
     plan.actions.append(Action(APPROVALS, key, "approve", f"owner approval: disable hosted continuation for {name!r}",
                                tool="agent_configure", build=build,
@@ -652,14 +653,14 @@ _MARKS = {"create": "+", "update": "~", "follow": "+", "ensure": "?", "approve":
 
 def context(setup: Setup, server: str) -> str:
     """What every command prints first: where it acts, and which --var names went into the file."""
-    # One line per name, cut to fit 80 columns, so a long path can't wrap into a second "O++ server:" row.
-    filled = [fit(f"From --var:  {name} -> {', '.join(map(plain, paths))}") for name, paths in setup.variables.items()]
+    # One line per (name, path), so every place a value lands is shown; the server is named again at the end.
+    filled = [f"From --var:  {name} -> {plain(path)}" for name, paths in setup.variables.items() for path in paths]
     return "\n".join([f"O++ server:  {plain(server)}", *(filled or ["From --var:  none"])])
 
 
-def render(plan: Plan) -> str:
+def render(plan: Plan, server: str | None = None) -> str:
     setup = plan.setup
-    lines = [f"opp plan: {setup.data.get('environment', 'setup')} (setup {setup.digest[:12]})"]
+    lines = [f"opp plan: {plain(setup.data.get('environment', 'setup'))} (setup {setup.digest[:12]})"]
     for action in plan.ordered():
         lines.append(f"  {_MARKS.get(action.op, '?')} {action.summary}")
         detail = action.lines[1:] if action.op == "approve" else action.lines  # an approval's first line is its heading
@@ -674,4 +675,6 @@ def render(plan: Plan) -> str:
     else:
         lines.append(f"{len(changes) - len(approvals)} change(s) to apply, {len(approvals)} for the owner to approve "
                      "with opp approve.")
+    if server is not None:  # named again where the owner reads the outcome, after any long body
+        lines[-1] += f" O++ server: {plain(server)}"
     return "\n".join(lines)

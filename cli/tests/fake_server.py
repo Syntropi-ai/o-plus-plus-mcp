@@ -139,10 +139,12 @@ class FakeServer:
             raise OppToolError("person_required", "Only the person who owns this account can do this", retryable=False)
         key = arguments.get("idempotency_key")
         if key and key in self.idempotency:
-            if (self.idempotency[key].get("setup") or {}).get("id") in self.deleted_setups:
+            cached = self.idempotency[key]
+            if name == "agent_configure" and arguments.get("action") == "create" and \
+                    (cached.get("setup") or {}).get("id") in self.deleted_setups:
                 raise OppToolError("agent_setup_deleted", "This saved agent was deleted. Use a new request key.",
                                    retryable=False)
-            return {**copy.deepcopy(self.idempotency[key]), "created": False}
+            return {**copy.deepcopy(cached), "created": False} if "created" in cached else copy.deepcopy(cached)
         result = getattr(self, name)(actor, arguments)
         if key:
             self.idempotency[key] = copy.deepcopy(result)

@@ -72,11 +72,12 @@ No server IDs appear in the file.
 it under their own sign-in, so:
 - `${VAR}` and `${VAR:-default}` are filled only from `--var NAME=VALUE`, never
   from the environment, so a file can't copy an environment secret into a Space
-  purpose or an agent's request. Every command prints each name it filled and
-  where it went (`From --var:  NAME -> spaces.notes.purpose`). Write `$${` for a
-  literal `${`.
-- The server comes only from `--server` or `OPP_SERVER`, and every command
-  prints it first. The file's optional `server` is a check: opp refuses to run
+  purpose or an agent's request. plan, apply and approve print one line for
+  each place a value went (`From --var:  NAME -> spaces.notes.purpose`), never
+  cut. Write `$${` for a literal `${`.
+- The server comes only from `--server` or `OPP_SERVER`. plan, apply and
+  approve print it first, plan and apply name it again on their last line, and
+  each approve prompt names it ("send exactly this to <server>"). The file's optional `server` is a check: opp refuses to run
   when it names a different server.
 - O++ trims leading and trailing whitespace from a request and a purpose, so
   opp does too (a YAML `|` block's last newline is not a change). A padded title,
@@ -84,13 +85,15 @@ it under their own sign-in, so:
 - Nothing a file or a server reply says can redraw your terminal. Everything
   opp prints shows control, format (bidi, zero-width) and line-separator
   characters as escapes such as `\x1b`. Values inside a line, such as a hosted
-  setup name in `From --var:`, also show newlines that way, and each
-  `From --var:` line is cut to 80 columns, so the server line is always the
-  real one. `environment` is a plain key (`qa`), and a hosted setup name can't
+  setup name in `From --var:` (shown up to 40 characters), also show newlines
+  that way, and so do characters that show as nothing, such as U+034F.
+  `environment` is a plain key (`qa`), and a hosted setup name can't
   hold a character that moves or reorders terminal text (controls, DEL, bidi
   controls, line separators); joiners, emoji and soft hyphens are fine, as on
   O++. What opp sends to O++ is never changed.
 - A hosted setup deleted in the website is created again by the next apply.
+  O++ keeps a deleted setup's key, so apply tries generation 1, 2, ... of the
+  same key; applies that overlap send the same keys and make one setup.
 - A Curator isn't in the schema: it needs a curation mode a file can't hold.
   A hosted setup that writes or posts in a Space other than the one it reads
   needs cross-Space disclosure consent, which a file can't hold either, so opp

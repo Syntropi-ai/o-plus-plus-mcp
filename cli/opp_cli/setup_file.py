@@ -49,11 +49,15 @@ class Setup:
         return self.data.get("hosted_agents", {})
 
 
+NAME_SHOWN = 40  # characters of a free-text key (a hosted setup name) shown in a path
+
+
 def _join(path: str, key: Any) -> str:
     """A file path for display: plain keys as .key, anything else (a hosted setup name) quoted as ['...']."""
     if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return f"{path}.{key}" if path else key
-    return f"{path}[{str(key)!r}]"
+    shown = str(key) if len(str(key)) <= NAME_SHOWN else str(key)[:NAME_SHOWN] + "…"
+    return f"{path}[{shown!r}]"
 
 
 def _join_surrogates(value: Any) -> Any:
@@ -179,9 +183,8 @@ def parse(text: str, variables: Mapping[str, str] | None = None) -> Setup:
         raise SetupError(f"not valid YAML: {error}") from error
     if not isinstance(raw, dict):
         raise SetupError("a setup file is a YAML or JSON object")
-    raw = _join_surrogates(raw)
     used: dict[str, list[str]] = {}
-    data = _substitute(raw, variables or {}, used)
+    data = _join_surrogates(_substitute(raw, variables or {}, used))
     _trim_free_text(data)
     errors = sorted(jsonschema.Draft202012Validator(schema()).iter_errors(data), key=lambda e: list(e.path))
     if errors:

@@ -169,7 +169,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     server = _server(args, setup)
     print(context(setup, server))
     plan = _plan(args, setup, LiveSessions(server))
-    print(render(plan))
+    print(render(plan, server))
     if plan.conflicts or plan.blocked:
         return EXIT_ERROR
     return PLAN_EXIT_CHANGES if plan.changes else EXIT_OK
@@ -184,7 +184,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     print(context(setup, server))
     sessions = LiveSessions(server)
     plan = _plan(args, setup, sessions)
-    print(render(plan))
+    print(render(plan, server))
     return apply(plan, sessions, str(args.file))
 
 

@@ -13,7 +13,6 @@ from unittest import mock
 
 from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_ERROR, EXIT_OK, apply
 from opp_cli.approve import approve
-from opp_cli.display import fit
 from opp_cli.plan import build_plan, idempotency_key, render
 from opp_cli.setup_file import SetupError, load, parse
 from opp_client import OppAuthError, OppToolError
@@ -792,8 +791,7 @@ class TerminalSafetyTests(unittest.TestCase):
     def assert_headers_exact(self, out: str, team_path: str) -> None:
         lines = out.splitlines()
         self.assertEqual(lines[0], f"O++ server:  {PRODUCTION}")
-        self.assertEqual(lines[1], fit(f"From --var:  TEAM -> {team_path}"))
-        self.assertLessEqual(len(lines[1]), 80, "a long path can't wrap into a second row")
+        self.assertEqual(lines[1], f"From --var:  TEAM -> {team_path}")
         self.assertEqual(sum(line.startswith(("O++ server:", "From --var:")) for line in lines), 2, out)
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\r", out)
@@ -828,7 +826,7 @@ class TerminalSafetyTests(unittest.TestCase):
         import opp_cli.setup_file as setup_file
         loose = setup_file.schema()
         del loose["properties"]["hosted_agents"]["propertyNames"]["pattern"]
-        team_path = "hosted_agents[" + repr(FORGED_NAME) + "].request"
+        team_path = "hosted_agents[" + repr(FORGED_NAME[:40] + "…") + "].request"  # only the name is capped
         with mock.patch.object(setup_file, "schema", lambda: loose):
             for command in ("plan", "apply"):
                 fake = FakeServer()
@@ -1036,6 +1034,75 @@ class AgentLoginTests(unittest.TestCase):
         self.assertIn("--var", out)
         self.assertIn("opp approve", out)
         self.assertIn("agent_reg_new", out)
+
+
+
+class PassD5e81Tests(unittest.TestCase):
+    """95bd's PASS at d5e81ccc on #13: must-fixes and NITs carried here."""
+
+    def test_overlapping_applies_after_a_delete_leave_one_setup(self):
+        server = FakeServer()
+        run_apply(server, setup=hosted())
+        server.delete_setup(server.setups[0]["id"])
+        # Both applies read before either creates, as two overlapping runs would.
+        first, second = (build_plan(hosted(), FakeSessions(server)) for _ in range(2))
+        self.assertNotEqual(apply(first, FakeSessions(server), "f", io.StringIO()), EXIT_ERROR)
+        self.assertNotEqual(apply(second, FakeSessions(server), "f", io.StringIO()), EXIT_ERROR)
+        self.assertEqual(len(server.setups), 1)
+        keys = [args["idempotency_key"] for _, tool, args in server.calls
+                if tool == "agent_configure" and args["action"] == "create"]
+        self.assertEqual(len(set(keys)), 2, "the original key, then generation 1, in both runs")
+        # A second delete walks on to generation 2, again the same for every run.
+        server.delete_setup(server.setups[0]["id"])
+        run_apply(server, setup=hosted())
+        run_apply(server, setup=hosted())
+        self.assertEqual(len(server.setups), 1)
+
+    def test_apply_approve_delete_apply_approve_converges(self):
+        server = FakeServer()
+        for _ in range(2):
+            run_apply(server, setup=hosted())
+            self.assertEqual(run_approve(server, setup=hosted())[0], EXIT_OK)
+            self.assertTrue(server.setups[0]["subscription"]["enabled"])
+            if not server.deleted_setups:
+                server.delete_setup(server.setups[0]["id"])
+        self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
+
+    def test_every_place_a_var_lands_is_listed_uncut(self):
+        text = ('version: 1\nspaces:\n  studies:\n    title: "Studies"\n    purpose: "Write to ${WHO}"\n'
+                '    members: [{email: "${WHO}"}]\n  lobby:\n    title: "A long lobby title for the whole team to meet in"\n'
+                '    purpose: "Ask ${WHO} anything"\n')
+        code, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, "--var", "WHO=m@example.com", "FILE"], text)
+        self.assertEqual(code, 2)
+        self.assertEqual([l for l in out.splitlines() if l.startswith("From --var:")],
+                         ["From --var:  WHO -> spaces.studies.purpose", "From --var:  WHO -> spaces.studies.members[0].email",
+                          "From --var:  WHO -> spaces.lobby.purpose"])
+        self.assertNotIn("…", out)
+        self.assertTrue(out.rstrip().endswith(f"O++ server: {SERVER}"), "the count line names the server again")
+
+    def test_the_approve_prompt_names_the_server(self):
+        prompts = []
+        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        run_approve(server, answer=lambda prompt: prompts.append(prompt) or "skip")
+        self.assertTrue(prompts)
+        self.assertTrue(all(f"to send exactly this to {SERVER}," in p for p in prompts))
+
+    def test_a_trailing_newline_doesnt_pass_a_pattern(self):
+        for text in ('version: 1\nenvironment: "qa\\n"\n', 'version: 1\nspaces: {"a\\n": {title: A}}\n',
+                     'version: 1\nagents: {k: {registration_id: "agent_reg_x\\n", grant: {per_task_max_credits: "1", '
+                     'monthly_commitment_max_credits: "1"}}}\n'):
+            with self.assertRaisesRegex(SetupError, "schema"):
+                parse(text, {})
+        self.assertEqual(parse('version: 1\nenvironment: qa\n', {}).data["environment"], "qa")
+
+    def test_a_lone_surrogate_from_var_is_one_line(self):
+        with self.assertRaisesRegex(SetupError, "lone surrogate"):
+            parse('version: 1\nspaces:\n  s: {title: S, purpose: "${P}"}\n', {"P": "bad \udcff byte"})
+
+    def test_invisible_characters_print_as_escapes(self):
+        from opp_cli.display import plain
+        for char in ("\u034f", "\ufe0f", "\u3164", "\u2800", "\u17b4"):
+            self.assertNotIn(char, plain(f"digest{char}"))
 
 
 if __name__ == "__main__":
