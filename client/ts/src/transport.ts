@@ -83,6 +83,8 @@ interface HttpAnswer {
 export class Transport {
   readonly auth: AuthProvider | null;
   serverInfo: Json | null = null;
+  /** The server's initialize instructions, e.g. for a proxy to forward. */
+  instructions: string | null = null;
   private readonly clientInfo: { name: string; version: string };
   private readonly timeoutMs: number;
   private readonly maxAttempts: number;
@@ -254,6 +256,7 @@ export class Transport {
     this.sessionId = answer.headers.get("mcp-session-id");
     this.protocolVersion = result.protocolVersion ?? PROTOCOL_VERSION;
     this.serverInfo = result.serverInfo ?? null;
+    this.instructions = typeof result.instructions === "string" ? result.instructions : null;
     const note = await this.post({ jsonrpc: "2.0", method: "notifications/initialized" }, token, this.sessionId);
     if (note.status >= 400 && note.status !== 404 && note.status !== 405) this.message(note, null);
   }

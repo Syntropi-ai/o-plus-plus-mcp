@@ -131,7 +131,7 @@ class Fake {
     if (msg.method === "initialize") {
       const sid = `session-${++this.initializeCount}`;
       this.sessions.add(sid);
-      return reply({ protocolVersion: "2025-06-18", serverInfo: { name: "fake" } }, { "Mcp-Session-Id": sid });
+      return reply({ protocolVersion: "2025-06-18", serverInfo: { name: "fake" }, instructions: "Use knowledge_search first." }, { "Mcp-Session-Id": sid });
     }
     if (!this.sessions.has(String(req.headers["mcp-session-id"]))) return this.send(res, 404, { error: { code: -32001, message: "Session not found" } });
     if (msg.method === "notifications/initialized") return this.send(res, 202);
@@ -179,6 +179,8 @@ describe("session, paging and raw requests", () => {
     fake.sessions.clear();
     assert.deepEqual(await t.callTool("echo", { x: 2 }), { echo: { x: 2 } });
     assert.equal(fake.initializeCount, 2);
+    assert.equal(t.instructions, "Use knowledge_search first.");
+    assert.deepEqual(t.serverInfo, { name: "fake" });
   });
 
   it("paginates until has_more is false even when next_cursor stays set", async () => {

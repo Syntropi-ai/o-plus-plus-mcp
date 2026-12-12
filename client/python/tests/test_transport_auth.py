@@ -60,6 +60,7 @@ class SessionAndPagingTests(Base):
         self.assertEqual(t.call_tool("echo", {"x": 2}), {"echo": {"x": 2}})
         self.assertEqual(self.state.initialize_count, 1)
         self.assertEqual(t.server_info, {"name": "fake-opp", "version": "1"})
+        self.assertEqual(t.instructions, "Use knowledge_search first.")
 
     def test_reinitializes_once_when_the_server_forgets_the_session(self) -> None:
         self.state.tools["echo"] = lambda args, i: FakeOpp.ok({"ok": True})

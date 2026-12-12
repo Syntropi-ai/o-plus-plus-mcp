@@ -86,6 +86,7 @@ class Transport:
         self._protocol_version = PROTOCOL_VERSION
         self._initialized = False
         self.server_info: Optional[Dict[str, Any]] = None
+        self.instructions: Optional[str] = None  # the server's initialize instructions, e.g. for a proxy to forward
 
     # ------------------------------------------------------------ public API
 
@@ -245,6 +246,7 @@ class Transport:
             self._session_id = resp.header("mcp-session-id")
             self._protocol_version = result.get("protocolVersion") or PROTOCOL_VERSION
             self.server_info = result.get("serverInfo")
+            self.instructions = result.get("instructions") if isinstance(result.get("instructions"), str) else None
             note = self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, token)
             if note.status >= 400 and note.status not in (404, 405):
                 self._message(note, None)  # raises the mapped error

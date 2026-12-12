@@ -175,7 +175,8 @@ class _Handler(BaseHTTPRequestHandler):
             sid = f"session-{s.initialize_count}"
             s.sessions.add(sid)
             return self._reply(msg["id"], {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                                           "serverInfo": {"name": "fake-opp", "version": "1"}}, {"Mcp-Session-Id": sid})
+                                           "serverInfo": {"name": "fake-opp", "version": "1"},
+                                           "instructions": "Use knowledge_search first."}, {"Mcp-Session-Id": sid})
         if s.session_required and self.headers.get("Mcp-Session-Id") not in s.sessions:
             return self._send(404, {"jsonrpc": "2.0", "error": {"code": -32001, "message": "Session not found"}})
         if method == "notifications/initialized":
