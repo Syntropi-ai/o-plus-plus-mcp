@@ -7,7 +7,7 @@ name = "opp-client"
 version = "0.1.0"
 description = "Python client for O++, generated from the server's tools/list."
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = { text = "Apache-2.0" }
 dependencies = []
 classifiers = [
     "Development Status :: 3 - Alpha",
