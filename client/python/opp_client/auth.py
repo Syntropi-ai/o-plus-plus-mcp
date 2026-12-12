@@ -599,7 +599,7 @@ class AgentCredentialAuth(AuthProvider):
     def revoke_registration(record: Any) -> None:
         """Revoke the registration a saved record holds, at the provider; no file is read, locked or changed.
         The one place the revocation request is built. Any 2xx is success. Raises OppAuthError ``not_revocable``
-        when nothing was sent (no revocation endpoint or token, or a malformed record), OppTransportError
+        when nothing was sent (no https revocation endpoint or no token, or a malformed record), OppTransportError
         (retryable) for a network error, 408, 429 or 5xx, and OppAuthError with the provider's code otherwise."""
         registration = record.get("registration") if isinstance(record, Mapping) else None
         identity = registration.get("identity") if isinstance(registration, Mapping) else None
@@ -611,6 +611,10 @@ class AgentCredentialAuth(AuthProvider):
         if not isinstance(endpoint, str) or not endpoint or not isinstance(token, str) or not token:
             raise OppAuthError("not_revocable", "The saved registration names no revocation endpoint or token; "
                                                 "nothing was sent.")
+        try:  # never send a token anywhere but an https endpoint (or a local development server)
+            require_https(endpoint, "The revocation endpoint")
+        except OppAuthError as exc:
+            raise OppAuthError("not_revocable", f"{exc.message}; nothing was sent.") from exc
         resp = _http.post_form(endpoint, {"token": token,
                                           "token_type_hint": "refresh_token" if refresh else "identity_assertion"})
         if 200 <= resp.status < 300:

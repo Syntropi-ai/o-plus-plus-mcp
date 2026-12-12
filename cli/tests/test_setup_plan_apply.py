@@ -1229,7 +1229,7 @@ class ReplaceTests(CredentialHarness):
                 code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_OK, out + err)
                 self.assertIn("The old registration agent_reg_1 could NOT be revoked (not_revocable: it names no "
-                              "revocation endpoint or token, so nothing was sent)" + self.MAY_STILL_WORK, out)
+                              "https revocation endpoint or no token, so nothing was sent)" + self.MAY_STILL_WORK, out)
                 self.assertEqual(self.provider.revoked(), [])
                 self.assertEqual(self.side_files(), [])
 
@@ -1534,7 +1534,7 @@ class ReplaceTests(CredentialHarness):
     def test_a_damaged_side_file_is_deleted_and_named_by_every_reader_and_the_next_run_recovers(self):
         """One reader for leftovers, stale pending files and the pending file --replace resumes: #17 discarded a
         damaged pending file and the next --replace worked; every reader now does the same."""
-        for damage in (b"", b"{not json", b"\xff\xfe not utf-8"):
+        for damage in (b"", b"{not json", b"\xff\xfe not utf-8", b'"x"', b"[1]", b'{"registration": "x"}'):
             for name, argv, codes in ((".agent-kit.retired.json", ["kit"], []),
                                       (".agent-kit.replacing.json", ["kit"], []),
                                       (".agent-kit.replacing-agent_reg_0.json", ["kit", "--replace"], ["RIGHT"]),
@@ -1555,6 +1555,69 @@ class ReplaceTests(CredentialHarness):
                     self.assertEqual(code, EXIT_OK, out + err)
                     if "--replace" in argv:
                         self.assertIn("NEW registration, agent_reg_2.", out)
+
+    def test_a_stale_pending_file_whose_revoke_raises_anything_is_still_discarded(self):
+        """Discarding is best effort: whatever the revoke raises (but Ctrl-C), the stale file goes."""
+        working = self.claimed_kit()
+        stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
+        stale.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+        real_post_form = self.provider.post_form
+
+        def post_form(url, form, **kwargs):
+            if form.get("token") == "refresh-0":
+                raise ValueError("unknown url type")
+            return real_post_form(url, form, **kwargs)
+
+        from opp_client import auth
+        with mock.patch.object(auth._http, "post_form", post_form):
+            code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertFalse(stale.exists())
+        self.assertIn("NEW registration, agent_reg_2.", out)
+
+    def test_a_record_whose_revocation_endpoint_isnt_https_is_not_revocable_and_nothing_is_sent(self):
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        for endpoint in ("nonsense", "http://auth.example.test/revoke"):
+            with self.subTest(endpoint=endpoint):
+                record = json.loads(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
+                retired.write_text(json.dumps({**record, "revocation_endpoint": endpoint}))
+                self.provider.calls.clear()
+                code, out, err = self.login(["kit"], self.TTY, [])
+                self.assertEqual(code, EXIT_OK, out + err)
+                self.assertIn("left a copy of registration agent_reg_0; the copy is deleted. That registration could "
+                              "NOT be revoked (not_revocable: it names no https revocation endpoint or no token, so "
+                              "nothing was sent)", out)
+                self.assertEqual((self.provider.calls, self.side_files()), ([], []))
+
+    def test_a_damaged_working_credential_is_refused_and_never_deleted(self):
+        for damage, at_the_prompt in ((b"", False), (b"{not json", False), (b"{not json", True)):
+            with self.subTest(damage=damage, at_the_prompt=at_the_prompt):
+                self.setUp()
+                self.claimed_kit()
+                if not at_the_prompt:
+                    self.credential().write_bytes(damage)
+
+                def prompt(_):
+                    if at_the_prompt:
+                        self.credential().write_bytes(damage)
+                    return "RIGHT"
+
+                code, out, err = self.run_replace_with(prompt)
+                self.assertEqual(code, EXIT_ERROR, out + err)
+                self.assertIn("opp: credentials_corrupt:", err)
+                self.assertEqual(self.credential().read_bytes(), damage, "the working credential is the person's to fix")
+
+    def test_a_side_file_opp_cannot_open_is_kept(self):
+        working = self.claimed_kit()
+        retired = self.credential().with_name(".agent-kit.retired.json")
+        retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0"))
+        os.chmod(retired, 0)
+        self.addCleanup(lambda: retired.exists() and os.chmod(retired, 0o600))
+        code, _, err = self.login(["kit"], self.TTY, [])
+        self.assertNotEqual(code, EXIT_OK)
+        self.assertNotIn("Traceback", err)
+        self.assertTrue(retired.exists(), "only damage deletes a side file")
 
     def test_a_side_file_in_an_unsafe_directory_is_refused_not_deleted(self):
         from opp_client import CredentialStore, OppAuthError as AuthError

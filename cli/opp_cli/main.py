@@ -132,7 +132,7 @@ def _revoke_outcome(named: str, error: str | None) -> str:
         return f"The sign-in service accepted the revoke of {named}."
     if error == "invalid_token":
         return f"The sign-in service says {named} is already revoked (invalid_token)."
-    why = "not_revocable: it names no revocation endpoint or token, so nothing was sent" if error == "not_revocable" \
+    why = "not_revocable: it names no https revocation endpoint or no token, so nothing was sent" if error == "not_revocable" \
         else plain(error)
     return (f"{named[0].upper()}{named[1:]} could NOT be revoked ({why}); it may still work, and keeps any grant "
             "until the account owner revokes it.")

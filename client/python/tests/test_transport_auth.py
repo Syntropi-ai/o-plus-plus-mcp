@@ -710,7 +710,8 @@ class ClientContractTests(Base):
         AgentCredentialAuth.revoke_registration(unclaimed)  # no refresh token: the assertion, named as such
         self.assertEqual(self.state.revoke_requests[-1], {"token": "an-assertion",
                                                           "token_type_hint": "identity_assertion"})
-        for record in ({**saved, "revocation_endpoint": None}, ["not", "a", "record"],
+        for record in ({**saved, "revocation_endpoint": None}, {**saved, "revocation_endpoint": "nonsense"},
+                       {**saved, "revocation_endpoint": "http://auth.example.test/revoke"}, ["not", "a", "record"],
                        {**saved, "registration": {**registration, "identity": "not a mapping"}},
                        {**saved, "registration": {**registration, "identity": {"refresh_token": "flat"}}}):
             with self.subTest(record=record), self.assertRaises(OppAuthError) as ctx:

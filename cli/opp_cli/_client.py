@@ -128,20 +128,25 @@ def _clear_leftover(auth: AgentCredentialAuth, side: AgentCredentialAuth) -> dic
 
 def _read_side(side: AgentCredentialAuth) -> Any:
     """The one reader of side files (leftovers, stale and resumed pending registrations): the record, or None when
-    there is none. A damaged file (empty, not JSON, not UTF-8) can be neither revoked from nor resumed, so it is
-    deleted, and side_file_damaged names it; running the command again starts clean (as #17 did for a pending
-    file)."""
+    there is none. A damaged file (empty, not JSON, not UTF-8, or JSON that isn't a record with a registration
+    object) can be neither revoked from nor resumed, so it is deleted, and side_file_damaged names it; each run
+    names and deletes one, and a run with none left starts clean (as #17 did for a pending file)."""
+    cause: Exception | None = None
     try:
-        return side.store.read()
+        record = side.store.read()
     except (OppError, ValueError) as error:
         if isinstance(error, OppError) and error.code != "credentials_corrupt":  # e.g. an unsafe directory: not damage
             raise
-        side.store.path.unlink(missing_ok=True)
-        detail = error.code if isinstance(error, OppError) else type(error).__name__
-        raise OppAuthError("side_file_damaged", f"{side.store.path} was damaged ({detail}), so opp deleted it. "
-                           "Nothing in it could be revoked or resumed: a registration it held keeps any grant until "
-                           f"the account owner revokes it. Run `opp agent login {side.agent_name}` (with --replace if "
-                           "you used it) again.") from error
+        cause, detail = error, error.code if isinstance(error, OppError) else type(error).__name__
+    else:
+        if record is None or (isinstance(record, Mapping) and isinstance(record.get("registration"), Mapping)):
+            return record
+        detail = "not a registration record"
+    side.store.path.unlink(missing_ok=True)
+    raise OppAuthError("side_file_damaged", f"{side.store.path} was damaged ({detail}), so opp deleted it. Nothing "
+                       "in it could be revoked or resumed: a registration it held keeps any grant until the account "
+                       f"owner revokes it. Run `opp agent login {side.agent_name}` (with --replace if you used it) "
+                       "again.") from cause
 
 
 def _registration_id(record: Any) -> Any:
@@ -189,7 +194,7 @@ def _discard(side: AgentCredentialAuth) -> None:
     record = _read_side(side)
     try:
         AgentCredentialAuth.revoke_registration(record)
-    except OppError:  # never claimed or never swapped in; deleting it is what matters
+    except Exception:  # noqa: BLE001 - never claimed or never swapped in; deleting it is what matters (not Ctrl-C)
         pass
     side.store.path.unlink(missing_ok=True)
 
