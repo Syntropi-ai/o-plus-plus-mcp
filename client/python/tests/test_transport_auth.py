@@ -763,7 +763,7 @@ class RevocationAnswerTests(unittest.TestCase):
         class Redirect(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                self.send_response(302)
+                self.send_response(int(self.path.rsplit("/", 1)[-1]))
                 self.send_header("Location", "http://[unparseable")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -775,10 +775,35 @@ class RevocationAnswerTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        record = {**self.RECORD, "revocation_endpoint": f"http://127.0.0.1:{server.server_port}/revoke"}
-        with self.assertRaises(OppError) as ctx:
-            AgentCredentialAuth.revoke_registration(record)
-        self.assertEqual(ctx.exception.code, "http_302", "the POST was sent: not not_revocable")
+        for code in (301, 302, 303, 307, 308):  # every status urllib's redirect handler would follow
+            with self.subTest(code=code):
+                record = {**self.RECORD, "revocation_endpoint": f"http://127.0.0.1:{server.server_port}/{code}"}
+                with self.assertRaises(OppError) as ctx:
+                    AgentCredentialAuth.revoke_registration(record)
+                self.assertEqual(ctx.exception.code, f"http_{code}", "the POST was sent: not not_revocable")
+
+    def test_a_wait_a_server_sends_is_kept_only_when_time_sleep_can_use_it(self) -> None:
+        """One rule (usable_wait, applied by OppError) for every reader: the sign-in answer, a Retry-After header
+        and a tool error's retry_after_seconds."""
+        import json
+        from opp_client import _http
+        from opp_client.auth import _auth_response
+        from opp_client.errors import MAX_WAIT_SECONDS, tool_error_from_payload
+        cases = [(7, 7.0), ("7", 7.0), (-1, None), (0, None), (True, None), (float("nan"), None), ("nan", None),
+                 ("inf", MAX_WAIT_SECONDS), (float("inf"), MAX_WAIT_SECONDS), (9.3e9, MAX_WAIT_SECONDS)]
+        for sent, kept in cases:
+            with self.subTest(sent=sent):
+                tool = tool_error_from_payload({"error": {"code": "rate_limited", "retryable": True,
+                                                          "retry_after_seconds": sent}})
+                header = {"retry-after": str(sent)} if not isinstance(sent, bool) else {"retry-after": "true"}
+                answers = [_http.HttpResponse(429, {}, json.dumps({"error": "rate_limited", "retry_after": sent})
+                                              .encode()), _http.HttpResponse(429, header, b"")]
+                waits = [tool.retry_after]
+                for resp in answers:
+                    with self.assertRaises(OppError) as ctx:
+                        _auth_response(resp, "Agent token exchange")
+                    waits.append(ctx.exception.retry_after)
+                self.assertEqual(waits, [kept] * 3)
 
 
 if __name__ == "__main__":
