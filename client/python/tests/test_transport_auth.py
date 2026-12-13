@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fake_server import FakeOpp, FakeServer, fake_jwt  # noqa: E402
 from opp_client import (AgentCredentialAuth, CredentialStore, DeviceCodeAuth, OppAuthError,  # noqa: E402
-                        OppToolError, OppTransportError, StaticTokenAuth, Transport)
+                        OppError, OppToolError, OppTransportError, StaticTokenAuth, Transport)
 
 
 def saved(store: CredentialStore) -> Dict[str, Any]:
@@ -724,6 +724,61 @@ class ClientContractTests(Base):
                 AgentCredentialAuth.revoke_registration(record)
             self.assertEqual(ctx.exception.code, "not_revocable")
         self.assertEqual(len(self.state.revoke_requests), 2, "nothing sent for a record that can't be revoked")
+
+
+
+class RevocationAnswerTests(unittest.TestCase):
+    """Reading any answer raises only OppError: what a broken provider sends is a coded error, never a traceback."""
+
+    RECORD = {"revocation_endpoint": "https://auth.example.test/revoke",
+              "registration": {"id": "agent_reg_1", "identity": {"refresh_token": {"value": "refresh-1"}}}}
+
+    def revoke_answered(self, status: int, body: bytes) -> OppError:
+        from opp_client import _http
+        from unittest import mock
+        with mock.patch("opp_client.auth._http.post_form", lambda url, form, **_: _http.HttpResponse(status, {}, body)):
+            with self.assertRaises(OppError) as ctx:
+                AgentCredentialAuth.revoke_registration(self.RECORD)
+        return ctx.exception
+
+    def test_an_unreadable_error_body_is_the_status_alone(self) -> None:
+        for name, body in (("a number over 4300 digits", b'{"error": ' + b"1" * 5000 + b"}"),
+                           ("JSON nested 100k deep", b"[" * 100_000 + b"]" * 100_000)):
+            with self.subTest(body=name):
+                error = self.revoke_answered(400, body)
+                self.assertEqual((error.code, error.retryable), ("http_400", False))
+
+    def test_a_retry_after_it_cant_read_is_ignored(self) -> None:
+        for retry_after in ({"seconds": 5}, [5], 10 ** 400, "soon"):
+            with self.subTest(retry_after=retry_after):
+                import json
+                error = self.revoke_answered(429, json.dumps({"error": "rate_limited", "retry_after": retry_after})
+                                             .encode())
+                self.assertEqual((error.code, error.retryable, error.retry_after), ("rate_limited", True, None))
+
+    def test_a_redirect_is_returned_as_its_status_and_its_location_is_never_read(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Redirect(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(302)
+                self.send_header("Location", "http://[unparseable")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - urllib's name
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        record = {**self.RECORD, "revocation_endpoint": f"http://127.0.0.1:{server.server_port}/revoke"}
+        with self.assertRaises(OppError) as ctx:
+            AgentCredentialAuth.revoke_registration(record)
+        self.assertEqual(ctx.exception.code, "http_302", "the POST was sent: not not_revocable")
 
 
 if __name__ == "__main__":

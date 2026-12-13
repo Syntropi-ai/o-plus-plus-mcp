@@ -21,8 +21,12 @@ USER_AGENT = "opp-client-python/0"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401 - urllib hook
+    """A 3xx comes back as its own status: never followed, so its Location is never read either."""
+
+    def _keep(self, req, fp, code, msg, headers):  # noqa: D401 - urllib hook
         return None
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _keep
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
@@ -40,7 +44,7 @@ class HttpResponse:
     def json(self) -> Any:
         try:
             return json.loads(self.body.decode("utf-8", errors="replace")) if self.body.strip() else None
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:  # any unreadable body: bad JSON, the digit limit, deep nesting
             raise OppTransportError("invalid_response", "The server returned invalid JSON.",
                                     status=self.status) from exc
 

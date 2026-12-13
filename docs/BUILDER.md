@@ -137,7 +137,7 @@ Python.
 **Starting over with a new registration.**
 - `opp agent login <name>` keeps a saved registration and prints it again, even
   if O++ no longer accepts it.
-- To start over (a lost, leaked or refused registration), the person runs
+- To replace a saved registration (a leaked or refused one), the person runs
   `opp agent login <name> --replace --server ...` in an interactive terminal as
   the agent's OS user. The working credential stays in place until the new
   registration is claimed. Then opp tries to revoke the old one and, unless
@@ -150,6 +150,10 @@ Python.
   abandoned claim keeps the working credential, and the same command resumes
   it. One `--replace` per agent runs at a time, even when no credential is
   saved.
+- If the saved sign-in was lost (its credential file is gone), the same
+  command registers a new agent, but opp has nothing left to revoke the
+  previous registration with. If you lost the saved sign-in, ask the account
+  owner to check and revoke the previous registration separately.
 - A new registration is a new `agent_reg_...`. The owner then passes the new
   `--var` value and approves its grant again with `opp approve`.
 - **Follows belong to the registration, not the name.** The new identity
