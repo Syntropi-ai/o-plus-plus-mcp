@@ -135,8 +135,10 @@ the Node program its own name and set it up as its own agent, or call O++ from
 Python.
 
 **Starting over with a new registration.**
-- `opp agent login <name>` keeps a saved registration and prints it again, even
-  if O++ no longer accepts it.
+- `opp agent login <name>` keeps an already-claimed saved registration and
+  prints it again, even if O++ no longer accepts it. A saved registration that
+  was never claimed (an interrupted first attempt) starts its claim again, so
+  that run still needs `--login-hint` and an interactive terminal.
 - To replace a saved registration (a leaked or refused one), the person runs
   `opp agent login <name> --replace --login-hint <email> --server ...` in an interactive terminal as
   the agent's OS user. The working credential stays in place until the new
