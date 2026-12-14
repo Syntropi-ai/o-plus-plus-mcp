@@ -66,23 +66,27 @@ _CLAIM_GONE_CODES = frozenset({"invalid_claim_token", "claim_expired", "not_clai
 _LEFTOVER_LABELS = ("retired", "replacing")
 
 
-def login_agent(server: str, name: str, *, replace: bool = False,
+def login_agent(server: str, name: str, *, login_hint: str | None, replace: bool = False,
                 read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
     """Register the agent if needed and have its person claim it; returns the client's status. With replace, a
     saved registration is swapped for a new one once that one is claimed and a revoke of the old one has an
     answer that isn't a transient failure (_replace).
-    read_code reads the code from the claim page. Call clear_leftovers first."""
+    login_hint is the claiming person's email; read_code reads the code from the claim page. Call clear_leftovers
+    first."""
     auth = AgentCredentialAuth(server, agent_name=name)
     if not replace:
-        return _login(auth, read_code)
+        return _login(auth, login_hint, read_code)
     with _replace_lock(auth):  # every --replace, a lost credential's too: one run per agent
-        return _replace(auth, read_code) if auth.has_credential() else _login(auth, read_code)
+        if auth.has_credential():
+            return _replace(auth, login_hint, read_code)
+        return _login(auth, login_hint, read_code)
 
 
-def _login(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+def _login(auth: AgentCredentialAuth, login_hint: str | None,
+           read_code: Callable[[str], str] | None) -> dict[str, Any]:
     existed = auth.has_credential()
     try:
-        return auth.login(read_code=read_code)
+        return auth.login(login_hint=login_hint, read_code=read_code)
     except OppError as error:
         if error.code not in _CLAIM_GONE_CODES:
             raise
@@ -199,7 +203,8 @@ def _discard(side: AgentCredentialAuth) -> None:
     side.store.path.unlink(missing_ok=True)
 
 
-def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+def _replace(auth: AgentCredentialAuth, login_hint: str | None,
+             read_code: Callable[[str], str] | None) -> dict[str, Any]:
     """Claim a new registration in a side file while the working credential stays in place. Then, under the
     credential's lock, revoke the old registration and move the new one over it in one rename. A revoke that may
     yet succeed (network, 408, 429, 5xx, Ctrl-C) swaps nothing and keeps the claimed side file, so --replace again
@@ -210,7 +215,7 @@ def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) 
             _discard(_side(auth, stale.stem.split(".", 2)[2]))
     _read_side(pending)  # a damaged one is deleted and named before it is resumed
     try:
-        pending.login(read_code=read_code)
+        pending.login(login_hint=login_hint, read_code=read_code)
     except OppError as error:
         if error.code not in _CLAIM_GONE_CODES:
             raise

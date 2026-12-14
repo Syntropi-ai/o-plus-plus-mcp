@@ -96,6 +96,13 @@ def discover(resource: str) -> Dict[str, Any]:
     return meta
 
 
+# Provider codes whose own message doesn't tell the person what to do: the message opp shows instead.
+_AUTH_MESSAGES = {
+    "auth_method_disabled": "The O++ server's sign-in provider has agent claims turned off for this environment; "
+                            "ask its admin.",
+}
+
+
 def _auth_response(resp: _http.HttpResponse, label: str) -> Dict[str, Any]:
     """Decode an OAuth or WorkOS agent-auth response, mapping its error body to an exception."""
     try:
@@ -106,7 +113,8 @@ def _auth_response(resp: _http.HttpResponse, label: str) -> Dict[str, Any]:
         return data
     body = data if isinstance(data, dict) else {}
     code = body.get("error") or body.get("code")
-    message = body.get("error_description") or body.get("message") or f"{label} returned HTTP {resp.status}."
+    message = (_AUTH_MESSAGES.get(str(code)) or body.get("error_description") or body.get("message")
+               or f"{label} returned HTTP {resp.status}.")
     if resp.status == 429 or resp.status >= 500 or code == "rate_limit_exceeded":
         retry_after = body.get("retry_after") or resp.header("retry-after")
         try:
@@ -480,6 +488,13 @@ class DeviceCodeAuth(AuthProvider):
             raise OppAuthError("not_signed_in", "The sign-in expired or was revoked; sign in again.")
 
 
+def _require_login_hint(login_hint: Optional[str]) -> str:
+    if not isinstance(login_hint, str) or not login_hint.strip():
+        raise OppAuthError("login_hint_required", "Claiming an agent needs login_hint: the email of the person whose "
+                                                  "O++ account claims it.")
+    return login_hint.strip()
+
+
 class AgentCredentialAuth(AuthProvider):
     """The agent's own identity via WorkOS Agent Registration.
 
@@ -544,7 +559,10 @@ class AgentCredentialAuth(AuthProvider):
 
         The person opens the printed URL, signs in, and types the code the page shows. A claimed
         identity is a linked agent: its own actor, with its owner's grants. Re-running is safe.
+        ``login_hint`` is that person's email; a claim needs it, so it is checked before anything is registered.
         """
+        if claim and not self.status()["claimed"]:
+            _require_login_hint(login_hint)
         self.register()
         if not claim or self.status()["claimed"]:
             return self.status()
@@ -560,15 +578,15 @@ class AgentCredentialAuth(AuthProvider):
                 print(f"{exc.message} Try again.", file=sys.stderr, flush=True)
         raise AssertionError("unreachable")
 
-    def start_claim(self, *, login_hint: Optional[str] = None) -> Dict[str, Any]:
-        """Start the claim ceremony; returns the non-secret URL the person opens."""
+    def start_claim(self, *, login_hint: Optional[str]) -> Dict[str, Any]:
+        """Start the claim ceremony for the person whose email is ``login_hint``; returns the non-secret URL they
+        open. The provider's service_auth claim requires the hint."""
+        login_hint = _require_login_hint(login_hint)
         saved = self._load()
         claim_token = (saved["registration"].get("claim") or {}).get("token")
         if not claim_token or not saved.get("claim_endpoint"):
             raise OppAuthError("not_claimable", "This identity cannot be claimed (already claimed?).")
-        body = {"type": "service_auth", "claim_token": claim_token}
-        if login_hint:
-            body["login_hint"] = login_hint
+        body = {"type": "service_auth", "claim_token": claim_token, "login_hint": login_hint}
         attempt = _auth_response(_http.post_json(saved["claim_endpoint"], body), "Claim start")
         return {"verification_uri": (attempt.get("attempt") or {}).get("verification_uri")}
 

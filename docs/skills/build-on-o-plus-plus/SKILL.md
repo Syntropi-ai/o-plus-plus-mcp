@@ -76,8 +76,9 @@ its `docs/BUILDER.md`.
 
 4. **Ask your person to sign you in.** They do this once per agent name, in an
    interactive terminal, as your OS user. You can't run it yourself: it waits
-   for a code typed at the terminal. Without a terminal it stops with one
-   `opp:` line and registers nothing.
+   for a code typed at the terminal. `--login-hint` is their email: the one
+   their O++ account signs in with. Without a terminal or that email it stops
+   with one `opp:` line and registers nothing.
    - Each command prints a link. The person opens it, signs in, and types the
      code the page shows into the terminal.
    - Each then prints the agent's `agent_reg_...`. Ask for it for every agent
@@ -85,8 +86,8 @@ its `docs/BUILDER.md`.
 
    ```sh
    # as: person
-   opp agent login kit --server https://qa.agent.syntropi.ai/mcp
-   opp agent login study-agent --server https://qa.agent.syntropi.ai/mcp
+   opp agent login kit --login-hint you@example.com --server https://qa.agent.syntropi.ai/mcp
+   opp agent login study-agent --login-hint you@example.com --server https://qa.agent.syntropi.ai/mcp
    ```
 
 5. **Hand the setup to the owner.** Send them:
@@ -187,6 +188,7 @@ its `docs/BUILDER.md`.
 | `outcome_unknown` | The write may have run. Read the state, then repeat only if it didn't happen. |
 | `credentials_not_saved` | Fix the disk or the config directory, then run the command again. If your credential was lost, handle it like `expired_assertion`, with `opp agent login <name> --replace`. |
 | `unsupported_platform` | Move to Linux or macOS. |
+| `auth_method_disabled` | The O++ server's sign-in provider has agent claims turned off for that environment. Tell your person to ask the server's admin; nothing you change fixes it. |
 
 Report the validate result, the commands you handed to your person and the
 owner, and the follows you set.

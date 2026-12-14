@@ -105,6 +105,11 @@ async function getJson(url: string): Promise<Json> {
   }
 }
 
+/** Provider codes whose own message doesn't tell the person what to do: the message shown instead. */
+const AUTH_MESSAGES: Record<string, string> = {
+  auth_method_disabled: "The O++ server's sign-in provider has agent claims turned off for this environment; ask its admin.",
+};
+
 /** Decode an OAuth or WorkOS agent-auth response, mapping its error body to an exception. */
 async function authResponse(response: Response, label: string): Promise<Json> {
   let data: unknown = null;
@@ -116,7 +121,7 @@ async function authResponse(response: Response, label: string): Promise<Json> {
   }
   const body = (data && typeof data === "object" ? data : {}) as Json;
   const code = body.error ?? body.code;
-  const message = body.error_description ?? body.message ?? `${label} returned HTTP ${response.status}.`;
+  const message = AUTH_MESSAGES[String(code)] ?? body.error_description ?? body.message ?? `${label} returned HTTP ${response.status}.`;
   if (response.status === 429 || response.status >= 500 || code === "rate_limit_exceeded") {
     const after = Number(body.retry_after ?? response.headers.get("retry-after"));
     throw new OppTransportError(String(code ?? "server_error"), `${label}: ${message}`, {
@@ -571,10 +576,19 @@ export interface AgentCredentialAuthOptions {
 
 export interface AgentLoginOptions {
   claim?: boolean;
+  /** The email of the person whose O++ account claims the agent; a claim needs it. */
   loginHint?: string;
   readCode?: (prompt: string) => Promise<string>;
   onPrompt?: (verificationUri: string) => void;
   maxCodeAttempts?: number;
+}
+
+function requireLoginHint(loginHint: string | undefined): string {
+  const hint = typeof loginHint === "string" ? loginHint.trim() : "";
+  if (!hint) {
+    throw new OppAuthError("login_hint_required", "Claiming an agent needs loginHint: the email of the person whose O++ account claims it.");
+  }
+  return hint;
 }
 
 const printClaimPrompt = (uri: string): void => {
@@ -611,12 +625,14 @@ export class AgentCredentialAuth implements AuthProvider {
 
   /**
    * Register this agent if needed and, unless `claim: false`, have a person claim it: they open the
-   * printed URL, sign in and type the code the page shows. Re-running is safe.
+   * printed URL, sign in and type the code the page shows. Re-running is safe. A claim needs
+   * `loginHint`, checked before anything is registered.
    */
   async login(options: AgentLoginOptions = {}): Promise<Json> {
+    if (options.claim !== false && !(await this.status()).claimed) requireLoginHint(options.loginHint);
     await this.register();
     if (options.claim === false || (await this.status()).claimed) return this.status();
-    const { verification_uri: uri } = await this.startClaim({ loginHint: options.loginHint });
+    const { verification_uri: uri } = await this.startClaim({ loginHint: options.loginHint ?? "" });
     (options.onPrompt ?? printClaimPrompt)(String(uri));
     const read = options.readCode ?? readLine;
     const attempts = options.maxCodeAttempts ?? 3;
@@ -660,13 +676,17 @@ export class AgentCredentialAuth implements AuthProvider {
     });
   }
 
-  /** Start the claim ceremony; returns the non-secret URL the person opens. */
-  async startClaim(options: { loginHint?: string } = {}): Promise<Json> {
+  /**
+   * Start the claim ceremony for the person whose email is `loginHint`; returns the non-secret URL
+   * they open. The provider's service_auth claim requires the hint.
+   */
+  async startClaim(options: { loginHint: string }): Promise<Json> {
+    const loginHint = requireLoginHint(options.loginHint);
     const saved = await this.load();
     const claimToken = saved.registration?.claim?.token;
     if (!claimToken || !saved.claim_endpoint) throw new OppAuthError("not_claimable", "This identity cannot be claimed (already claimed?).");
     const attempt = await authResponse(await postJson(saved.claim_endpoint, {
-      type: "service_auth", claim_token: claimToken, ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+      type: "service_auth", claim_token: claimToken, login_hint: loginHint,
     }), "Claim start");
     return { verification_uri: attempt.attempt?.verification_uri ?? null };
   }

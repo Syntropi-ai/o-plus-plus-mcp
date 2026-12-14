@@ -994,6 +994,9 @@ class AgentOwnFollowsTests(unittest.TestCase):
         self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit` as that agent\n")
 
 
+PERSON = "person@example.com"  # the email of the person who claims the agent
+
+
 class FakeProvider:
     """WorkOS agent registration as the real AgentCredentialAuth calls it: every request recorded."""
     BASE = "https://auth.example.test"
@@ -1075,12 +1078,12 @@ class CredentialHarness(unittest.TestCase):
         from opp_client import CredentialStore
         return CredentialStore.for_resource(SERVER, "agent-kit").path
 
-    def login(self, argv, stdin, codes=()):
+    def login(self, argv, stdin, codes=(), hint=PERSON):
         from opp_cli import main as cli
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("sys.stdin", stdin), mock.patch("builtins.input", side_effect=list(codes)), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", *argv])
+            code = cli.main(["--server", SERVER, "agent", "login", *argv, *(["--login-hint", hint] if hint else [])])
         return code, out.getvalue(), err.getvalue()
 
     def claimed_kit(self) -> bytes:
@@ -1119,6 +1122,55 @@ class AgentLoginTests(CredentialHarness):
         self.assertEqual(code, EXIT_OK)
         self.assertIn("agent_reg_1", out)
         self.assertEqual(self.provider.calls, [])
+
+    def claim_starts(self) -> list[dict]:
+        return [body for url, body in self.provider.calls if url.endswith("/claim")]
+
+    def test_the_login_hint_is_sent_in_the_claim_start(self):
+        code, _, _ = self.login(["kit"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(self.claim_starts(), [{"type": "service_auth", "claim_token": "claim-1", "login_hint": PERSON}])
+
+    def test_without_a_login_hint_nothing_is_registered_or_started(self):
+        tty = mock.Mock(isatty=lambda: True)
+        for hint in (None, " "):
+            with self.subTest(hint=hint):
+                code, out, err = self.login(["kit"], tty, ["RIGHT"], hint=hint)
+                self.assertEqual((code, out), (EXIT_ERROR, ""))
+                self.assertEqual(err.splitlines(), ["opp: agent login needs --login-hint EMAIL: the email of the person "
+                                                    "whose O++ account claims this agent (the one who signs in on the "
+                                                    "claim page)"])
+                self.assertEqual(self.provider.calls, [])
+                self.assertFalse(self.credential().exists())
+        before = self.claimed_kit()
+        code, _, err = self.login(["kit", "--replace"], tty, ["RIGHT"], hint=None)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("--login-hint EMAIL", err)
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.credential().read_bytes(), before)
+
+    def test_an_already_claimed_agent_needs_no_login_hint(self):
+        self.claimed_kit()
+        code, out, _ = self.login(["kit"], io.StringIO(""), hint=None)
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("agent_reg_1", out)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_replace_sends_the_login_hint_for_the_new_registration(self):
+        self.claimed_kit()
+        code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"],
+                                  hint="other@example.com")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertEqual(self.claim_starts(), [{"type": "service_auth", "claim_token": "claim-2",
+                                                "login_hint": "other@example.com"}])
+
+    def test_agent_claims_turned_off_at_the_provider_are_one_line_naming_who_fixes_it(self):
+        self.provider.claim_reply = (400, {"code": "auth_method_disabled", "message": "Auth method is disabled."})
+        code, out, err = self.login(["kit"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(err.splitlines(), ["opp: auth_method_disabled: Claim start: The O++ server's sign-in provider "
+                                            "has agent claims turned off for this environment; ask its admin."])
+        self.assertNotIn("Traceback", out + err)
 
     def test_end_of_input_at_the_code_prompt_is_one_line(self):
         code, _, err = self.login(["kit"], mock.Mock(isatty=lambda: True), [EOFError])
@@ -1277,7 +1329,7 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             out, err = io.StringIO(), io.StringIO()
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-                code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"])
+                code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace", "--login-hint", PERSON])
         (other_code, other_out, other_err), (sides, calls, working) = other
         self.assertEqual((other_code, other_out), (EXIT_ERROR, ""))
         self.assertEqual(other_err.splitlines(), ["opp: replace_in_progress: another `opp agent login kit --replace` "
@@ -1297,7 +1349,7 @@ class ReplaceTests(CredentialHarness):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", input_side_effect), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"])
+            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace", "--login-hint", PERSON])
         return code, out.getvalue(), err.getvalue()
 
     BUSY = ["opp: replace_in_progress: another `opp agent login kit --replace` is running; finish it or press "
@@ -1365,7 +1417,7 @@ class ReplaceTests(CredentialHarness):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", a_replace_finishes_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit"])
+            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--login-hint", PERSON])
         self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
         self.assertNotIn("--replace", err.getvalue(), "never suggest revoking the registration that now works")
         self.assertIn("is claimed by its person", out.getvalue())
@@ -1428,7 +1480,8 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
                     mock.patch("sys.stderr", io.StringIO()):
-                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"]), EXIT_OK)
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace",
+                                           "--login-hint", PERSON]), EXIT_OK)
         self.assertEqual(self.provider.revoked(), ["refresh-1r"])
 
     def test_leftovers_from_opp_16_and_17_are_revoked_once_and_named_on_any_login(self):
@@ -1702,7 +1755,7 @@ class ReplaceTests(CredentialHarness):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", another_login_claims_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit"])
+            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--login-hint", PERSON])
         self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
         self.assertIn("is claimed by its person", out.getvalue())
         self.assertEqual(self.registration(), "agent_reg_1")
@@ -1738,7 +1791,8 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
                     mock.patch("sys.stderr", io.StringIO()):
-                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace"]), EXIT_OK)
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace",
+                                           "--login-hint", PERSON]), EXIT_OK)
         during_revoke["thread"].join(5)
         self.assertEqual(len(during_claim), 15)
         self.assertTrue(during_revoke["waited"], "the exchange waited for the revoke")
