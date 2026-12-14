@@ -991,7 +991,8 @@ class AgentOwnFollowsTests(unittest.TestCase):
         code, _, err = run_main(FakeServer(), ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
                                 EXAMPLE.read_text(), sessions=OwnerSignedOut)
         self.assertEqual(code, EXIT_ERROR)
-        self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit` as that agent\n")
+        self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit --login-hint <email>` as "
+                              "that agent\n")
 
 
 PERSON = "person@example.com"  # the email of the person who claims the agent
@@ -1029,6 +1030,8 @@ class FakeProvider:
             return self.reply(200, {"id": f"agent_reg_{n}", "identity": {"assertion": f"assertion-{n}"},
                                     "claim": {"token": f"claim-{n}"}})
         if url.endswith("/claim"):
+            if not payload.get("login_hint"):  # WorkOS's service_auth claim start requires it
+                return self.reply(400, {"error": "invalid_request", "error_description": "login_hint is required."})
             return self.reply(*self.claim_reply)
         if url.endswith("/claim/complete"):
             if payload["user_code"] != "RIGHT":
@@ -1078,7 +1081,7 @@ class CredentialHarness(unittest.TestCase):
         from opp_client import CredentialStore
         return CredentialStore.for_resource(SERVER, "agent-kit").path
 
-    def login(self, argv, stdin, codes=(), hint=PERSON):
+    def login(self, argv, stdin, codes=(), hint: str | None = PERSON):
         from opp_cli import main as cli
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("sys.stdin", stdin), mock.patch("builtins.input", side_effect=list(codes)), \
@@ -1169,7 +1172,7 @@ class AgentLoginTests(CredentialHarness):
         code, out, err = self.login(["kit"], mock.Mock(isatty=lambda: True), ["RIGHT"])
         self.assertEqual(code, EXIT_ERROR)
         self.assertEqual(err.splitlines(), ["opp: auth_method_disabled: Claim start: The O++ server's sign-in provider "
-                                            "has agent claims turned off for this environment; ask its admin."])
+                                            "has this sign-in method turned off for this environment; ask its admin."])
         self.assertNotIn("Traceback", out + err)
 
     def test_end_of_input_at_the_code_prompt_is_one_line(self):
@@ -1236,17 +1239,43 @@ class ReplaceTests(CredentialHarness):
                 self.assertIn(f"The revoke of the old registration agent_reg_1 didn't finish ({code_said}), ", err)
                 self.assertIn("so it may already be revoked. Nothing was swapped; the new registration is claimed and "
                               "kept. Run `opp agent login kit --replace` again now to finish.", err)
+                self.assertNotIn("--login-hint", err, "finishing the revoke starts no claim")
                 self.assertNotIn("NEW registration", out)
                 self.assertEqual(self.credential().read_bytes(), before, "the working credential is untouched")
                 self.assertEqual(self.side_files(), [".agent-kit.replacing-agent_reg_1.json"])
                 self.provider.revoke_reply = (200, {})
                 self.provider.calls.clear()
-                code, out, _ = self.login(["kit", "--replace"], self.TTY, [])  # no code: the claim is resumed
+                # no code, no hint, no terminal: the new registration is claimed, so no claim starts
+                code, out, _ = self.login(["kit", "--replace"], io.StringIO(""), [], hint=None)
                 self.assertEqual(code, EXIT_OK, out)
                 self.assertEqual(self.provider.revoked(), ["refresh-1"])
                 self.assertEqual(self.registration(), "agent_reg_2")
                 self.assertIn("NEW registration, agent_reg_2. The sign-in service accepted the revoke of the old registration agent_reg_1.", out)
                 self.assertEqual(self.side_files(), [])
+
+    def test_an_already_claimed_pending_replace_finishes_without_a_hint_or_terminal(self):
+        """Finishing an unfinished revoke starts no claim, so it doesn't demand --login-hint (FIX FIRST on #23)."""
+        self.claimed_kit()
+        self.provider.revoke_reply = (503, {"error": "unavailable"})
+        self.assertEqual(self.login(["kit", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_ERROR)
+        self.provider.revoke_reply = (200, {})
+        self.provider.calls.clear()
+        code, out, err = self.login(["kit", "--replace"], io.StringIO(""), [], hint=None)
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual([url for url, _ in self.provider.calls], [f"{FakeProvider.BASE}/revoke"],
+                         "only the revoke: nothing registered, no claim started")
+        self.assertEqual(self.registration(), "agent_reg_2")
+        self.assertEqual(self.side_files(), [])
+
+    def test_a_replace_whose_new_registration_is_unclaimed_still_needs_the_hint(self):
+        before = self.claimed_kit()
+        self.assertNotEqual(self.login(["kit", "--replace"], self.TTY, [EOFError])[0], EXIT_OK)  # pending, unclaimed
+        self.provider.calls.clear()
+        code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"], hint=None)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("--login-hint EMAIL", err)
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.credential().read_bytes(), before)
 
     def test_any_other_answer_swaps_and_says_only_what_is_known(self):
         old = "the old registration agent_reg_1"
@@ -1804,7 +1833,8 @@ class ReplaceTests(CredentialHarness):
         self.provider.claim_reply = (400, {"error": "invalid_claim_token", "error_description": "The claim expired."})
         code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_ERROR)
-        self.assertIn("can't be claimed, so opp discarded it; run --replace again to start a new one", err)
+        self.assertIn("can't be claimed, so opp discarded it; start a new one with "
+                      "`opp agent login kit --replace --login-hint <email>`.", err)
         self.assertEqual(self.provider.revoked(), ["assertion-2"], "its registration is revoked, best effort")
         self.assertEqual(self.side_files(), [])
         self.provider.claim_reply = (200, {"attempt": {"verification_uri": f"{FakeProvider.BASE}/claim/page"}})
@@ -1856,7 +1886,7 @@ class ReplaceTests(CredentialHarness):
                 self.provider.claim_reply = reply
                 code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_ERROR)
-                self.assertEqual("so opp discarded it; run --replace again to start a new one" in err, discarded, err)
+                self.assertEqual("so opp discarded it; start a new one with `opp agent login kit --replace --login-hint <email>`" in err, discarded, err)
                 self.assertEqual(self.side_files(), [] if discarded else [".agent-kit.replacing-agent_reg_1.json"])
                 self.assertEqual(self.provider.revoked(), ["assertion-2"] if discarded else [])
                 self.assertEqual(self.registration(), "agent_reg_1")
@@ -1866,7 +1896,7 @@ class ReplaceTests(CredentialHarness):
                 self.provider.claim_reply = reply
                 code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_ERROR)
-                self.assertEqual("start over with `opp agent login kit --replace`" in err, discarded, err)
+                self.assertEqual("start over with `opp agent login kit --replace --login-hint <email>`" in err, discarded, err)
                 self.assertEqual(self.registration(), "agent_reg_1")
 
     def test_use_replace_is_suggested_only_for_a_saved_registration_that_cant_be_claimed(self):
@@ -1876,7 +1906,8 @@ class ReplaceTests(CredentialHarness):
         self.assertNotIn("--replace", err, "a first login has no saved registration to start over from")
         code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])  # now one is saved, and its claim has expired
         self.assertEqual(code, EXIT_ERROR)
-        self.assertIn("The saved registration can't be claimed; start over with `opp agent login kit --replace`.", err)
+        self.assertIn("The saved registration can't be claimed; start over with "
+                      "`opp agent login kit --replace --login-hint <email>`.", err)
         from opp_client import OppAuthError as AuthError
 
         def wrong_server(resource):

@@ -183,10 +183,10 @@ its `docs/BUILDER.md`.
 | Code | Do |
 | --- | --- |
 | `not_signed_in` from `opp plan` or `opp apply` | You ran an owner command. Hand it to the owner (step 5). Don't sign in as the owner. |
-| `not_registered` | Ask your person to run `opp agent login <name>` (step 4). |
-| `expired_assertion`, or HTTP 401 | Your registration no longer works. Ask your person to run `opp agent login <name> --replace` in an interactive terminal as your OS user; your working credential stays until the new one is claimed. The new `agent_reg_...` needs a new `--var` value and a new owner approval. Follows belong to the old registration: run `opp apply --as-agent <name>` again (step 6). |
+| `not_registered` | Ask your person to run `opp agent login <name> --login-hint <email>` with their own email (step 4). |
+| `expired_assertion`, or HTTP 401 | Your registration no longer works. Ask your person to run `opp agent login <name> --replace --login-hint <email>` in an interactive terminal as your OS user; your working credential stays until the new one is claimed. The new `agent_reg_...` needs a new `--var` value and a new owner approval. Follows belong to the old registration: run `opp apply --as-agent <name>` again (step 6). |
 | `outcome_unknown` | The write may have run. Read the state, then repeat only if it didn't happen. |
-| `credentials_not_saved` | Fix the disk or the config directory, then run the command again. If your credential was lost, handle it like `expired_assertion`, with `opp agent login <name> --replace`. |
+| `credentials_not_saved` | Fix the disk or the config directory, then run the command again. If your credential was lost, handle it like `expired_assertion`, with `opp agent login <name> --replace --login-hint <email>`. |
 | `unsupported_platform` | Move to Linux or macOS. |
 | `auth_method_disabled` | The O++ server's sign-in provider has agent claims turned off for that environment. Tell your person to ask the server's admin; nothing you change fixes it. |
 

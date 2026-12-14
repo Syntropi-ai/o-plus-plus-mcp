@@ -339,7 +339,7 @@ describe("auth", () => {
     const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
     await assert.rejects(auth.login({ loginHint: "person@example.com", readCode: async () => "RIGHT-CODE", onPrompt: () => {} }),
       (e: unknown) => e instanceof OppAuthError && e.code === "auth_method_disabled" && !e.retryable &&
-        e.message === "Claim start: The O++ server's sign-in provider has agent claims turned off for this environment; ask its admin.");
+        e.message === "Claim start: The O++ server's sign-in provider has this sign-in method turned off for this environment; ask its admin.");
   });
 });
 

@@ -107,7 +107,7 @@ async function getJson(url: string): Promise<Json> {
 
 /** Provider codes whose own message doesn't tell the person what to do: the message shown instead. */
 const AUTH_MESSAGES: Record<string, string> = {
-  auth_method_disabled: "The O++ server's sign-in provider has agent claims turned off for this environment; ask its admin.",
+  auth_method_disabled: "The O++ server's sign-in provider has this sign-in method turned off for this environment; ask its admin.",
 };
 
 /** Decode an OAuth or WorkOS agent-auth response, mapping its error body to an exception. */

@@ -146,7 +146,7 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
     server = _server(args)
     # Before anything is registered or a claim started: a claim needs the person's email, and a terminal to type
     # the code the claim page shows.
-    if args.replace or not _client.agent_status(server, args.name)["claimed"]:
+    if _client.claim_will_start(server, args.name, replace=args.replace):
         if not (args.login_hint or "").strip():
             raise SystemExit(NEEDS_LOGIN_HINT)
         if not _has_terminal():
@@ -187,7 +187,8 @@ def cmd_agent_mcp(args: argparse.Namespace) -> int:
 
     transport = _client.agent_transport(_server(args), args.name)
     if transport is None:
-        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name} "
+                         "--login-hint <email>`")
     # JSON-RPC bytes go to the real stdout, never through SafeText, which is for people reading a terminal.
     stdout = sys.stdout.stream if isinstance(sys.stdout, SafeText) else sys.stdout
     serve_stdio(args.name, transport, stdin=sys.stdin, stdout=stdout)
@@ -206,7 +207,8 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
     server = _server(args, setup)
     transport = _client.agent_transport(server, args.name)
     if transport is None:
-        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name} "
+                         "--login-hint <email>`")
     cursor = cursor_path(server, args.name, events)
     try:
         lock = lock_cursor(cursor)

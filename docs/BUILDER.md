@@ -144,7 +144,8 @@ Python.
   that revoke didn't finish, swaps the new one in. If it didn't finish (no
   connection, 408, 429 or 5xx, Ctrl-C), nothing is swapped, but the old
   registration may already be revoked: run `--replace` again at once, and it
-  retries with the same claimed registration. Any other answer swaps: if the
+  retries with the same claimed registration (that run starts no claim, so it
+  needs neither `--login-hint` nor a terminal). Any other answer swaps: if the
   old registration could NOT be revoked, opp says so with the code; it may
   still work and keeps any grant until the account owner revokes it. An
   abandoned claim keeps the working credential, and the same command resumes
@@ -339,10 +340,10 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 | Code | Who sees it | Meaning | What to do |
 | --- | --- | --- | --- |
 | `outcome_unknown` | Anyone | A write may have run, but the answer was lost, and the call wasn't safe to repeat (no `idempotency_key`, not read-only or idempotent). `retryable` is false. | Read the state first, then repeat only if it didn't happen. Send writes with `idempotency_key=new_idempotency_key()` so the client can retry them itself. |
-| `credentials_not_saved` | Anyone | A sign-in or renewed credential couldn't be written (for example a full disk). It names the file. The client library keeps the credential in memory and retries the save on its next calls. `opp` commands exit 1. | Free the space or fix the directory, then run the command again. If the renewed credential was lost: the owner runs `opp login` again; for an agent, its person runs `opp agent login <name> --replace` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)), then the owner approves the new registration and the agent runs `opp apply --as-agent <name>` again. |
+| `credentials_not_saved` | Anyone | A sign-in or renewed credential couldn't be written (for example a full disk). It names the file. The client library keeps the credential in memory and retries the save on its next calls. `opp` commands exit 1. | Free the space or fix the directory, then run the command again. If the renewed credential was lost: the owner runs `opp login` again; for an agent, its person runs `opp agent login <name> --replace --login-hint <email>` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)), then the owner approves the new registration and the agent runs `opp apply --as-agent <name>` again. |
 | `not_signed_in` | The owner, and an agent that runs plan or apply | No owner sign-in, or it expired or was revoked. | The owner runs `opp login` as the owner's own OS user. An agent hands plan and apply to the owner, and sets its own follows with `opp apply --as-agent <name>`. |
-| `not_registered` | An agent | No agent identity is saved for this name on this server. | The person runs `opp agent login <name>` in an interactive terminal as the agent's OS user. |
-| `expired_assertion` | An agent | The agent identity expired and couldn't be refreshed. | Its person runs `opp agent login <name> --replace` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)). That gives a new registration: a new `--var` value, a new owner approval, and `opp apply --as-agent <name>` again. |
+| `not_registered` | An agent | No agent identity is saved for this name on this server. | The person runs `opp agent login <name> --login-hint <email>` in an interactive terminal as the agent's OS user. |
+| `expired_assertion` | An agent | The agent identity expired and couldn't be refreshed. | Its person runs `opp agent login <name> --replace --login-hint <email>` in an interactive terminal (see [Sign-in](#sign-in-owner-versus-agent)). That gives a new registration: a new `--var` value, a new owner approval, and `opp apply --as-agent <name>` again. |
 | `unsupported_platform` | Anyone | Saved sign-ins aren't supported on this OS (Windows). Nothing was saved. | Use Linux or macOS. From Python code, `StaticTokenAuth` works anywhere. |
 
 Others you may meet:

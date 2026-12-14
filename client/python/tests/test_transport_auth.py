@@ -721,8 +721,8 @@ class ClientContractTests(Base):
             auth.login(login_hint="person@example.com", read_code=lambda prompt: "RIGHT-CODE",
                        on_prompt=lambda uri: None)
         self.assertEqual(ctx.exception.code, "auth_method_disabled")
-        self.assertEqual(ctx.exception.message, "Claim start: The O++ server's sign-in provider has agent claims "
-                                                "turned off for this environment; ask its admin.")
+        self.assertEqual(ctx.exception.message, "Claim start: The O++ server's sign-in provider has this sign-in "
+                                                "method turned off for this environment; ask its admin.")
         self.assertFalse(ctx.exception.retryable)
 
     def test_revoke_registration_revokes_a_record_and_leaves_its_file(self) -> None:
