@@ -19,7 +19,7 @@ from opp_client import (PROTOCOL_VERSION, AgentCredentialAuth, CredentialStore, 
 from . import __version__
 
 __all__ = ["PROTOCOL_VERSION", "InputValidationError", "OppAuthError", "OppError", "OppToolError", "OppTools", "ToolTransport", "Transport", "agent_transport",
-           "call_tool_raw", "check_arguments", "clear_leftovers", "list_tools", "agent_status", "login_agent", "login_owner", "owner_transport", "server_host"]
+           "call_tool_raw", "check_arguments", "claim_will_start", "clear_leftovers", "list_tools", "agent_status", "login_agent", "login_owner", "owner_transport", "server_host"]
 
 # Events go through the generated OppTools.space_set_event_subscription / space_pull_events (SYN-300), which
 # check arguments against the tool schema and mark both calls safe to retry.
@@ -60,29 +60,49 @@ def agent_status(server: str, name: str) -> dict[str, Any]:
     return AgentCredentialAuth(server, agent_name=name).status()
 
 
+def claim_will_start(server: str, name: str, *, replace: bool) -> bool:
+    """Whether `opp agent login` (with --replace or not) starts a claim, so needs the person's email and a terminal;
+    read from disk only. A --replace whose new registration is already claimed only revokes and swaps, so it
+    starts none. The client checks the hint itself too: a pending file another run changes meanwhile is safe."""
+    auth = AgentCredentialAuth(server, agent_name=name)
+    if replace and auth.has_credential():
+        try:
+            record = _pending(auth, _registration_id(auth.store.read())).store.read()
+        except (OppError, ValueError):  # damaged: --replace deletes it (_read_side) and a new claim starts
+            return True
+        if not isinstance(record, Mapping) or not isinstance(record.get("registration"), Mapping):
+            return True  # none (a claim starts), or not a record (_read_side deletes it, then one starts)
+        return not record.get("claimed")
+    return not auth.status()["claimed"]
+
+
 # A registration that already existed and can never be claimed now (an expired, refused or used claim token).
 _CLAIM_GONE_CODES = frozenset({"invalid_claim_token", "claim_expired", "not_claimable", "access_denied"})
 # Side files an older opp left beside the credential: #16 (2e6544fa) wrote both, #17 (fc695d76) the retired copy.
 _LEFTOVER_LABELS = ("retired", "replacing")
 
 
-def login_agent(server: str, name: str, *, replace: bool = False,
+def login_agent(server: str, name: str, *, login_hint: str | None, replace: bool = False,
                 read_code: Callable[[str], str] | None = None) -> dict[str, Any]:
     """Register the agent if needed and have its person claim it; returns the client's status. With replace, a
     saved registration is swapped for a new one once that one is claimed and a revoke of the old one has an
     answer that isn't a transient failure (_replace).
-    read_code reads the code from the claim page. Call clear_leftovers first."""
+    login_hint is the claiming person's email; read_code reads the code from the claim page. Call clear_leftovers
+    first."""
     auth = AgentCredentialAuth(server, agent_name=name)
     if not replace:
-        return _login(auth, read_code)
+        return _login(auth, login_hint, read_code)
     with _replace_lock(auth):  # every --replace, a lost credential's too: one run per agent
-        return _replace(auth, read_code) if auth.has_credential() else _login(auth, read_code)
+        if auth.has_credential():
+            return _replace(auth, login_hint, read_code)
+        return _login(auth, login_hint, read_code)
 
 
-def _login(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+def _login(auth: AgentCredentialAuth, login_hint: str | None,
+           read_code: Callable[[str], str] | None) -> dict[str, Any]:
     existed = auth.has_credential()
     try:
-        return auth.login(read_code=read_code)
+        return auth.login(login_hint=login_hint, read_code=read_code)
     except OppError as error:
         if error.code not in _CLAIM_GONE_CODES:
             raise
@@ -91,7 +111,7 @@ def _login(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) ->
         if not existed:
             raise
         raise OppAuthError(error.code, f"{error.message} The saved registration can't be claimed; start over with "
-                           f"`opp agent login {auth.agent_name} --replace`.") from error
+                           f"`opp agent login {auth.agent_name} --replace --login-hint <email>`.") from error
 
 
 def clear_leftovers(server: str, name: str) -> list[dict[str, Any]]:
@@ -145,8 +165,8 @@ def _read_side(side: AgentCredentialAuth) -> Any:
     side.store.path.unlink(missing_ok=True)
     raise OppAuthError("side_file_damaged", f"{side.store.path} was damaged ({detail}), so opp deleted it. Nothing "
                        "in it could be revoked or resumed: a registration it held keeps any grant until the account "
-                       f"owner revokes it. Run `opp agent login {side.agent_name}` (with --replace if you used it) "
-                       "again.") from cause
+                       f"owner revokes it. Run `opp agent login {side.agent_name} --login-hint <email>` (with --replace if you used "
+                       "it) again.") from cause
 
 
 def _registration_id(record: Any) -> Any:
@@ -199,7 +219,8 @@ def _discard(side: AgentCredentialAuth) -> None:
     side.store.path.unlink(missing_ok=True)
 
 
-def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) -> dict[str, Any]:
+def _replace(auth: AgentCredentialAuth, login_hint: str | None,
+             read_code: Callable[[str], str] | None) -> dict[str, Any]:
     """Claim a new registration in a side file while the working credential stays in place. Then, under the
     credential's lock, revoke the old registration and move the new one over it in one rename. A revoke that may
     yet succeed (network, 408, 429, 5xx, Ctrl-C) swaps nothing and keeps the claimed side file, so --replace again
@@ -210,13 +231,14 @@ def _replace(auth: AgentCredentialAuth, read_code: Callable[[str], str] | None) 
             _discard(_side(auth, stale.stem.split(".", 2)[2]))
     _read_side(pending)  # a damaged one is deleted and named before it is resumed
     try:
-        pending.login(read_code=read_code)
+        pending.login(login_hint=login_hint, read_code=read_code)
     except OppError as error:
         if error.code not in _CLAIM_GONE_CODES:
             raise
         _discard(pending)
         raise OppAuthError(error.code, f"{error.message} The new registration waiting to be claimed can't be "
-                           "claimed, so opp discarded it; run --replace again to start a new one.") from error
+                           "claimed, so opp discarded it; start a new one with "
+                           f"`opp agent login {auth.agent_name} --replace --login-hint <email>`.") from error
     revoke_error = None
     with auth.store.locked():
         old = auth.store.read()  # under the lock: the refresh token the running agent holds now

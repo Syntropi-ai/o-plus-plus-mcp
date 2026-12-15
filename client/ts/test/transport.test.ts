@@ -40,6 +40,7 @@ class Fake {
   onRefresh: ((form: Record<string, string>) => Promise<void>) | null = null;
   issuerOverride: string | null = null;
   toolsListLoop = false;
+  claimsDisabled = false; // the provider answers a claim start with auth_method_disabled
 
   get url() { return `${this.base}/mcp`; }
 
@@ -79,7 +80,11 @@ class Fake {
     }
     if (req.url === "/oauth2/token") return void this.token(res, raw);
     if (req.url === "/agent/identity/claim") {
-      this.identityRequests.push(JSON.parse(raw));
+      const body = JSON.parse(raw);
+      this.identityRequests.push(body);
+      // WorkOS's service_auth claim requires login_hint.
+      if (!body.login_hint) return this.send(res, 400, { code: "invalid_request", message: "Invalid agent identity claim request body." });
+      if (this.claimsDisabled) return this.send(res, 400, { code: "auth_method_disabled", message: "Auth method is disabled." });
       return this.send(res, 200, { attempt: { verification_uri: `${b}/claim/abc` } });
     }
     if (req.url === "/agent/identity/claim/complete") {
@@ -304,8 +309,11 @@ describe("auth", () => {
     assert.equal(await auth.hasCredential(), false);
     const codes = ["WRONG", "RIGHT-CODE"];
     const prompts: string[] = [];
-    const status = await auth.login({ readCode: async () => codes.shift()!, onPrompt: (u) => { prompts.push(u); } });
+    const status = await auth.login({
+      loginHint: "person@example.com", readCode: async () => codes.shift()!, onPrompt: (u) => { prompts.push(u); },
+    });
     assert.equal(status.claimed, true);
+    assert.equal(fake.identityRequests.find((r) => r.type === "service_auth")?.login_hint, "person@example.com");
     assert.equal(await auth.hasCredential(), true);
     assert.deepEqual(prompts, [`${fake.base}/claim/abc`]);
     assert.match(auth.store.file, /agent-kit\.node\.json$/u);
@@ -314,6 +322,24 @@ describe("auth", () => {
     fake.tools.set("t", () => ok({ ok: true }));
     assert.deepEqual(await transport(auth).callTool("t", {}), { ok: true });
     assert.ok(!JSON.stringify(await auth.store.read()).includes("agent-access"));
+  });
+
+  it("an agent claim without a login hint is refused before anything is registered", async () => {
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    for (const loginHint of [undefined, "", "  "]) {
+      await assert.rejects(auth.login({ loginHint, readCode: async () => "RIGHT-CODE", onPrompt: () => {} }),
+        (e: unknown) => e instanceof OppAuthError && e.code === "login_hint_required");
+    }
+    assert.deepEqual(fake.identityRequests, []);
+    assert.equal(await auth.hasCredential(), false);
+  });
+
+  it("agent claims turned off at the provider say who can fix it", async () => {
+    fake.claimsDisabled = true;
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    await assert.rejects(auth.login({ loginHint: "person@example.com", readCode: async () => "RIGHT-CODE", onPrompt: () => {} }),
+      (e: unknown) => e instanceof OppAuthError && e.code === "auth_method_disabled" && !e.retryable &&
+        e.message === "Claim start: The O++ server's sign-in provider has this sign-in method turned off for this environment; ask its admin.");
   });
 });
 

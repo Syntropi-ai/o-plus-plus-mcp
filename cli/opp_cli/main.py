@@ -91,6 +91,10 @@ NEEDS_TERMINAL = ("opp: agent login needs an interactive terminal: the agent's p
                   "and types the code the claim page shows")
 
 
+NEEDS_LOGIN_HINT = ("opp: agent login needs --login-hint EMAIL: the email of the person whose O++ account claims "
+                    "this agent (the one who signs in on the claim page)")
+
+
 def _has_terminal() -> bool:
     return sys.stdin is not None and sys.stdin.isatty()  # stdin is None when it was closed (0<&-)
 
@@ -140,9 +144,13 @@ def _revoke_outcome(named: str, error: str | None) -> str:
 
 def cmd_agent_login(args: argparse.Namespace) -> int:
     server = _server(args)
-    # Before anything is registered or a claim started: without a terminal nobody can type the claim code.
-    if (args.replace or not _client.agent_status(server, args.name)["claimed"]) and not _has_terminal():
-        raise SystemExit(NEEDS_TERMINAL)
+    # Before anything is registered or a claim started: a claim needs the person's email, and a terminal to type
+    # the code the claim page shows.
+    if _client.claim_will_start(server, args.name, replace=args.replace):
+        if not (args.login_hint or "").strip():
+            raise SystemExit(NEEDS_LOGIN_HINT)
+        if not _has_terminal():
+            raise SystemExit(NEEDS_TERMINAL)
     name = plain(args.name)
     for leftover in _client.clear_leftovers(server, args.name):
         copy = f"An earlier opp agent login {name} --replace left a copy of registration " \
@@ -153,7 +161,8 @@ def cmd_agent_login(args: argparse.Namespace) -> int:
         else:
             print(f"{copy}; the copy is deleted. {_revoke_outcome('that registration', leftover['error'])}", flush=True)
     try:
-        status = _client.login_agent(server, args.name, replace=args.replace, read_code=_read_claim_code)
+        status = _client.login_agent(server, args.name, login_hint=args.login_hint, replace=args.replace,
+                                     read_code=_read_claim_code)
     except EOFError:  # end of input at the code prompt of a real terminal
         raise SystemExit("opp: claim abandoned. The credential you were using is unchanged; the registration waiting "
                          "to be claimed is kept, and the same command resumes it (if its claim has expired, opp says "
@@ -178,7 +187,8 @@ def cmd_agent_mcp(args: argparse.Namespace) -> int:
 
     transport = _client.agent_transport(_server(args), args.name)
     if transport is None:
-        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name} "
+                         "--login-hint <email>`")
     # JSON-RPC bytes go to the real stdout, never through SafeText, which is for people reading a terminal.
     stdout = sys.stdout.stream if isinstance(sys.stdout, SafeText) else sys.stdout
     serve_stdio(args.name, transport, stdin=sys.stdin, stdout=stdout)
@@ -197,7 +207,8 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
     server = _server(args, setup)
     transport = _client.agent_transport(server, args.name)
     if transport is None:
-        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name}`")
+        raise SystemExit(f"opp: agent {args.name!r} is not signed in; run `opp agent login {args.name} "
+                         "--login-hint <email>`")
     cursor = cursor_path(server, args.name, events)
     try:
         lock = lock_cursor(cursor)
@@ -288,6 +299,8 @@ def parser() -> argparse.ArgumentParser:
     agent = commands.add_parser("agent", help="linked agents").add_subparsers(dest="agent_command", required=True)
     login = agent.add_parser("login", parents=[with_server], help="sign a linked agent in and store its credential")
     login.add_argument("name")
+    login.add_argument("--login-hint", metavar="EMAIL",
+                       help="email of the person whose O++ account claims the agent (needed whenever a claim starts)")
     login.add_argument("--replace", action="store_true",
                        help="register anew; the saved one stays until the new one is claimed, then is revoked "
                             "(needs a new owner approval)")

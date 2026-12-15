@@ -38,6 +38,7 @@ class FakeOpp:
         self.on_refresh: Optional[Callable[[Dict[str, str]], None]] = None  # runs before a refresh answers
         self.issuer_override: Optional[str] = None  # authorization server named by the resource metadata
         self.tools_list_loop = False  # tools/list keeps returning the same nextCursor
+        self.claims_disabled = False  # the provider answers a claim start with auth_method_disabled
         self.lock = threading.Lock()
 
     # tool helpers
@@ -136,8 +137,13 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/agent/identity/claim":
             body = json.loads(raw)
             s.identity_requests.append(body)
+            if not body.get("login_hint"):  # WorkOS's service_auth claim requires it
+                return self._send(400, {"code": "invalid_request",
+                                        "message": "Invalid agent identity claim request body."})
             if body.get("claim_token") != "claim-secret":
                 return self._send(400, {"code": "invalid_claim_token", "message": "bad claim token"})
+            if s.claims_disabled:
+                return self._send(400, {"code": "auth_method_disabled", "message": "Auth method is disabled."})
             return self._send(200, {"attempt": {"verification_uri": f"{self.base}/claim/abc"}})
         if self.path == "/agent/identity/claim/complete":
             body = json.loads(raw)

@@ -683,8 +683,11 @@ class ClientContractTests(Base):
         self.assertFalse(auth.has_credential())
         err = io.StringIO()
         with redirect_stderr(err):
-            status = auth.login(read_code=lambda prompt: next(codes), on_prompt=prompts.append)
+            status = auth.login(login_hint="person@example.com", read_code=lambda prompt: next(codes),
+                                on_prompt=prompts.append)
         self.assertEqual((status["registered"], status["claimed"]), (True, True))
+        claim_start = next(r for r in self.state.identity_requests if r.get("type") == "service_auth")
+        self.assertEqual(claim_start["login_hint"], "person@example.com")
         self.assertTrue(auth.has_credential())
         self.assertEqual(prompts, [f"{self.server.base}/claim/abc"])
         self.assertIn("agent-kit", auth.store.path.name)
@@ -695,11 +698,39 @@ class ClientContractTests(Base):
         self.state.tools["t"] = lambda args, i: FakeOpp.ok({"ok": True})
         self.assertEqual(self.transport(auth).call_tool("t", {}), {"ok": True})
 
+    def test_agent_claim_without_a_login_hint_is_refused_before_anything_is_registered(self) -> None:
+        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+                                   clock=self.clock.time)
+        for hint in (None, "", "  "):
+            with self.subTest(hint=hint), self.assertRaises(OppAuthError) as ctx:
+                auth.login(login_hint=hint, read_code=lambda prompt: "RIGHT-CODE", on_prompt=lambda uri: None)
+            self.assertEqual(ctx.exception.code, "login_hint_required")
+        self.assertEqual(self.state.identity_requests, [])
+        self.assertFalse(auth.has_credential())
+        auth.register()
+        with self.assertRaises(OppAuthError) as ctx:
+            auth.start_claim(login_hint=None)
+        self.assertEqual(ctx.exception.code, "login_hint_required")
+        self.assertEqual([r.get("type") for r in self.state.identity_requests], ["anonymous"], "no claim was started")
+
+    def test_agent_claims_turned_off_at_the_provider_say_who_can_fix_it(self) -> None:
+        self.state.claims_disabled = True
+        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+                                   clock=self.clock.time)
+        with self.assertRaises(OppAuthError) as ctx:
+            auth.login(login_hint="person@example.com", read_code=lambda prompt: "RIGHT-CODE",
+                       on_prompt=lambda uri: None)
+        self.assertEqual(ctx.exception.code, "auth_method_disabled")
+        self.assertEqual(ctx.exception.message, "Claim start: The O++ server's sign-in provider has this sign-in "
+                                                "method turned off for this environment; ask its admin.")
+        self.assertFalse(ctx.exception.retryable)
+
     def test_revoke_registration_revokes_a_record_and_leaves_its_file(self) -> None:
         auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
                                    clock=self.clock.time)
         with redirect_stderr(io.StringIO()):
-            auth.login(read_code=lambda prompt: "RIGHT-CODE", on_prompt=lambda uri: None)
+            auth.login(login_hint="person@example.com", read_code=lambda prompt: "RIGHT-CODE",
+                       on_prompt=lambda uri: None)
         saved = auth.store.read()
         assert saved is not None
         AgentCredentialAuth.revoke_registration(saved)

@@ -249,11 +249,13 @@ def build_agent_plan(setup: Setup, sessions: Sessions, name: str) -> Plan:
         raise SystemExit(f"opp: the setup file has no agents.{plain(name)}")
     tools = sessions.agent(name)
     if tools is None:
-        raise SystemExit(f"opp: agent {name!r} is not signed in here; run `opp agent login {plain(name)}` as that agent")
+        raise SystemExit(f"opp: agent {name!r} is not signed in here; run `opp agent login {plain(name)} "
+                         "--login-hint <email>` as that agent")
     spaces, channels = _read_spaces(setup, tools)
     registration, current = _read_agent(tools, spaces, agent)
     if current is None:
-        raise SystemExit(f"opp: agent {name!r}'s sign-in no longer works; run `opp agent login {plain(name)}` again")
+        raise SystemExit(f"opp: agent {name!r}'s sign-in no longer works; its person runs "
+                         f"`opp agent login {plain(name)} --replace --login-hint <email>` as that agent")
     live = LiveState(spaces, channels, {}, {}, {name: registration}, {name: current})
     plan = Plan(setup)
     _seed_ids(plan, live)

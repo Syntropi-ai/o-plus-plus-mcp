@@ -47,13 +47,15 @@ auth.login()
 tools = OppTools(Transport(QA, auth=auth))
 
 # An agent's own identity: registers, then a person claims it once with the code from the claim page.
+# login_hint is the email of the person whose O++ account claims it; a claim needs it.
 agent = AgentCredentialAuth(QA, agent_name="kit")
-agent.login()
+agent.login(login_hint="you@example.com")
 tools = OppTools(Transport(QA, auth=agent))
 ```
 
 TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)`,
-`new AgentCredentialAuth(url, { agentName })`, `login()`.
+`new AgentCredentialAuth(url, { agentName })`, `login({ loginHint })`. A sign-in provider with agent claims
+turned off answers `auth_method_disabled`; only the server's admin can change that.
 
 - **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. The directory must be yours with mode 0700, or the client refuses to read or write it (`credentials_dir_unsafe`) before any network call. Writes go through a private temp file that is never left behind. Agent access tokens are kept only in memory, in Node in `#private` fields that `console.log`, `util.inspect` and `JSON.stringify` don't show. Nothing is printed except the sign-in URL and code.
 - **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
