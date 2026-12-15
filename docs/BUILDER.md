@@ -350,9 +350,17 @@ Every `OppError` has `code`, `message` and `retryable`. The CLI prints
 
 Others you may meet:
 - `credentials_dir_unsafe`: the config directory isn't yours with mode 0700.
-- `auth_method_disabled`: the O++ server's sign-in provider has agent claims
-  turned off for that environment. Nothing on your side fixes it; ask the
+- `auth_method_disabled`: the O++ server's sign-in provider has the sign-in
+  method turned off for that environment. It can answer any sign-in, including
+  `opp login`, not only an agent claim. Nothing on your side fixes it; ask the
   server's admin.
+- `login_hint_required` (client library only): Python `login()` /
+  `start_claim()` or TypeScript `login()` / `startClaim()` was called for an
+  agent claim without a login hint. Pass `login_hint="<email>"` (Python) or
+  `{ loginHint: "<email>" }` (TypeScript): the email of the person whose O++
+  account claims the agent. It's checked before anything is registered or a
+  claim starts; an agent that is already claimed needs no hint. The CLI
+  checks `--login-hint` itself, so `opp` users don't see this code.
 - `replace_in_progress`: another `opp agent login <name> --replace` is running
   for that agent. Finish it, or press Ctrl-C there. The working credential and
   the other run's claim are left as they were.

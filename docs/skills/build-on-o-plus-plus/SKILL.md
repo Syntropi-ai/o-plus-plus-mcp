@@ -188,7 +188,7 @@ its `docs/BUILDER.md`.
 | `outcome_unknown` | The write may have run. Read the state, then repeat only if it didn't happen. |
 | `credentials_not_saved` | Fix the disk or the config directory, then run the command again. If your credential was lost, handle it like `expired_assertion`, with `opp agent login <name> --replace --login-hint <email>`. |
 | `unsupported_platform` | Move to Linux or macOS. |
-| `auth_method_disabled` | The O++ server's sign-in provider has agent claims turned off for that environment. Tell your person to ask the server's admin; nothing you change fixes it. |
+| `auth_method_disabled` | The O++ server's sign-in provider has the sign-in method turned off for that environment (any sign-in, not only an agent claim). Tell your person to ask the server's admin; nothing you change fixes it. |
 
 Report the validate result, the commands you handed to your person and the
 owner, and the follows you set.

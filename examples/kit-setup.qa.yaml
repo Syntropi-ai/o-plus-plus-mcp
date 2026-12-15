@@ -7,7 +7,7 @@
 #   opp approve $VARS examples/kit-setup.qa.yaml   # the account owner, in their own terminal
 #
 # No server IDs: Spaces and channels are matched by title, agents by the name
-# they signed in with (`opp agent login kit`). People's emails come from --var
+# they signed in with (`opp agent login kit --login-hint <email>`). People's emails come from --var
 # so none are committed; opp never reads ${...} from the environment.
 # `server` is only a check: opp refuses to run if OPP_SERVER names another.
 version: 1
@@ -45,7 +45,7 @@ agents:
       - spaces.private_mention.created
       - spaces.private_followed_threads.changed
     # Lets it launch O++ internal agents for QA work. Owner-approved, never applied by opp apply.
-    # The grant goes to exactly this registration; `opp agent login study-agent` prints it.
+    # The grant goes to exactly this registration; `opp agent login study-agent --login-hint <email>` prints it.
     registration_id: "${STUDY_AGENT_REGISTRATION_ID}"
     grant:
       per_task_max_credits: "100"
