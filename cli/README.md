@@ -52,7 +52,7 @@ From a checkout of [the repository](https://github.com/Syntropi-ai/o-plus-plus-m
 ## Set up an environment from a file
 
 ```sh
-opp validate examples/starter.yaml   # schema: cli/opp_cli/opp-setup.schema.json
+opp validate examples/starter.yaml   # exit 0: the file matches the schema
 opp plan     examples/starter.yaml   # read-only diff; exit 0 no changes, 2 changes, 1 conflicts or unresolved
 opp apply    examples/starter.yaml   # exit 3: grant or spending changes wait for the owner; 1 unresolved
 opp approve  examples/starter.yaml   # the account owner, in their own terminal; exit 3 if any was skipped
@@ -60,7 +60,8 @@ opp approve  examples/starter.yaml   # the account owner, in their own terminal;
 
 [`examples/starter.yaml`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/examples/starter.yaml) declares
 one Space with a channel and a member, and one agent that follows the channel.
-It needs `--var MEMBER_EMAIL=...` on each command.
+It needs `--var MEMBER_EMAIL=...` on each command. The schema is
+[`cli/opp_cli/opp-setup.schema.json`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/cli/opp_cli/opp-setup.schema.json).
 
 **What the file declares:**
 - Spaces, with `pii_free`, channels and members.

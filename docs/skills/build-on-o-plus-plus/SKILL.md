@@ -57,7 +57,8 @@ its `docs/BUILDER.md`.
 2. **Write the setup file.** Start from
    [`examples/starter.yaml`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/examples/starter.yaml):
    one Space with a channel and a member, and one agent that follows the
-   channel. Follow the schema in `cli/opp_cli/opp-setup.schema.json`.
+   channel. Follow the schema in
+   [`cli/opp_cli/opp-setup.schema.json`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/cli/opp_cli/opp-setup.schema.json).
    - Keep `version: 1` and `environment: production`; `server:` is optional,
      as a check.
    - Under `spaces`, give each Space an exact `title`, a `purpose`,

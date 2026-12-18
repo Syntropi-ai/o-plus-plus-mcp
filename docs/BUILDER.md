@@ -174,7 +174,8 @@ with. The agent sees the Space through its person's membership, so
 `MEMBER_EMAIL` is the email of the person who signs the agent in.
 
 **1. The agent writes and validates the file.** Validate exits 0 when the file
-matches the schema (`cli/opp_cli/opp-setup.schema.json`).
+matches the schema
+([`cli/opp_cli/opp-setup.schema.json`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/cli/opp_cli/opp-setup.schema.json)).
 
 ```sh
 # as: agent
@@ -240,6 +241,13 @@ as the owner's own OS user.
 - It sends a change only when the owner types `approve`. It exits 3 if any
   change was skipped.
 - To stop the spending, keep the entry and write `grant: null`.
+
+Once the file has this entry, every command that reads it needs the new value
+as well: `opp validate`, `opp plan`, `opp apply` (with or without
+`--as-agent`) and `opp agent run --setup` all take
+`--var AGENT_REGISTRATION_ID=agent_reg_...` next to `--var MEMBER_EMAIL=...`.
+Without it they send nothing and stop with
+`${AGENT_REGISTRATION_ID} has no value`.
 
 **4. When is the owner's side done?** Run `opp plan` again. With the agents
 signed in under their own OS user, the owner's side is done when the only
