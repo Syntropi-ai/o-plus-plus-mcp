@@ -1,25 +1,38 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "opp-client"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Python client for O++, generated from the server's tools/list."
+readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+authors = [{ name = "Syntropi", email = "hello@syntropi.ai" }]
+keywords = ["o++", "mcp", "agents", "client"]
 dependencies = []
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://github.com/Syntropi-ai/o-plus-plus-mcp"
+Source = "https://github.com/Syntropi-ai/o-plus-plus-mcp"
+Documentation = "https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/docs/BUILDER.md"
+Issues = "https://github.com/Syntropi-ai/o-plus-plus-mcp/issues"
 
 [tool.setuptools]
 packages = ["opp_client"]
+
+[tool.setuptools.dynamic]
+version = { attr = "opp_client.__version__" }
 
 [tool.setuptools.package-data]
 opp_client = ["py.typed"]
