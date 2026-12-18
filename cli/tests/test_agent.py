@@ -274,6 +274,54 @@ class EventRunnerTests(unittest.TestCase):
         self.assertEqual(len(set(self.server.pull_cursors)), 1, "every retry pulls the same cursor")
         self.assertEqual(self.ran[-1][1], MENTION)
 
+    def test_a_wait_time_sleep_cant_use_never_stops_the_runner(self):
+        """95bd's probe: -1, 1e999, Retry-After inf and nan, and a tool error's Infinity each ended run_forever with a
+        bare ValueError or OverflowError. Each now pulls again after a wait time.sleep accepts."""
+        import json
+        from opp_client import _http
+        from opp_client.auth import _auth_response
+        from opp_client.errors import tool_error_from_payload
+
+        def token_429(body: bytes, headers: dict) -> OppTransportError:
+            try:
+                _auth_response(_http.HttpResponse(429, headers, body), "Agent token exchange")
+            except OppTransportError as error:
+                return error
+            raise AssertionError("a 429 is an error")
+
+        self.runner().poll_once()
+        self.server.wake("kit", MENTION)
+        self.server.pull_errors = [
+            token_429(b'{"error": "rate_limited", "retry_after": -1}', {}),
+            token_429(b'{"error": "rate_limited", "retry_after": 1e999}', {}),
+            token_429(b"", {"retry-after": "inf"}),
+            token_429(b"", {"retry-after": "nan"}),
+            tool_error_from_payload(json.loads('{"error": {"code": "rate_limited", "retryable": true, '
+                                               '"retry_after_seconds": Infinity}}')),
+        ]
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            if not 0 < seconds <= 3600:  # time.sleep raises ValueError or OverflowError for these
+                raise ValueError(f"sleep length {seconds!r}")
+            sleeps.append(seconds)
+
+        runner = self.runner(sleep=sleep)
+        pulls, real_poll = [], runner.poll_once
+
+        def counted():
+            pulls.append(1)
+            if len(pulls) > 6:
+                raise KeyboardInterrupt
+            return real_poll()
+
+        runner.poll_once = counted
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run_forever()
+        self.assertEqual(sleeps, [1.0, 3600.0, 3600.0, 2.0, 3600.0], "no usable wait: the backoff; an infinite one: "
+                                                                       "the longest wait a server can set")
+        self.assertEqual(self.ran[-1][1], MENTION)
+
     def test_an_internal_error_during_the_pull_is_retried_with_backoff_and_other_refusals_stop(self):
         self.runner().poll_once()
         self.server.wake("kit", MENTION)
