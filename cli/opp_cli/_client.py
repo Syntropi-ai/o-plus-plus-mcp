@@ -1,4 +1,4 @@
-"""The one place the CLI touches the O++ Python client (opp_client, SYN-301/302).
+"""The one place the CLI touches the O++ Python client (opp_client).
 
 Plan, apply and approve make every call through the generated `OppTools`, so
 arguments are checked against each tool's input schema before anything is
@@ -21,7 +21,7 @@ from . import __version__
 __all__ = ["PROTOCOL_VERSION", "InputValidationError", "OppAuthError", "OppError", "OppToolError", "OppTools", "ToolTransport", "Transport", "agent_transport",
            "call_tool_raw", "check_arguments", "claim_will_start", "clear_leftovers", "list_tools", "agent_status", "login_agent", "login_owner", "owner_transport", "server_host"]
 
-# Events go through the generated OppTools.space_set_event_subscription / space_pull_events (SYN-300), which
+# Events go through the generated OppTools.space_set_event_subscription / space_pull_events (pull delivery), which
 # check arguments against the tool schema and mark both calls safe to retry.
 # 25 s is the server's maximum wait_ms for a pull, so the CLI never asks for more.
 EVENTS_PULL_WAIT_MS = 25_000

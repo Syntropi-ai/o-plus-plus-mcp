@@ -1,0 +1,35 @@
+# A starter O++ setup: one private Space with one channel and one member, and
+# one linked agent that follows the channel and wakes on Events.
+#
+#   opp validate examples/starter.yaml --var MEMBER_EMAIL=you@example.com
+#   opp plan     examples/starter.yaml --server https://agent.syntropi.ai/mcp --var MEMBER_EMAIL=you@example.com
+#   opp apply    examples/starter.yaml --server https://agent.syntropi.ai/mcp --var MEMBER_EMAIL=you@example.com
+#
+# No server IDs: the Space and channel are matched by exact title, and the agent
+# by the name it signed in with (`opp agent login example-app --login-hint <email>`).
+# The agent sees the Space through its person, so MEMBER_EMAIL is the email of
+# the person who signs the agent in, unless that person is the account owner.
+# Emails come only from --var, never from the environment, so none are committed.
+# `server` is only a check: opp refuses to run if --server or OPP_SERVER names another.
+version: 1
+environment: production
+server: https://agent.syntropi.ai/mcp
+
+spaces:
+  app:
+    title: Example App
+    purpose: Where Example App's agent and its people coordinate work.
+    channels:
+      work:
+        title: work
+        purpose: One thread per task, with its request, status and result.
+    members:
+      - email: "${MEMBER_EMAIL}"
+
+agents:
+  example-app:
+    follows:
+      - { space: app, channel: work }
+    events:
+      - spaces.private_mention.created
+      - spaces.private_followed_threads.changed

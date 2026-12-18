@@ -8,7 +8,7 @@ Each ```sh block that runs opp starts with `# as: agent`, `# as: person` or
 - **owner:** the owner's sign-in only; no agent is signed in under the owner's
   config directory.
 
-Python blocks that set follows run as agent `kit`, with the generated client.
+Python blocks that set follows run as agent `example-app`, with the generated client.
 What stands in for live O++ and for people:
 - the fake server answers every tool call;
 - the owner types `approve`;
@@ -38,6 +38,9 @@ from opp_client import AgentCredentialAuth, OppAuthError, OppTools
 from opp_cli import agent as agent_module
 from opp_cli import approve as approve_module
 from opp_cli import main as cli
+from opp_cli.apply import EXIT_APPROVALS_PENDING, EXIT_OK, apply
+from opp_cli.plan import build_plan
+from opp_cli.setup_file import parse
 
 from .fake_server import FakeServer, FakeSessions, FakeTransport
 
@@ -45,7 +48,6 @@ REPO = Path(__file__).resolve().parents[2]
 BUILDER = REPO / "docs" / "BUILDER.md"
 SKILL = REPO / "docs" / "skills" / "build-on-o-plus-plus" / "SKILL.md"
 DOCS = [BUILDER, SKILL]
-SERVER = "https://qa.agent.syntropi.ai/mcp"
 TOOLS = json.loads((REPO / "client" / "spec" / "tools-list.json").read_text())["tools"]
 ROLES = ("agent", "person", "owner")
 FAILING_COMMAND_STATUS = 7
@@ -74,6 +76,11 @@ def documented_steps(path: Path) -> list[tuple[str, str, Any]]:
         if block is not None:
             block.append(stripped if language in ("sh", "bash") else line)
     return steps
+
+
+def fenced_blocks(path: Path, language: str) -> list[str]:
+    """The text of each ```<language> block, as written."""
+    return re.findall(rf"^```{language}\n(.*?)^```", path.read_text(encoding="utf-8"), flags=re.M | re.S)
 
 
 def subparser_for(parser: argparse.ArgumentParser, words: list[str]) -> argparse.ArgumentParser:
@@ -137,7 +144,7 @@ class DocumentedCommandsRun(unittest.TestCase):
         def complete_claim(auth: AgentCredentialAuth, code: str) -> dict[str, Any]:
             claimed.add(auth.agent_name)
             fake.signed_in.add(auth.agent_name)
-            return {"claimed": True, "registration_id": "agent_reg_studyagent"}
+            return {"claimed": True, "registration_id": "agent_reg_exampleapp"}
 
         def agent_transport(server: str, name: str) -> ProxyTransport | None:
             return ProxyTransport(fake, name) if role != "owner" and name in fake.signed_in else None
@@ -168,7 +175,7 @@ class DocumentedCommandsRun(unittest.TestCase):
                 mock.patch.object(cli._client, "login_owner", login_owner), \
                 mock.patch.object(AgentCredentialAuth, "register", lambda auth, replace=False: None), \
                 mock.patch.object(AgentCredentialAuth, "status", lambda auth: {
-                    "claimed": auth.agent_name in claimed, "registration_id": "agent_reg_studyagent"}), \
+                    "claimed": auth.agent_name in claimed, "registration_id": "agent_reg_exampleapp"}), \
                 mock.patch.object(AgentCredentialAuth, "start_claim",
                                   lambda auth, login_hint=None: {"verification_uri": "https://claim.example/x"}), \
                 mock.patch.object(AgentCredentialAuth, "complete_claim", complete_claim), \
@@ -183,10 +190,10 @@ class DocumentedCommandsRun(unittest.TestCase):
             os.environ.pop("OPP_SERVER", None)  # the docs pass --server on every command
             for role, kind, payload in documented_steps(path):
                 if kind == "python":
-                    signed_in_as_kit = 'tools = OppTools(Transport(QA, auth=AgentCredentialAuth(QA, agent_name="kit")))'
-                    code = textwrap.dedent(payload).replace(signed_in_as_kit, "")
-                    self.assertNotIn("Transport(", code, "the follows block may only sign in as kit, as replaced here")
-                    exec(code, {"tools": OppTools(FakeTransport(fake, "kit"))})  # noqa: S102 - the doc's own code
+                    signed_in = 'tools = OppTools(Transport(SERVER, auth=AgentCredentialAuth(SERVER, agent_name="example-app")))'
+                    code = textwrap.dedent(payload).replace(signed_in, "")
+                    self.assertNotIn("Transport(", code, "the follows block may only sign in as example-app, as replaced here")
+                    exec(code, {"tools": OppTools(FakeTransport(fake, "example-app"))})  # noqa: S102 - the doc's own code
                     results.append((role, ["<python follows>"], 0, ""))
                     continue
                 out, err = io.StringIO(), io.StringIO()
@@ -213,25 +220,23 @@ class DocumentedCommandsRun(unittest.TestCase):
     def assert_owner_side_left_only_follows(self, output: str) -> None:
         """Nothing unresolved or in conflict; each agent's follows are left to it, with the command it runs."""
         self.assertEqual([line for line in output.splitlines() if line.strip().startswith(("- ", "x "))], [])
-        for name in ("kit", "study-agent"):
+        for name in ("example-app",):
             self.assertIn(f"follows left for the agent: {name!r} isn't signed in here, so it runs "
                           f"`opp apply --as-agent {name} <setup file>`", output)
 
     def assert_agents_set_their_own_follows(self) -> None:
-        self.assertEqual(len(self.fake.follows["kit"]), 1, "kit set its own follow")
-        self.assertEqual(len(self.fake.follows["study-agent"]), 1, "study-agent set its own follow")
+        self.assertEqual(len(self.fake.follows["example-app"]), 1, "example-app set its own follow")
 
     def test_builder_guide_commands_run_in_order_as_their_role(self) -> None:
         results = self.run_documented(BUILDER)
         self.assert_ran(results, [
             ("agent", "--version", 0),
-            ("person", "agent login", 0), ("person", "agent login", 0),
+            ("person", "agent login", 0),
             ("owner", "login", 0),
             ("agent", "validate", 0),
-            ("owner", "plan", 2),  # changes; each agent's follows are left to it, which isn't a failure
-            ("owner", "apply", 3),  # the grant waits for approve
-            ("owner", "approve", 0),
-            ("agent", "apply", 0), ("agent", "apply", 0),  # --as-agent kit, then study-agent
+            ("owner", "plan", 2),  # changes; the agent's follows are left to it, which isn't a failure
+            ("owner", "apply", 0),  # the starter has no grant, so nothing waits for approve
+            ("agent", "apply", 0),  # --as-agent example-app
             ("agent", "<python follows>", 0),  # the from-code route: the follow is already set
             ("agent", "agent run", 0),
             ("agent", "agent run", FAILING_COMMAND_STATUS),  # --once --stop-on-error: the command's status
@@ -240,7 +245,7 @@ class DocumentedCommandsRun(unittest.TestCase):
         ])
         apply_output = next(output for role, argv, _, output in results if argv[0] == "apply")
         self.assert_owner_side_left_only_follows(apply_output)
-        self.assertIn("NOT sent", apply_output, "apply leaves the grant to the owner")
+        self.assertNotIn("NOT sent", apply_output, "nothing waits for the owner")
         self.assert_agents_set_their_own_follows()
         self.assertIn("./handle-wake.sh", self.handled)
         self.assertEqual([reply["id"] for reply in self.mcp_replies], [1, 2])
@@ -251,20 +256,19 @@ class DocumentedCommandsRun(unittest.TestCase):
         self.assert_ran(results, [
             ("agent", "--version", 0),
             ("agent", "validate", 0),
-            ("person", "agent login", 0), ("person", "agent login", 0),
+            ("person", "agent login", 0),
             ("owner", "login", 0),
             ("owner", "plan", 2),
-            ("owner", "apply", 3),
-            ("owner", "approve", 0),
+            ("owner", "apply", 0),
             ("owner", "plan", 0),
-            ("agent", "apply", 0), ("agent", "apply", 0),
+            ("agent", "apply", 0),
             ("agent", "<python follows>", 0),
             ("agent", "agent run", 0),
             ("agent", "agent mcp", 0),
         ])
         final_plan = [output for role, argv, _, output in results if argv[0] == "plan"][-1]
         self.assert_owner_side_left_only_follows(final_plan)
-        self.assertNotIn("! ", final_plan, "the owner approved the grant")
+        self.assertNotIn("! ", final_plan, "nothing waits for the owner")
         self.assert_agents_set_their_own_follows()
 
     def test_the_documented_commands_never_touch_the_callers_config_directory(self) -> None:
@@ -272,7 +276,7 @@ class DocumentedCommandsRun(unittest.TestCase):
         it, nor send anything with it (a real provider would get the request)."""
         from opp_client import CredentialStore
         with tempfile.TemporaryDirectory() as real:
-            canary = Path(real) / "credentials" / "qa.agent.syntropi.ai" / "agent-kit.json"
+            canary = Path(real) / "credentials" / "agent.syntropi.ai" / "agent-example-app.json"
             canary.parent.mkdir(parents=True, mode=0o700)
             os.chmod(canary.parent.parent, 0o700)
             canary.write_text(json.dumps({
@@ -298,6 +302,27 @@ class DocumentedCommandsRun(unittest.TestCase):
             self.assertEqual([path for path in read if str(path).startswith(real)], [])
             self.assertEqual(sent, [])
             self.assertEqual(sorted((p.name, p.read_bytes()) for p in canary.parent.iterdir()), before)
+
+    def test_the_documented_grant_fragment_gives_the_starter_agent_a_grant_only_the_owner_sends(self) -> None:
+        """The guide's grant YAML, added to examples/starter.yaml: apply leaves it waiting, opp approve sends it."""
+        import yaml
+        fragment = yaml.safe_load(next(block for block in fenced_blocks(BUILDER, "yaml") if "grant:" in block))
+        starter = yaml.safe_load((REPO / "examples" / "starter.yaml").read_text(encoding="utf-8"))
+        for name, entry in fragment["agents"].items():
+            starter["agents"][name].update(entry)
+        setup = parse(yaml.safe_dump(starter, sort_keys=False),
+                      {"MEMBER_EMAIL": "you@example.com", "AGENT_REGISTRATION_ID": "agent_reg_exampleapp"})
+        fake = FakeServer()
+        out = io.StringIO()
+        self.assertEqual(apply(build_plan(setup, FakeSessions(fake)), FakeSessions(fake), "starter.yaml", out),
+                         EXIT_APPROVALS_PENDING, out.getvalue())
+        self.assertIn("NOT sent", out.getvalue())
+        self.assertEqual(fake.grants, {}, "apply never sends a grant")
+        code = approve_module.approve(setup, OwnerSessions(fake), setup.data["server"], ask=lambda prompt: "approve",
+                                      out=io.StringIO(), interactive=True)
+        self.assertEqual(code, EXIT_OK)
+        grant = fake.grants["agent_reg_exampleapp"]
+        self.assertEqual((grant["per_task_max_credits"], grant["monthly_commitment_max_credits"]), ("100", "1000"))
 
     def test_agent_cannot_run_the_owner_steps(self) -> None:
         """What the docs tell agents not to do: plan, apply or approve without the owner, or log in with no terminal."""
