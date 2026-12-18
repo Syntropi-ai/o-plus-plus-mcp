@@ -54,15 +54,17 @@ def _repeatable(method: str, arguments: Optional[Mapping[str, Any]], idempotent:
 
 
 def _retry_after_header(value: Optional[str]) -> Optional[float]:
+    """Retry-After as sent: seconds, or an HTTP date as seconds from now. OppError keeps only a usable wait."""
     if not value:
         return None
     try:
-        return max(0.0, float(value))
+        return float(value)
     except ValueError:
-        try:
-            return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
-        except (TypeError, ValueError):
-            return None
+        pass
+    try:
+        return parsedate_to_datetime(value).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _parse_challenge(header: Optional[str]) -> Dict[str, str]:

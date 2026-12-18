@@ -21,16 +21,34 @@ from __future__ import annotations
 from typing import Any, Dict, Mapping, Optional
 
 
+# The longest wait a server's answer can set: a caller sleeps exactly retry_after, so it must suit time.sleep.
+MAX_WAIT_SECONDS = 3600.0
+
+
+def usable_wait(value: Any) -> Optional[float]:
+    """Seconds a server asked us to wait: a number above 0, held to at most MAX_WAIT_SECONDS (so an infinite or
+    huge wait is still "a long time", which a caller may decline to wait for). Anything else (a boolean, 0 or
+    less, NaN, unreadable) means no wait was given."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return min(seconds, MAX_WAIT_SECONDS) if seconds > 0 else None  # NaN is not > 0
+
+
 class OppError(Exception):
-    """Base class for every error the O++ transport and sign-in raise."""
+    """Base class for every error the O++ transport and sign-in raise. ``retry_after`` is whatever wait the server
+    sent; it is kept only when usable_wait accepts it, so every reader of it can sleep that long."""
 
     def __init__(self, code: str, message: str, *, retryable: bool = False,
-                 retry_after: Optional[float] = None, details: Optional[Mapping[str, Any]] = None):
+                 retry_after: Any = None, details: Optional[Mapping[str, Any]] = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
-        self.retry_after = retry_after
+        self.retry_after = usable_wait(retry_after)
         self.details = dict(details or {})
 
     def __str__(self) -> str:
@@ -73,11 +91,9 @@ def tool_error_from_payload(payload: Mapping[str, Any]) -> OppToolError:
     error: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
     code = text_or(error.get("code"), "tool_error")
     message = text_or(error.get("message"), "The tool call failed.")
-    retry_after = error.get("retry_after_seconds")
-    retry_after = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else None
     details = {k: v for k, v in error.items() if k not in ("code", "message")}
     return OppToolError(code, message, retryable=error.get("retryable") is True,
-                        retry_after=retry_after, details=details)
+                        retry_after=error.get("retry_after_seconds"), details=details)
 
 
 def tool_error_from_jsonrpc(error: Mapping[str, Any]) -> OppToolError:
