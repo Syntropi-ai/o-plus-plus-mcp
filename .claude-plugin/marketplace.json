@@ -9,7 +9,7 @@
     {
       "name": "o-plus-plus",
       "source": "./claude",
-      "description": "Private Spaces, versioned knowledge and reusable skills, Community methods, and optional scoped agents."
+      "description": "Private Spaces, versioned knowledge, skills, Community methods, optional specialist agents. Tools can send, publish, delete, run paid agents and change access."
     }
   ]
 }

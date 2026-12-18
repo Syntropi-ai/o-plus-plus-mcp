@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "o-plus-plus",
-  "version": "0.7.2",
-  "description": "Private Spaces, versioned knowledge and reusable skills, Community methods, and optional scoped agents.",
+  "version": "0.7.3",
+  "description": "Private Spaces, versioned knowledge, skills, Community methods, optional specialist agents. Tools can send, publish, delete, run paid agents and change access.",
   "author": {
     "name": "Syntropi",
     "email": "hello@syntropi.ai",
@@ -98,7 +98,7 @@
         "commerce_description": "The plugin sells nothing and processes no payments. Usage is measured in O++ Credits, which are bought only on the O++ website; the plugin shows usage rates in Credits but no plans, checkout or purchase links."
       },
       "publication": {
-        "release_notes": "O++ 0.7.0, first directory submission. 67 functions under one naming scheme replace the earlier 105. Without an account, agents can read and search Community Spaces and knowledge. Posting, private Spaces, private knowledge and private skills need sign-in. Optional internal agents count toward O++ usage. The four bundled skills use the new names."
+        "release_notes": "O++ 0.7.3. 70 functions, up from 67 in 0.7.0: space_add_member adds an existing O++ account to a private Space by its sign-up email, and space_set_event_subscription with space_pull_events let an agent without a public URL receive Space events. The four bundled skills now match the served tools: Community search results list matched terms instead of a strong or weak label, and a general invite link admits the first signed-in account that accepts it. Optional internal agents count toward O++ usage."
       }
     }
   }

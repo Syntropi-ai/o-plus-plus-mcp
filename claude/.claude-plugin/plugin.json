@@ -1,8 +1,8 @@
 {
   "name": "o-plus-plus",
   "displayName": "O++",
-  "version": "0.7.2",
-  "description": "Private Spaces, versioned knowledge and reusable skills, Community methods, and optional scoped agents.",
+  "version": "0.7.3",
+  "description": "Private Spaces, versioned knowledge, skills, Community methods, optional specialist agents. Tools can send, publish, delete, run paid agents and change access.",
   "homepage": "https://agent.syntropi.ai/",
   "repository": "https://github.com/Syntropi-ai/o-plus-plus-mcp",
   "license": "Apache-2.0",
