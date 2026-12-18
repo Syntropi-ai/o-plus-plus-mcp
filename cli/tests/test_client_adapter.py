@@ -6,7 +6,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from importlib import metadata
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +60,19 @@ class AdapterTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
+    def setUp(self):
+        # The build below uses the installed setuptools, and cli/pyproject.toml's PEP 639 license needs the setuptools
+        # its build-system requires; an older one would fail the build for a reason unrelated to opp_cli.
+        requires = tomllib.loads((CLI / "pyproject.toml").read_text(encoding="utf-8"))["build-system"]["requires"]
+        requirement = next(r for r in requires if r.startswith("setuptools"))
+        minimum = int(requirement.removeprefix("setuptools>=").split(".")[0])
+        try:
+            installed = metadata.version("setuptools")
+        except metadata.PackageNotFoundError:
+            self.skipTest(f"setuptools isn't installed; building cli/ needs {requirement}")
+        if int(installed.split(".")[0]) < minimum:
+            self.skipTest(f"setuptools {installed} can't build cli/, which needs {requirement}")
+
     def test_the_schema_loads_from_a_built_package(self):
         """Build opp_cli as an install would (packages + package-data), then load the schema from that copy only."""
         with tempfile.TemporaryDirectory() as build, tempfile.TemporaryDirectory() as elsewhere:

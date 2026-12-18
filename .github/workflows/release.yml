@@ -5,6 +5,8 @@ name: Release
 # GitHub release. RELEASING.md has the one-time setup and the release steps.
 # The publish steps must stay in this file: PyPI and npm trust this workflow by
 # its file name, and PyPI's action can't publish from a reusable workflow.
+# Every action in a job with id-token: write is pinned to a commit, because
+# that job can publish.
 
 on:
   push:
@@ -161,7 +163,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist-opp-client
           path: dist/
@@ -177,7 +179,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist-opp-cli
           path: dist/
@@ -192,13 +194,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - name: npm 11.5.1 or later, which trusted publishing needs
         run: npm install -g npm@11.21.3
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist-npm
           path: dist/npm/

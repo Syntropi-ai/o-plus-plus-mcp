@@ -81,7 +81,10 @@ for env in pypi-opp-client pypi-opp-cli npm; do
 done
 ```
 
-Optional:
+Optional, but these are what decide who can publish. The rule above only checks
+that a run started from a `v*` tag, so whoever can push a `v*` tag can publish
+all three packages, and by default that is everyone with write access to the
+repository. Add one or both:
 
 - **Required reviewers** on the three environments, so a second person
   approves each publish. Without them, pushing the tag is the approval.
@@ -137,6 +140,12 @@ Then, in the package's **Settings → Publishing access**, choose **Require
 two-factor authentication and disallow tokens** and save. Trusted publishing
 still works; tokens no longer can.
 
+Finally, revoke the session token that `npm login` left on your machine:
+
+```sh
+npm logout
+```
+
 ### 6. Tag the release
 
 Tag the same day, within 2 days of step 5 at most. On an up-to-date `main`:
@@ -157,11 +166,18 @@ if it doesn't finish.
 
 ### 7. After the first release
 
-- Mark the placeholder as replaced:
-  `npm deprecate opp-client@0.0.0 "Placeholder; install 0.1.0 or later"`.
 - Give a second person ownership, so the packages never depend on one account:
   on PyPI, **Manage → Collaborators** on both `opp-client` and `opp-cli`, with
-  the role **Owner**; on npm, `npm owner add <their npm username> opp-client`.
+  the role **Owner**.
+- On npm, mark the placeholder as replaced and add the same person as an owner,
+  then log out again:
+
+  ```sh
+  npm login
+  npm deprecate opp-client@0.0.0 "Placeholder; install 0.1.0 or later"
+  npm owner add <their npm username> opp-client
+  npm logout
+  ```
 
 ## Every later release
 
