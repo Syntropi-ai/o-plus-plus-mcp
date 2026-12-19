@@ -269,7 +269,7 @@ class FakeServer:
             grant["active"] = False
         return {"revoked": revoked}
 
-    # ------------------------------------------------------------ events (SYN-300: pull delivery)
+    # ------------------------------------------------------------ events (pull delivery)
 
     def wake(self, actor: str, name: str) -> None:
         """Something the agent subscribed to changed: the server bumps that row's wake_seq."""
@@ -297,12 +297,12 @@ class FakeServer:
             self.cut_next_pull = False
             raise OppTransportError("timeout", "the edge closed the request", retryable=True)
         names = args["names"]
-        if len(names) != len(set(names)):  # SYN-300 (#580) refuses a repeated name
+        if len(names) != len(set(names)):  # O++ refuses a repeated name
             raise refuse("Name each event once.")
         self.pull_cursors.append(args.get("cursor"))
         if self.pull_errors:
             raise self.pull_errors.pop(0)
-        # The server's maximum wait_ms is 25000 (#579).
+        # The server's maximum wait_ms is 25000.
         assert set(args) <= {"names", "cursor", "wait_ms"} and 0 <= args.get("wait_ms", 0) <= 25_000
         names = [n for n in args.get("names") or [n for (a, n) in sorted(self.subscriptions) if a == actor]
                  if (actor, n) in self.subscriptions or (actor, n) in self.expired]

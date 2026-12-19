@@ -2,14 +2,19 @@
 
 `opp` signs agents in to O++, runs an MCP server on stdio that acts as one of
 them, wakes an agent when O++ Events fire, and keeps an environment's Spaces
-and agents in line with a setup file. It is built on the Python client in
-`client/python` (`opp_client`). **Alpha.** Linux and macOS only: Windows isn't
-supported yet, and opp says so (`unsupported_platform`) instead of saving a sign-in.
+and agents in line with a setup file. It is built on the Python client
+[`opp-client`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/client/README.md)
+(`opp_client`). **Alpha.** Linux and macOS only: Windows isn't supported yet,
+and opp says so (`unsupported_platform`) instead of saving a sign-in. The
+[builder guide](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/docs/BUILDER.md)
+walks through a whole setup.
 
 ```sh
-pip install ./client/python ./cli
-export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken from a setup file
+pip install opp-cli   # installs opp-client too; Python 3.11 or later
+export OPP_SERVER=https://agent.syntropi.ai/mcp   # or --server; never taken from a setup file
 ```
+
+From a checkout of [the repository](https://github.com/Syntropi-ai/o-plus-plus-mcp): `pip install ./client/python ./cli`.
 
 ## Sign in
 
@@ -47,14 +52,16 @@ export OPP_SERVER=https://qa.agent.syntropi.ai/mcp   # or --server; never taken 
 ## Set up an environment from a file
 
 ```sh
-opp validate examples/kit-setup.qa.yaml   # schema: cli/opp_cli/opp-setup.schema.json
-opp plan     examples/kit-setup.qa.yaml   # read-only diff; exit 0 no changes, 2 changes, 1 conflicts or unresolved
-opp apply    examples/kit-setup.qa.yaml   # exit 3: grant or spending changes wait for the owner; 1 unresolved
-opp approve  examples/kit-setup.qa.yaml   # the account owner, in their own terminal; exit 3 if any was skipped
+opp validate examples/starter.yaml   # exit 0: the file matches the schema
+opp plan     examples/starter.yaml   # read-only diff; exit 0 no changes, 2 changes, 1 conflicts or unresolved
+opp apply    examples/starter.yaml   # exit 3: grant or spending changes wait for the owner; 1 unresolved
+opp approve  examples/starter.yaml   # the account owner, in their own terminal; exit 3 if any was skipped
 ```
 
-The example also needs `--var KIT_QA_MEMBER_EMAIL=... --var
-STUDY_AGENT_REGISTRATION_ID=agent_reg_...` on each command.
+[`examples/starter.yaml`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/examples/starter.yaml) declares
+one Space with a channel and a member, and one agent that follows the channel.
+It needs `--var MEMBER_EMAIL=...` on each command. The schema is
+[`cli/opp_cli/opp-setup.schema.json`](https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/cli/opp_cli/opp-setup.schema.json).
 
 **What the file declares:**
 - Spaces, with `pii_free`, channels and members.
@@ -87,7 +94,7 @@ it under their own sign-in, so:
   characters as escapes such as `\x1b`. Values inside a line, such as a hosted
   setup name in `From --var:` (shown up to 40 characters), also show newlines
   that way, and so do characters that show as nothing, such as U+034F.
-  `environment` is a plain key (`qa`), and a hosted setup name can't
+  `environment` is a plain key (`production`), and a hosted setup name can't
   hold a character that moves or reorders terminal text (controls, DEL, bidi
   controls, line separators); joiners, emoji and soft hyphens are fine, as on
   O++. What opp sends to O++ is never changed.
@@ -127,7 +134,7 @@ O++ directly.
 else and lists them. The owner then runs `opp approve` on the same setup file:
 
 ```sh
-opp approve --server https://qa.agent.syntropi.ai/mcp examples/kit-setup.qa.yaml
+opp approve --server https://agent.syntropi.ai/mcp examples/starter.yaml
 ```
 
 `opp approve`:

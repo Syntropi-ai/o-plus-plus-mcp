@@ -22,16 +22,16 @@ CLIENT = CLI.parent / "client" / "python"
 
 class AdapterTests(unittest.TestCase):
     def test_a_held_pull_outlasts_wait_ms_by_ten_seconds(self):
-        self.assertEqual(with_pull_timeout(Transport("https://qa.agent.syntropi.ai/mcp", timeout=5)).timeout,
+        self.assertEqual(with_pull_timeout(Transport("https://opp.example/mcp", timeout=5)).timeout,
                          EVENTS_PULL_WAIT_MS / 1000 + 10)
-        self.assertEqual(with_pull_timeout(Transport("https://qa.agent.syntropi.ai/mcp", timeout=120)).timeout, 120)
+        self.assertEqual(with_pull_timeout(Transport("https://opp.example/mcp", timeout=120)).timeout, 120)
 
     def test_agent_sessions_get_the_pull_timeout(self):
         auth = mock.Mock()
         auth.has_credential.return_value = True
         with mock.patch.object(_client, "AgentCredentialAuth", return_value=auth), \
                 mock.patch.object(_client, "Transport", side_effect=lambda url, a, **kw: Transport(url, a, **kw, timeout=5)):
-            transport = _client.agent_transport("https://qa.agent.syntropi.ai/mcp", "kit")
+            transport = _client.agent_transport("https://opp.example/mcp", "example-app")
         assert transport is not None
         self.assertGreaterEqual(transport.timeout, EVENTS_PULL_WAIT_MS / 1000 + 10)
 
@@ -53,7 +53,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(jsonrpc_error(error)["data"]["data"], {"hint": 1})
 
     def test_server_host_matches_the_credential_store_key(self):
-        self.assertEqual(server_host("https://qa.agent.syntropi.ai/mcp"), "qa.agent.syntropi.ai")
+        self.assertEqual(server_host("https://agent.syntropi.ai/mcp"), "agent.syntropi.ai")
         self.assertEqual(server_host("http://localhost:8080/mcp"), "localhost_8080")
 
 

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Refresh client/spec/tools-list.json, the generator's only input.
 
-Either fetch an anonymous tools/list from an O++ MCP endpoint (QA by default;
-follows nextCursor), or normalize a file that already holds a tools/list
-result, a JSON-RPC response, or the tool array printed from o_plus_plus
-`readLaunchToolContract()`:
+Either fetch an anonymous tools/list from an O++ MCP endpoint (Production by
+default; follows nextCursor), or normalize a file that already holds a
+tools/list result, a JSON-RPC response, or a bare tool array:
 
     python3 client/gen/fetch_snapshot.py
     python3 client/gen/fetch_snapshot.py --from-file catalog.json
@@ -20,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_URL = "https://qa.agent.syntropi.ai/mcp"
+DEFAULT_URL = "https://agent.syntropi.ai/mcp"
 SNAPSHOT = Path(__file__).resolve().parent.parent / "spec" / "tools-list.json"
 
 

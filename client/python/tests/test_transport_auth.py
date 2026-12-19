@@ -300,7 +300,7 @@ class AuthTests(Base):
         path = auth.store.path
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(path.parent).st_mode), 0o700)
-        self.assertIn("127.0.0.1_", path.parent.name)  # per resource host: QA and Production never share
+        self.assertIn("127.0.0.1_", path.parent.name)  # per resource host: two servers never share a credential
         leftovers = [p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
@@ -493,7 +493,7 @@ class AuthTests(Base):
 
 
 class HardeningTests(Base):
-    """Review fixes on #12: S11 lock and refresh-token guard, device-poll resilience, https, list_tools guard."""
+    """The credential lock and refresh-token guard, device-poll resilience, https only, and the list_tools guard."""
 
     def device_auth(self) -> DeviceCodeAuth:
         return DeviceCodeAuth(self.server.url, config_dir=Path(self.tmp.name), clock=self.clock.time,
@@ -639,7 +639,7 @@ class HardeningTests(Base):
     def test_requires_https_except_for_localhost(self) -> None:
         from opp_client.auth import discover
         with self.assertRaises(OppAuthError) as ctx:
-            Transport("http://qa.agent.example/mcp")
+            Transport("http://plain.example/mcp")
         self.assertEqual(ctx.exception.code, "insecure_url")
         Transport("http://localhost:8080/mcp")
         self.state.issuer_override = "http://auth.example"
@@ -678,7 +678,7 @@ class ClientContractTests(Base):
     def test_agent_login_registers_claims_and_reports_a_credential(self) -> None:
         prompts: list = []
         codes = iter(["WRONG", "RIGHT-CODE"])
-        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+        auth = AgentCredentialAuth(self.server.url, agent_name="example-app", config_dir=Path(self.tmp.name),
                                    clock=self.clock.time)
         self.assertFalse(auth.has_credential())
         err = io.StringIO()
@@ -690,7 +690,7 @@ class ClientContractTests(Base):
         self.assertEqual(claim_start["login_hint"], "person@example.com")
         self.assertTrue(auth.has_credential())
         self.assertEqual(prompts, [f"{self.server.base}/claim/abc"])
-        self.assertIn("agent-kit", auth.store.path.name)
+        self.assertIn("agent-example-app", auth.store.path.name)
         for secret in ("claim-secret", "agent-refresh"):
             self.assertNotIn(secret, err.getvalue())
         self.assertEqual(auth.login()["claimed"], True)  # idempotent: no new registration or claim
@@ -699,7 +699,7 @@ class ClientContractTests(Base):
         self.assertEqual(self.transport(auth).call_tool("t", {}), {"ok": True})
 
     def test_agent_claim_without_a_login_hint_is_refused_before_anything_is_registered(self) -> None:
-        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+        auth = AgentCredentialAuth(self.server.url, agent_name="example-app", config_dir=Path(self.tmp.name),
                                    clock=self.clock.time)
         for hint in (None, "", "  "):
             with self.subTest(hint=hint), self.assertRaises(OppAuthError) as ctx:
@@ -715,7 +715,7 @@ class ClientContractTests(Base):
 
     def test_agent_claims_turned_off_at_the_provider_say_who_can_fix_it(self) -> None:
         self.state.claims_disabled = True
-        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+        auth = AgentCredentialAuth(self.server.url, agent_name="example-app", config_dir=Path(self.tmp.name),
                                    clock=self.clock.time)
         with self.assertRaises(OppAuthError) as ctx:
             auth.login(login_hint="person@example.com", read_code=lambda prompt: "RIGHT-CODE",
@@ -726,7 +726,7 @@ class ClientContractTests(Base):
         self.assertFalse(ctx.exception.retryable)
 
     def test_revoke_registration_revokes_a_record_and_leaves_its_file(self) -> None:
-        auth = AgentCredentialAuth(self.server.url, agent_name="kit", config_dir=Path(self.tmp.name),
+        auth = AgentCredentialAuth(self.server.url, agent_name="example-app", config_dir=Path(self.tmp.name),
                                    clock=self.clock.time)
         with redirect_stderr(io.StringIO()):
             auth.login(login_hint="person@example.com", read_code=lambda prompt: "RIGHT-CODE",
