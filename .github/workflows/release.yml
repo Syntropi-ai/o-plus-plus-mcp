@@ -1,0 +1,265 @@
+name: Release
+
+# Publishes opp-client and opp-cli to PyPI and opp-client to npm with trusted
+# publishing (GitHub OIDC; no registry token exists anywhere), then creates the
+# GitHub release. RELEASING.md has the one-time setup and the release steps.
+# The publish steps must stay in this file: PyPI and npm trust this workflow by
+# its file name, and PyPI's action can't publish from a reusable workflow.
+# Every action in a job with id-token: write is pinned to a commit, because
+# that job can publish.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test-cli:
+    uses: ./.github/workflows/cli.yml
+
+  test-client:
+    uses: ./.github/workflows/client-generated.yml
+
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: The tag is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main; tag a commit on main"
+            exit 1
+          fi
+
+      - name: Every version owner matches the tag
+        id: version
+        run: |
+          python3 - <<'EOF'
+          import ast, json, os, sys, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+
+          def module_version(path):
+              for node in ast.parse(Path(path).read_text(encoding="utf-8")).body:
+                  if isinstance(node, ast.Assign) and any(
+                          isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets):
+                      return ast.literal_eval(node.value)
+              return None
+
+          cli = tomllib.loads(Path("cli/pyproject.toml").read_text(encoding="utf-8"))
+          pins = [requirement.split("==", 1)[1].strip() for requirement in cli["project"]["dependencies"]
+                  if requirement.replace(" ", "").startswith("opp-client==")]
+          package = json.loads(Path("client/ts/package.json").read_text(encoding="utf-8"))
+          lock = json.loads(Path("client/ts/package-lock.json").read_text(encoding="utf-8"))
+          found = {
+              "opp_client.__version__ (client/python/opp_client/__init__.py)":
+                  module_version("client/python/opp_client/__init__.py"),
+              "opp_cli.__version__ (cli/opp_cli/__init__.py)": module_version("cli/opp_cli/__init__.py"),
+              "the opp-client pin in cli/pyproject.toml": pins[0] if len(pins) == 1 else pins,
+              "version in client/ts/package.json": package["version"],
+              "version in client/ts/package-lock.json": lock["version"],
+              "packages[''].version in client/ts/package-lock.json": lock["packages"][""]["version"],
+          }
+          wrong = {name: value for name, value in found.items() if value != version}
+          for name, value in wrong.items():
+              print(f"::error::{name} is {value!r}; the tag {tag} needs {version!r}")
+          if wrong:
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(f"every version owner is {version}")
+          EOF
+
+      # The generated files' headers carry the snapshot's sha256, so --check
+      # passes only when Production serves exactly the committed snapshot.
+      - name: Fetch Production's anonymous tools/list
+        run: python3 client/gen/fetch_snapshot.py --url https://agent.syntropi.ai/mcp --out "$RUNNER_TEMP/tools-list.json"
+      - name: The tagged client matches Production's tools/list
+        id: regenerate
+        run: |
+          if ! python3 client/gen/generate.py --snapshot "$RUNNER_TEMP/tools-list.json" --check; then
+            echo "::error::Production tools/list differs from the tagged client; land a regeneration PR, then tag again"
+            exit 1
+          fi
+      - name: Keep Production's tools/list for the regeneration PR
+        if: failure() && steps.regenerate.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-tools-list
+          path: ${{ runner.temp }}/tools-list.json
+
+      - name: Build the Python distributions and the npm tarball
+        run: |
+          python3 -m pip install build==1.6.1 twine==7.0.0
+          # Each distribution carries the license; the copies are never committed.
+          for package in client/python cli client/ts; do cp LICENSE "$package/LICENSE"; done
+          python3 -m build client/python --outdir dist/opp-client
+          python3 -m build cli --outdir dist/opp-cli
+          python3 -m twine check --strict dist/opp-client/* dist/opp-cli/*
+          mkdir -p dist/npm
+          cd client/ts
+          npm ci --no-audit --no-fund
+          npm run build
+          npm pack --pack-destination ../../dist/npm
+
+      - name: The built packages install and run
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/opp-client/*.whl dist/opp-cli/*.whl
+          test "$("$RUNNER_TEMP/venv/bin/opp" --version)" = "opp $VERSION"
+          "$RUNNER_TEMP/venv/bin/python" -c "import opp_client; assert opp_client.TOOL_NAMES"
+          mkdir "$RUNNER_TEMP/npm-check"
+          cd "$RUNNER_TEMP/npm-check"
+          echo '{"private": true}' > package.json
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE/dist/npm/opp-client-$VERSION.tgz"
+          node --input-type=module -e "import { TOOL_NAMES, Transport } from 'opp-client'; if (!TOOL_NAMES.length || !Transport) process.exit(1);"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-opp-client
+          path: dist/opp-client/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-opp-cli
+          path: dist/opp-cli/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-npm
+          path: dist/npm/
+          if-no-files-found: error
+
+  # One environment per PyPI project: PyPI refuses two pending publishers with
+  # the same repository, workflow and environment.
+  pypi-opp-client:
+    needs: [build, test-cli, test-client]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-opp-client
+      url: https://pypi.org/p/opp-client
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-opp-client
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # After opp-client, so the client opp-cli pins is always on PyPI first.
+  pypi-opp-cli:
+    needs: [pypi-opp-client]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-opp-cli
+      url: https://pypi.org/p/opp-cli
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-opp-cli
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  npm:
+    needs: [build, test-cli, test-client]
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/opp-client
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: npm 11.5.1 or later, which trusted publishing needs
+        run: npm install -g npm@11.21.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-npm
+          path: dist/npm/
+      # No token: npm signs in with the job's OIDC identity and adds provenance.
+      - name: Publish opp-client to npm
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: npm publish "./dist/npm/opp-client-$VERSION.tgz" --access public
+
+  release:
+    needs: [build, pypi-opp-cli, npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: pip and npm install the published packages on a clean runner
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          mkdir "$RUNNER_TEMP/npm-check"
+          echo '{"private": true}' > "$RUNNER_TEMP/npm-check/package.json"
+          # The registries' CDNs can take a few minutes to serve a new version.
+          for attempt in $(seq 1 10); do
+            if "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir "opp-cli==$VERSION" &&
+               npm install --prefix "$RUNNER_TEMP/npm-check" --prefer-online --no-audit --no-fund "opp-client@$VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "::error::opp-cli $VERSION or opp-client $VERSION still doesn't install from PyPI or npm"
+              exit 1
+            fi
+            sleep 30
+          done
+          test "$("$RUNNER_TEMP/venv/bin/opp" --version)" = "opp $VERSION"
+          "$RUNNER_TEMP/venv/bin/python" -c "import opp_client"
+          cd "$RUNNER_TEMP/npm-check"
+          node --input-type=module -e "import { Transport } from 'opp-client'; if (!Transport) process.exit(1);"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist/
+          merge-multiple: true
+      # The annotated tag's message is the release notes; checkout leaves only a
+      # lightweight tag, so fetch the tag object itself.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --notes-from-tag --title "$TAG" dist/*
