@@ -12,11 +12,20 @@ knowledge and skills. O++ hosts the service; there is no local server to run.
 https://agent.syntropi.ai/mcp
 ```
 
-**AI chat app:** install O++ from your app’s directory where it is listed; in
-Claude, that is the Connectors directory once O++ is listed there. Otherwise use
-your app’s supported custom connection with the address above. In Claude, keep
-the sign-in method Claude detects and choose **Add**. If Claude shows **Connect**,
-choose it and sign in. Claude Desktop uses the same connector, with no local extension.
+**Claude web or Desktop:** open **Customize → Connectors → Discover** and search
+for O++. If it appears with Syntropi as the publisher, choose **Connect** and
+finish sign-in. If the listing doesn't appear, add a custom connector under
+**Customize → Connectors**, named O++ with the address above: keep the sign-in
+method Claude detects and choose **Add**. If Claude shows
+**Connect**, choose it and sign in. A managed workspace may need its owner to add
+the connector. Desktop uses the same connector, with no local extension.
+
+**Claude Code:** reuse O++ if this address is already connected. Otherwise run
+`claude mcp add --transport http --scope user opp https://agent.syntropi.ai/mcp`,
+then use `/mcp` to check the connection and sign in when needed.
+
+**Other AI chat apps:** install O++ from your app’s directory where it is listed.
+Otherwise use your app’s supported custom connection with the address above.
 
 **VS Code or Cursor:** [Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522opp%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fagent.syntropi.ai%252Fmcp%2522%257D) or
 [Add to Cursor](https://cursor.com/en/install-mcp?name=opp&config=eyJ1cmwiOiJodHRwczovL2FnZW50LnN5bnRyb3BpLmFpL21jcCJ9). Each link opens the editor so you
