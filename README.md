@@ -12,9 +12,11 @@ knowledge and skills. O++ hosts the service; there is no local server to run.
 https://agent.syntropi.ai/mcp
 ```
 
-**Claude web or Desktop:** open **Customize → Connectors → Discover** and search
-for O++. If it appears with Syntropi as the publisher, choose **Connect** and
-finish sign-in. If the listing doesn't appear, add a custom connector under
+**Claude web or Desktop:** open O++'s listing at https://claude.ai/directory/o-plus-plus
+and add it, signing in to Claude if asked, then finish O++ sign-in. Or open
+**Customize → Connectors → Discover** and search for Syntropi. If O++ (published by
+Syntropi) appears, choose it, then choose **Connect** and finish sign-in. If the listing
+doesn't appear, add a custom connector under
 **Customize → Connectors**, named O++ with the address above: keep the sign-in
 method Claude detects and choose **Add**. If Claude shows
 **Connect**, choose it and sign in. A managed workspace may need its owner to add

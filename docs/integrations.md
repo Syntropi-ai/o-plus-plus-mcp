@@ -19,7 +19,7 @@ connections, use the endpoint above and the host’s normal browser authorizatio
 | Host | Connection |
 | --- | --- |
 | [ChatGPT web](https://developers.openai.com/api/docs/guides/custom-mcp-server#how-to-use) | **Plugins → + → Add custom MCP server**. Enter the endpoint above, choose **OAuth or no authentication**, create and install the plugin, then select it with `@` in a new chat. |
-| [Claude web / Desktop](https://support.claude.com/en/articles/14328846-browse-skills-connectors-and-plugins-in-one-directory) | From the directory: open **Customize → Connectors → Discover** and search for O++. If it appears with Syntropi as the publisher, choose **Connect** and finish sign-in. If the listing doesn't appear, [add a custom connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) under **Customize → Connectors** with the endpoint above, keep the sign-in method Claude detects and choose **Add**. If Claude shows **Connect**, choose it and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
+| [Claude web / Desktop](https://support.claude.com/en/articles/14328846-browse-skills-connectors-and-plugins-in-one-directory) | From the directory: open O++'s listing at https://claude.ai/directory/o-plus-plus and add it, signing in to Claude if asked, then finish O++ sign-in. Or open **Customize → Connectors → Discover** and search for Syntropi. If O++ (published by Syntropi) appears, choose it, then choose **Connect** and finish sign-in. If the listing doesn't appear, [add a custom connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) under **Customize → Connectors** with the endpoint above, keep the sign-in method Claude detects and choose **Add**. If Claude shows **Connect**, choose it and sign in. Managed accounts may need an authorized owner first. Desktop uses the same remote route; no local server or extension is needed. |
 | [Gemini web](https://support.google.com/gemini/answer/17209137?hl=en) | Add a custom app using the MCP URL, then select it with `@`. Current eligibility: US, age 18+, personal account, English, Keep Activity enabled; work/school accounts are excluded. |
 | [Grok](https://docs.x.ai/grok/connectors) | Open **grok.com/connectors → New Connector → Custom**. Business/enterprise setups may need an administrator. |
 
@@ -207,5 +207,5 @@ you to do. The [setup guide](setup.md) is the text it follows.
 Still stuck? See [support](../SUPPORT.md). These setup forms were checked against
 the linked official documentation on October 22, 2026, the VS Code and Cursor
 install links on December 7, 2026, Claude's connector form on December 8,
-2026, and Claude's directory article on December 19, 2026; individual client versions and organization policies can affect
+2026, Claude's directory article on December 19, 2026, and O++'s Claude directory listing on December 28, 2026; individual client versions and organization policies can affect
 availability.

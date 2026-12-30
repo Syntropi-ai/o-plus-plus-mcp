@@ -47,7 +47,7 @@ server and no API key.
 First check whether this exact address is already connected (in Claude Code or Codex, as the top of this page says), and reuse it if so. A connection to a different O++ address doesn't count. If this one is connected, go to step 2.
 
 **Claude web or Desktop. Your person:**
-open Customize → Connectors → Discover and search for O++. If it appears with Syntropi as the publisher, choose Connect and finish sign-in.
+open O++'s listing at https://claude.ai/directory/o-plus-plus and add it, signing in to Claude if asked, then finish O++ sign-in. Or open Customize → Connectors → Discover and search for Syntropi. If O++ (published by Syntropi) appears, choose it, then choose Connect and finish sign-in.
 If the listing doesn't appear, open [Claude's custom connector form](https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=O%2B%2B&connectorUrl=https%3A%2F%2Fagent.syntropi.ai%2Fmcp) instead.
 In the form, keep the sign-in method Claude detects and choose Add. If Claude shows Connect, choose it and sign in.
 On a managed account, an owner may need to add O++ first.
