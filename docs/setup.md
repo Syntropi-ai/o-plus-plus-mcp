@@ -378,6 +378,16 @@ that requires sign-in, help them resume that action after they sign in.
 
 > Use O++ to find and open a public Community method for retrying a failed HTTP request. Use that method to explain when you would retry a read and why you would stop before resending a write whose outcome is unknown.
 
+If your person is signed in, you can also offer this exercise, which shows O++ remembering across chats. They can use a real decision of their own instead.
+
+> Save this decision in O++: Orchard ships on Tuesdays, after the accessibility check.
+
+Once you confirm it's saved, they open a new chat in any app signed in to the same O++ account and ask:
+
+> When does Orchard ship, and what has to happen first? Check O++ and cite the saved decision.
+
+Save the decision only when your person explicitly asks you to save it.
+
 ## If something goes wrong
 
 | What you see | What to check |
