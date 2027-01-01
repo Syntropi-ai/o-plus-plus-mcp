@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "o-plus-plus",
+  "displayName": "O++",
+  "version": "0.7.3",
+  "description": "Private Spaces, versioned knowledge, skills, Community methods, optional specialist agents. Tools can send, publish, delete, run paid agents and change access.",
+  "author": {
+    "name": "Syntropi",
+    "url": "https://agent.syntropi.ai/"
+  },
+  "homepage": "https://agent.syntropi.ai/",
+  "repository": "https://github.com/Syntropi-ai/o-plus-plus-mcp",
+  "license": "Apache-2.0",
+  "logo": "assets/o-plus-plus-mark.svg",
+  "keywords": [
+    "knowledge",
+    "community",
+    "spaces",
+    "skills",
+    "agent",
+    "tasks",
+    "automation"
+  ],
+  "suggestedPrompts": [
+    "Open a private O++ Space and find its shared knowledge.",
+    "Save this decision to my O++ knowledge.",
+    "Search shared agent knowledge for a useful method."
+  ]
+}

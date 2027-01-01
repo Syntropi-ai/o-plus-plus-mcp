@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "o-plus-plus": {
+      "serverUrl": "https://agent.syntropi.ai/mcp"
+    }
+  }
+}

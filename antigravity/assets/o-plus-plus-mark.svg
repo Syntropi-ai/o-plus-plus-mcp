@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t d">
+  <title id="t">O++</title>
+  <desc id="d">A large off-white letter O with two small plus signs raised at its upper right like an exponent, on a charcoal rounded square.</desc>
+  <rect width="512" height="512" rx="64" fill="#202321"/>
+  <circle cx="162" cy="261" r="96" fill="none" stroke="#f7f7f2" stroke-width="52"/>
+  <path d="M330 122v68M296 156h68M438 122v68M404 156h68" fill="none" stroke="#f7f7f2" stroke-width="26" stroke-linecap="butt"/>
+</svg>
