@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "client/spec/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+  workflow_call:  # the release workflow runs these checks before it publishes
 
 permissions:
   contents: read
@@ -19,7 +20,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install the client and the CLI as packages
-        run: python3 -m pip install ./client/python ./cli
+        # The packaging test builds cli/ with the installed setuptools, which must meet its build requirement.
+        run: python3 -m pip install ./client/python ./cli "setuptools>=77"
       - name: Type-check the CLI and the Python client, tests included
         run: |
           python3 -m pip install pyright==1.1.414

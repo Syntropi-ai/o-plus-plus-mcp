@@ -1,8 +1,12 @@
 {
-  "name": "@syntropi/opp-client",
+  "name": "opp-client",
   "version": "0.1.0",
   "description": "TypeScript client for O++, generated from the server's tools/list.",
+  "keywords": ["o++", "mcp", "agents", "client"],
+  "homepage": "https://github.com/Syntropi-ai/o-plus-plus-mcp/blob/main/docs/BUILDER.md",
+  "bugs": { "url": "https://github.com/Syntropi-ai/o-plus-plus-mcp/issues" },
   "license": "Apache-2.0",
+  "author": "Syntropi <hello@syntropi.ai>",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
