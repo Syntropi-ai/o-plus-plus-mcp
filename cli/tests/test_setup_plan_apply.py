@@ -20,20 +20,22 @@ from opp_client import OppAuthError, OppToolError
 from .fake_server import FakeServer, FakeSessions
 
 REPO = Path(__file__).resolve().parents[2]
-EXAMPLE = REPO / "examples" / "kit-setup.qa.yaml"
-VARIABLES = {"KIT_QA_MEMBER_EMAIL": "member@example.com", "STUDY_AGENT_REGISTRATION_ID": "agent_reg_studyagent"}
-SERVER = "https://qa.agent.syntropi.ai/mcp"
-AGENTS = ("kit", "study-agent")
+STARTER = REPO / "examples" / "starter.yaml"
+FULL_SETUP = Path(__file__).resolve().parent / "fixtures" / "full-setup.yaml"  # two agents, a grant, pii_free
+VARIABLES = {"MEMBER_EMAIL": "member@example.com", "HELPER_AGENT_REGISTRATION_ID": "agent_reg_helperagent"}
+SERVER = "https://agent.syntropi.ai/mcp"  # text only: a fake stands in for every server
+OTHER_SERVER = "https://other.example/mcp"
+AGENTS = ("example-app", "helper-agent")
 
 
-def kit_setup():
-    return load(EXAMPLE, VARIABLES)
+def full_setup():
+    return load(FULL_SETUP, VARIABLES)
 
 
 def run_apply(server: FakeServer, setup=None) -> tuple[int, str]:
     sessions = FakeSessions(server)
     out = io.StringIO()
-    code = apply(build_plan(setup or kit_setup(), sessions), sessions, "kit-setup.qa.yaml", out)
+    code = apply(build_plan(setup or full_setup(), sessions), sessions, "full-setup.yaml", out)
     return code, out.getvalue()
 
 
@@ -41,20 +43,20 @@ def run_approve(server: FakeServer, setup=None, answer=lambda prompt: "approve")
     """The owner runs opp approve on the setup file in their own terminal; it must never act as an agent."""
     out = io.StringIO()
     before = len(server.calls)
-    code = approve(setup or kit_setup(), FakeSessions(server), SERVER, ask=answer, out=out, interactive=True)
+    code = approve(setup or full_setup(), FakeSessions(server), SERVER, ask=answer, out=out, interactive=True)
     assert {actor for actor, _, _ in server.calls[before:]} <= {"owner"}, "approve opened an agent credential"
     return code, out.getvalue()
 
 
 class SchemaTests(unittest.TestCase):
     def test_example_matches_the_schema(self):
-        setup = kit_setup()
-        self.assertEqual(setup.data["environment"], "qa")
-        self.assertTrue(setup.spaces["studies"]["pii_free"])
+        setup = full_setup()
+        self.assertEqual(setup.data["environment"], "production")
+        self.assertTrue(setup.spaces["work"]["pii_free"])
 
     def test_missing_variable_is_an_error_not_an_empty_string(self):
-        with self.assertRaisesRegex(SetupError, "KIT_QA_MEMBER_EMAIL"):
-            load(EXAMPLE, {})
+        with self.assertRaisesRegex(SetupError, "MEMBER_EMAIL"):
+            load(FULL_SETUP, {})
 
     def test_unknown_fields_and_bad_credits_are_refused(self):
         with self.assertRaisesRegex(SetupError, "schema"):
@@ -75,46 +77,46 @@ class SchemaTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_plan_from_nothing(self):
         server = FakeServer(signed_in_agents=AGENTS)
-        plan = build_plan(kit_setup(), FakeSessions(server))
+        plan = build_plan(full_setup(), FakeSessions(server))
         self.assertEqual(server.writes(), [], "plan is read-only")
         ops = [(a.op, a.key) for a in plan.ordered()]
-        self.assertEqual(ops[:3], [("create", "space:studies"), ("create", "channel:studies:studies"),
-                                   ("ensure", "member:studies:m***@example.com")])
-        self.assertIn(("follow", "follow:kit:studies/studies"), ops)
-        self.assertIn(("approve", "grant:study-agent"), ops)
+        self.assertEqual(ops[:3], [("create", "space:work"), ("create", "channel:work:tasks"),
+                                   ("ensure", "member:work:m***@example.com")])
+        self.assertIn(("follow", "follow:example-app:work/tasks"), ops)
+        self.assertIn(("approve", "grant:helper-agent"), ops)
         self.assertIn("1 for the owner to approve", render(plan))
 
     def test_plan_on_a_partial_fixture_shows_only_the_gaps(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        plan = build_plan(kit_setup(), FakeSessions(server))
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        plan = build_plan(full_setup(), FakeSessions(server))
         changes = [(a.op, a.key) for a in plan.changes]
         self.assertEqual(changes, [
-            ("create", "channel:studies:studies"),
-            ("follow", "follow:kit:studies/studies"),   # kit follows the Space, not yet the channel
-            ("follow", "follow:study-agent:studies/studies"),
-            ("approve", "grant:study-agent"),            # live grant is 100 / 1000, the file says 100 / 2000
+            ("create", "channel:work:tasks"),
+            ("follow", "follow:example-app:work/tasks"),  # example-app follows the Space, not yet the channel
+            ("follow", "follow:helper-agent:work/tasks"),
+            ("approve", "grant:helper-agent"),             # live grant is 100 / 1000, the file says 100 / 2000
         ])
-        grant = next(a for a in plan.actions if a.key == "grant:study-agent")
+        grant = next(a for a in plan.actions if a.key == "grant:helper-agent")
         self.assertIn("monthly commitment ceiling: '1000' -> '2000'", "\n".join(grant.lines))
 
     def test_personal_space_is_never_matched_and_emails_are_masked(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        text = render(build_plan(kit_setup(), FakeSessions(server)))
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        text = render(build_plan(full_setup(), FakeSessions(server)))
         self.assertNotIn("member@example.com", text)
         self.assertIn("m***@example.com", text)
 
     def test_an_unsigned_agents_follows_are_left_for_it_not_guessed(self):
-        server = FakeServer(signed_in_agents=("kit",))
-        plan = build_plan(kit_setup(), FakeSessions(server))
+        server = FakeServer(signed_in_agents=("example-app",))
+        plan = build_plan(full_setup(), FakeSessions(server))
         self.assertEqual(plan.blocked, [])
-        left = [a for a in plan.actions if a.key == "agent:study-agent"]
+        left = [a for a in plan.actions if a.key == "agent:helper-agent"]
         self.assertEqual([a.op for a in left], ["info"])
         self.assertIn("follows left for the agent", left[0].summary)
-        self.assertIn("opp apply --as-agent study-agent", left[0].summary)
-        self.assertFalse(any(a.actor == "study-agent" for a in plan.actions))
+        self.assertIn("opp apply --as-agent helper-agent", left[0].summary)
+        self.assertFalse(any(a.actor == "helper-agent" for a in plan.actions))
 
     def test_pii_free_mismatch_is_a_conflict_and_apply_writes_nothing(self):
-        server = FakeServer.from_fixture("qa-wrong-pii.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("wrong-pii.json", signed_in_agents=AGENTS)
         code, out = run_apply(server)
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("pii_free", out)
@@ -134,8 +136,8 @@ class ApplyTests(unittest.TestCase):
         _, _, channel_args = server.writes()[1]
         self.assertEqual(channel_args["space_id"], space_id, "the channel uses the Space created in this run")
         follows = [(actor, args["target"]) for actor, tool, args in server.writes() if tool == "space_set_follow"]
-        self.assertEqual(follows, [("kit", {"level": "channel", "channel_id": channel_id}),
-                                   ("study-agent", {"level": "channel", "channel_id": channel_id})])
+        self.assertEqual(follows, [("example-app", {"level": "channel", "channel_id": channel_id}),
+                                   ("helper-agent", {"level": "channel", "channel_id": channel_id})])
         self.assertTrue(server.spaces[0]["pii_free"])
 
     def test_second_apply_writes_nothing(self):
@@ -160,22 +162,22 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual({tool for _, tool, _ in server.writes()}, {"space_add_member"})
 
     def test_idempotency_keys_are_stable_per_setup_and_resource(self):
-        setup = kit_setup()
-        self.assertEqual(idempotency_key(setup, "space:studies"), idempotency_key(kit_setup(), "space:studies"))
-        self.assertNotEqual(idempotency_key(setup, "space:studies"), idempotency_key(setup, "channel:studies:studies"))
-        self.assertTrue(8 <= len(idempotency_key(setup, "space:studies")) <= 200)
+        setup = full_setup()
+        self.assertEqual(idempotency_key(setup, "space:work"), idempotency_key(full_setup(), "space:work"))
+        self.assertNotEqual(idempotency_key(setup, "space:work"), idempotency_key(setup, "channel:work:tasks"))
+        self.assertTrue(8 <= len(idempotency_key(setup, "space:work")) <= 200)
 
     def test_a_retried_apply_replays_the_same_create(self):
         server = FakeServer(signed_in_agents=AGENTS)
-        setup = kit_setup()
+        setup = full_setup()
         plan = build_plan(setup, FakeSessions(server))
-        create = next(a for a in plan.actions if a.key == "space:studies")
+        create = next(a for a in plan.actions if a.key == "space:work")
         assert create.build is not None
         first = create.build(plan.ids)
         server.call("owner", "space_create", first)   # the first attempt landed but its answer was lost
         server.spaces.clear()                           # ...and isn't listed yet
         plan = build_plan(setup, FakeSessions(server))
-        build = next(a for a in plan.actions if a.key == "space:studies").build
+        build = next(a for a in plan.actions if a.key == "space:work").build
         assert build is not None
         again = build(plan.ids)
         self.assertEqual(first["idempotency_key"], again["idempotency_key"])
@@ -184,8 +186,8 @@ class ApplyTests(unittest.TestCase):
 REVOKE = ('grant:\n      per_task_max_credits: "100"\n      monthly_commitment_max_credits: "2000"', "grant: null")
 
 
-def kit_with(*replacements: tuple[str, str]):
-    text = EXAMPLE.read_text()
+def full_setup_with(*replacements: tuple[str, str]):
+    text = FULL_SETUP.read_text()
     for old, new in replacements:
         assert old in text, old
         text = text.replace(old, new)
@@ -194,8 +196,8 @@ def kit_with(*replacements: tuple[str, str]):
 
 class OwnerApprovalTests(unittest.TestCase):
     def test_apply_sends_none_of_the_plans_owner_approvals(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        plan = build_plan(kit_setup(), FakeSessions(server))
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        plan = build_plan(full_setup(), FakeSessions(server))
         owner_only = {(a.tool, json.dumps(a.build(plan.ids), sort_keys=True)) for a in plan.approvals
                       if a.tool and a.build}
         self.assertTrue(owner_only)
@@ -203,21 +205,22 @@ class OwnerApprovalTests(unittest.TestCase):
         self.assertEqual(code, EXIT_APPROVALS_PENDING)
         sent = {(tool, json.dumps(args, sort_keys=True)) for _, tool, args in server.calls}
         self.assertFalse(owner_only & sent)
-        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "1000")
-        self.assertIn("opp approve kit-setup.qa.yaml", out)
+        self.assertEqual(server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"], "1000")
+        self.assertIn("opp approve full-setup.yaml", out)
 
     def test_approve_refuses_without_an_interactive_terminal(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
         out = io.StringIO()
-        code = approve(kit_setup(), FakeSessions(server), SERVER, ask=lambda _: "approve", out=out, interactive=False)
+        code = approve(full_setup(), FakeSessions(server), SERVER, ask=lambda _: "approve", out=out, interactive=False)
         self.assertEqual((code, server.calls), (EXIT_ERROR, []))
 
     def test_approve_names_the_server_and_the_signed_in_owner_first(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
         _, shown = run_approve(server, answer=lambda _: "skip")
         first = shown.splitlines()[:4]
-        self.assertEqual(first, [f"O++ server:  {SERVER}", "From --var:  KIT_QA_MEMBER_EMAIL -> spaces.studies.members[0].email",
-                                 "From --var:  STUDY_AGENT_REGISTRATION_ID -> agents.study-agent.registration_id",
+        self.assertEqual(first, [f"O++ server:  {SERVER}",  # --var names in name order
+                                 "From --var:  HELPER_AGENT_REGISTRATION_ID -> agents.helper-agent.registration_id",
+                                 "From --var:  MEMBER_EMAIL -> spaces.work.members[0].email",
                                  "Signed in as 'Account Owner' <owner@example.com>"])
 
     def test_the_readme_approve_command_parses(self):
@@ -225,7 +228,7 @@ class OwnerApprovalTests(unittest.TestCase):
         from opp_cli.main import parser
         line = next(l for l in (REPO / "cli" / "README.md").read_text().splitlines() if l.startswith("opp approve --server"))
         args = parser().parse_args(shlex.split(line)[1:])
-        self.assertEqual((args.command, args.server, args.file), ("approve", SERVER, "examples/kit-setup.qa.yaml"))
+        self.assertEqual((args.command, args.server, args.file), ("approve", SERVER, "examples/starter.yaml"))
         self.assertEqual(parser().parse_args(["--server", SERVER, "plan", "f.yaml"]).server, SERVER)
 
     def test_approve_never_takes_the_server_from_the_setup_file(self):
@@ -240,20 +243,20 @@ class OwnerApprovalTests(unittest.TestCase):
             self.assertIn("--server or OPP_SERVER", err.getvalue())
 
     def test_owner_can_skip_or_approve_each_change(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
         run_approve(server, answer=lambda _: "yes")
-        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "1000", "only 'approve' approves")
+        self.assertEqual(server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"], "1000", "only 'approve' approves")
         self.assertEqual(run_approve(server)[0], EXIT_OK)
-        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "2000")
+        self.assertEqual(server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"], "2000")
         code, shown = run_approve(server)
         self.assertEqual(code, EXIT_OK)
         self.assertIn("Nothing for the owner to approve", shown)
 
     def test_the_prompt_shows_the_agent_its_registration_and_every_term_live_and_new(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        server.grants["agent_reg_studyagent"]["committed_credits"] = "12.5"
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        server.grants["agent_reg_helperagent"]["committed_credits"] = "12.5"
         _, shown = run_approve(server, answer=lambda _: "skip")
-        for text in ("SET the spending grant of linked agent 'study-agent', registration agent_reg_studyagent "
+        for text in ("SET the spending grant of linked agent 'helper-agent', registration agent_reg_helperagent "
                      "(named in the setup file)",
                      "per-Task maximum:           '100' -> '100'",
                      "monthly commitment ceiling: '1000' -> '2000'",
@@ -262,53 +265,53 @@ class OwnerApprovalTests(unittest.TestCase):
 
     def test_the_grant_goes_to_the_named_registration_without_any_agent_sign_in(self):
         """The owner's terminal has no agent credentials (another OS user or device): nothing changes."""
-        server = FakeServer.from_fixture("qa-partial.json")  # no agent is signed in here
+        server = FakeServer.from_fixture("partial.json")  # no agent is signed in here
         code, shown = run_approve(server)
         self.assertEqual(code, EXIT_OK, shown)
         self.assertNotIn("opp agent login", shown)
-        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "2000")
+        self.assertEqual(server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"], "2000")
 
     def test_an_agent_signed_in_as_another_registration_is_a_conflict_for_plan_and_apply(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        setup = parse(EXAMPLE.read_text(), {**VARIABLES, "STUDY_AGENT_REGISTRATION_ID": "agent_reg_someoneelse"})
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        setup = parse(FULL_SETUP.read_text(), {**VARIABLES, "HELPER_AGENT_REGISTRATION_ID": "agent_reg_someoneelse"})
         plan = build_plan(setup, FakeSessions(server))
-        self.assertIn("agent 'study-agent' here is signed in as agent_reg_studyagent", render(plan))
+        self.assertIn("agent 'helper-agent' here is signed in as agent_reg_helperagent", render(plan))
         self.assertEqual(run_apply(server, setup=setup)[0], EXIT_ERROR)
         self.assertEqual(server.writes(), [])
 
     def test_a_grant_needs_a_registration_in_the_file(self):
         with self.assertRaisesRegex(SetupError, "registration_id"):
-            parse(EXAMPLE.read_text().replace('    registration_id: "${STUDY_AGENT_REGISTRATION_ID}"\n', ""), VARIABLES)
+            parse(FULL_SETUP.read_text().replace('    registration_id: "${HELPER_AGENT_REGISTRATION_ID}"\n', ""), VARIABLES)
 
     def test_a_cap_cut_is_computed_live_and_sent_as_shown(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        cut = kit_with(('per_task_max_credits: "100"', 'per_task_max_credits: "10"'),
-                       ('monthly_commitment_max_credits: "2000"', 'monthly_commitment_max_credits: "500"'))
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        cut = full_setup_with(('per_task_max_credits: "100"', 'per_task_max_credits: "10"'),
+                              ('monthly_commitment_max_credits: "2000"', 'monthly_commitment_max_credits: "500"'))
         self.assertEqual(run_apply(server, setup=cut)[0], EXIT_APPROVALS_PENDING)
         code, shown = run_approve(server, setup=cut)
         self.assertEqual(code, EXIT_OK)
         self.assertIn("monthly commitment ceiling: '1000' -> '500'", shown)
-        grant = server.grants["agent_reg_studyagent"]
+        grant = server.grants["agent_reg_helperagent"]
         self.assertEqual((grant["per_task_max_credits"], grant["monthly_commitment_max_credits"]), ("10", "500"))
 
     def test_a_revoke_needs_no_agent_and_a_revoked_grant_reads_as_revoked(self):
-        server = FakeServer.from_fixture("qa-partial.json")
-        server.grants["agent_reg_studyagent"]["committed_credits"] = "7"
-        revoke = kit_with(REVOKE)
+        server = FakeServer.from_fixture("partial.json")
+        server.grants["agent_reg_helperagent"]["committed_credits"] = "7"
+        revoke = full_setup_with(REVOKE)
         code, shown = run_approve(server, setup=revoke)
         self.assertEqual(code, EXIT_OK, shown)
-        self.assertIn("REVOKE the spending grant of linked agent 'study-agent', registration agent_reg_studyagent", shown)
+        self.assertIn("REVOKE the spending grant of linked agent 'helper-agent', registration agent_reg_helperagent", shown)
         self.assertIn("per-Task maximum:           '100' -> revoked", shown)
-        self.assertFalse(server.grants["agent_reg_studyagent"]["active"])
+        self.assertFalse(server.grants["agent_reg_helperagent"]["active"])
         _, shown = run_approve(server, answer=lambda _: "skip")  # the file grants again; the live grant is revoked
         self.assertIn("per-Task maximum:           revoked -> '100'", shown)
         self.assertIn("committed this month:       '7'", shown)
 
     def test_a_grant_that_moves_after_it_was_shown_is_not_sent(self):
-        server = FakeServer.from_fixture("qa-partial.json")
+        server = FakeServer.from_fixture("partial.json")
 
         def moved(_):
-            server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"] = "5000"
+            server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"] = "5000"
             return "approve"
 
         code, shown = run_approve(server, answer=moved)
@@ -317,10 +320,10 @@ class OwnerApprovalTests(unittest.TestCase):
         self.assertFalse(any(tool == "agent_grant_set" for _, tool, _ in server.calls))
 
     def test_an_expired_agent_sign_in_leaves_its_follows_to_it_and_the_owners_grant_still_works(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
-        server.expired_sign_ins.add("study-agent")
-        plan = build_plan(kit_setup(), FakeSessions(server))
-        self.assertIn("follows left for the agent: 'study-agent'", render(plan))
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
+        server.expired_sign_ins.add("helper-agent")
+        plan = build_plan(full_setup(), FakeSessions(server))
+        self.assertIn("follows left for the agent: 'helper-agent'", render(plan))
         server.expired_sign_ins.clear()
         self.assertEqual(run_approve(server)[0], EXIT_OK)
 
@@ -340,13 +343,13 @@ HOSTED = """
 version: 1
 environment: qa
 spaces:
-  studies: {title: Studies, pii_free: true}
+  work: {title: Work, pii_free: true}
 hosted_agents:
-  study-curator:
+  task-curator:
     agent: research
-    request: Curate finished studies into knowledge.
-    read_spaces: [studies]
-    write_spaces: [studies]
+    request: Curate finished tasks into knowledge.
+    read_spaces: [work]
+    write_spaces: [work]
     retention: findings
     continuation:
       enabled: true
@@ -402,7 +405,7 @@ class HostedAgentTests(unittest.TestCase):
         server = FakeServer()
         run_apply(server, setup=hosted())
         _, shown = run_approve(server, setup=hosted(), answer=lambda _: "skip")
-        for text in ("ENABLE hosted continuation of 'study-curator'", "live continuation now: never enabled", "live revision 1",
+        for text in ("ENABLE hosted continuation of 'task-curator'", "live continuation now: never enabled", "live revision 1",
                      "per-Task maximum:           off -> '20'", "total commitment ceiling:   off -> '200'",
                      "accepted rate card:         off -> 'rc_test'", "'2026-12-31T00:00:00.000Z'",
                      "quiet review interval (s):  off -> off", '"timeout_seconds": 900',
@@ -443,7 +446,7 @@ class HostedAgentTests(unittest.TestCase):
         server = self.enabled()
         lowered = hosted(**{'per_task_max_credits: "20"': 'per_task_max_credits: "5"', '"200"': '"50"',
                             "2026-12-31": "2026-12-20"})
-        self.assertIn("change hosted continuation for 'study-curator' at 5", render(build_plan(lowered, FakeSessions(server))))
+        self.assertIn("change hosted continuation for 'task-curator' at 5", render(build_plan(lowered, FakeSessions(server))))
         code, _ = run_apply(server, setup=lowered)
         self.assertEqual((code, server.writes()), (EXIT_APPROVALS_PENDING, []))
         code, shown = run_approve(server, setup=lowered)
@@ -472,7 +475,7 @@ class HostedAgentTests(unittest.TestCase):
         server = self.enabled(hosted(with_quiet))
         self.assertEqual(server.setups[0]["subscription"]["quiet_review_interval_seconds"], 3600)
         plan = build_plan(hosted(), FakeSessions(server))
-        self.assertEqual([a.key for a in plan.approvals], ["hosted:study-curator:continuation"])
+        self.assertEqual([a.key for a in plan.approvals], ["hosted:task-curator:continuation"])
         code, shown = run_approve(server, setup=hosted())
         self.assertEqual(code, 0)
         self.assertIn("quiet review interval (s):  3600 -> off", shown)
@@ -482,7 +485,7 @@ class HostedAgentTests(unittest.TestCase):
 
     def test_a_running_task_fails_only_that_change_and_says_to_stop_it(self):
         server = self.enabled(hosted(HOSTED + AGENT_GRANT))
-        server.signed_in.add("study-agent")
+        server.signed_in.add("helper-agent")
         server.setups[0]["subscription"]["current_task_id"] = "task_running"
         server.tasks["task_running"] = "running"
         lowered = hosted(HOSTED + AGENT_GRANT.replace('"2000"', '"3000"'), **{'"200"': '"100"'})
@@ -490,7 +493,7 @@ class HostedAgentTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("current Task is still running; stop that Task first, then run opp approve again", shown)
         self.assertEqual(server.setups[0]["subscription"]["total_commitment_max_credits"], "200")
-        self.assertEqual(server.grants["agent_reg_studyagent"]["monthly_commitment_max_credits"], "3000",
+        self.assertEqual(server.grants["agent_reg_helperagent"]["monthly_commitment_max_credits"], "3000",
                          "the grant in the same run was still sent")
 
     def test_a_finished_task_does_not_block_a_change(self):
@@ -505,7 +508,7 @@ class HostedAgentTests(unittest.TestCase):
         server = self.enabled()  # 35 Credits committed
         below = hosted(**{'"200"': '"30"'})
         plan = build_plan(below, FakeSessions(server))
-        self.assertEqual([a.op for a in plan.actions if a.key.startswith("hosted:study-curator:")], ["blocked"])
+        self.assertEqual([a.op for a in plan.actions if a.key.startswith("hosted:task-curator:")], ["blocked"])
         self.assertIn("set continuation.enabled: false and run opp approve", render(plan))
         code, shown = run_approve(server, setup=below)
         self.assertEqual(code, 1)
@@ -517,7 +520,7 @@ class HostedAgentTests(unittest.TestCase):
         off = hosted(**{"enabled: true": "enabled: false"})
         code, shown = run_approve(server, setup=off)
         self.assertEqual(code, 0)
-        self.assertIn("DISABLE hosted continuation of 'study-curator'", shown)
+        self.assertIn("DISABLE hosted continuation of 'task-curator'", shown)
         self.assertIn("note: disabling also cancels the continuation's running Task, if there is one", shown)
         self.assertFalse(server.setups[0].get("subscription", {}).get("enabled"))
 
@@ -528,7 +531,7 @@ class HostedAgentTests(unittest.TestCase):
         self.assertIn(warning, render(build_plan(changed, FakeSessions(server))))
         code, out = run_apply(server, setup=changed)
         self.assertEqual(code, EXIT_APPROVALS_PENDING)
-        self.assertIn(f"done: update hosted setup 'study-curator' configuration ({warning})", out)
+        self.assertIn(f"done: update hosted setup 'task-curator' configuration ({warning})", out)
         self.assertEqual(self.configure_actions(server), ["update"])
         self.assertFalse(server.setups[0]["subscription"]["enabled"])
         code, shown = run_approve(server, setup=changed)
@@ -538,8 +541,8 @@ class HostedAgentTests(unittest.TestCase):
 
 
 AGENT_GRANT = """agents:
-  study-agent:
-    registration_id: agent_reg_studyagent
+  helper-agent:
+    registration_id: agent_reg_helperagent
     grant:
       per_task_max_credits: "100"
       monthly_commitment_max_credits: "2000"
@@ -596,11 +599,11 @@ class SetupFileBoundaryTests(unittest.TestCase):
         self.assertEqual(shown.splitlines()[1], "From --var:  GITHUB_TOKEN -> spaces.notes.purpose")
 
     def test_the_server_comes_only_from_the_command_line_and_a_different_one_in_the_file_is_refused(self):
-        production = NOTES + "server: https://agent.syntropi.ai/mcp\nenvironment: qa\n"
+        elsewhere = NOTES + f"server: {OTHER_SERVER}\nenvironment: qa\n"
         for command in ("plan", "apply", "approve"):
             fake = FakeServer()
-            assert_refused(self, "--server or OPP_SERVER", fake, [command, "FILE"], production)
-            assert_refused(self, "the setup file is for https://agent.syntropi.ai/mcp.*nothing was sent", fake, [command, "--server", SERVER, "FILE"], production)
+            assert_refused(self, "--server or OPP_SERVER", fake, [command, "FILE"], elsewhere)
+            assert_refused(self, "the setup file is for https://other.example/mcp.*nothing was sent", fake, [command, "--server", SERVER, "FILE"], elsewhere)
             self.assertEqual(fake.calls, [], command)
         code, out, _ = run_main(FakeServer(), ["plan", "FILE"], NOTES.replace("${GITHUB_TOKEN:-none}", "n") +
                                 f"server: {SERVER}\n", {"OPP_SERVER": SERVER})
@@ -623,7 +626,7 @@ class SetupFileBoundaryTests(unittest.TestCase):
         from opp_cli import main as cli
         from opp_cli._client import InputValidationError, OppToolError
         from opp_client import OppTransportError
-        unsafe = "~/.config/opp/credentials/qa must be yours with mode 0700; fix it or set OPP_CONFIG_DIR."
+        unsafe = "~/.config/opp/credentials/agent.syntropi.ai must be yours with mode 0700; fix it or set OPP_CONFIG_DIR."
         for error, line in ((OppToolError("internal_error", "Try again."), "opp: internal_error: Try again.\n"),
                             (OppTransportError("outcome_unknown", "Connection cut. The request may have run, so it was "
                                                "not repeated."), "opp: outcome_unknown: Connection cut. The request may "
@@ -649,11 +652,11 @@ class HostedConfigurationTests(unittest.TestCase):
         return server
 
     def test_a_block_scalar_request_matches_after_apply_and_never_cancels_the_task(self):
-        block = hosted(**{"request: Curate finished studies into knowledge.":
-                          "request: |\n      Curate finished studies into knowledge.\n      Post a summary.\n"})
+        block = hosted(**{"request: Curate finished tasks into knowledge.":
+                          "request: |\n      Curate finished tasks into knowledge.\n      Post a summary.\n"})
         server = self.enabled(block)
         self.assertEqual(server.setups[0]["configuration"]["request"],
-                         "Curate finished studies into knowledge.\nPost a summary.")
+                         "Curate finished tasks into knowledge.\nPost a summary.")
         for _ in range(3):
             self.assertEqual(run_apply(server, setup=block)[0], EXIT_OK)
             _, shown = run_approve(server, setup=block)
@@ -662,13 +665,13 @@ class HostedConfigurationTests(unittest.TestCase):
         self.assertTrue(server.setups[0]["subscription"]["enabled"])
 
     def test_removing_post_spaces_revokes_them_with_a_per_field_diff(self):
-        posting = hosted(**{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+        posting = hosted(**{"write_spaces: [work]": "write_spaces: [work]\n    post_spaces: [work]"})
         server = self.enabled(posting)
-        studies = server.spaces[0]["space_id"]
-        self.assertEqual(server.setups[0]["configuration"]["discussion"]["private_post_space_ids"], [studies])
+        work = server.spaces[0]["space_id"]
+        self.assertEqual(server.setups[0]["configuration"]["discussion"]["private_post_space_ids"], [work])
         shown = render(build_plan(hosted(), FakeSessions(server)))
-        self.assertIn(f"~ update hosted setup 'study-curator' configuration (O++ turns its enabled continuation off", shown)
-        self.assertIn(f"discussion:                 {{'private_post_space_ids': ['{studies}'], ", shown)
+        self.assertIn(f"~ update hosted setup 'task-curator' configuration (O++ turns its enabled continuation off", shown)
+        self.assertIn(f"discussion:                 {{'private_post_space_ids': ['{work}'], ", shown)
         self.assertIn("-> off", shown)
         run_apply(server, setup=hosted())
         self.assertNotIn("discussion", server.setups[0]["configuration"])
@@ -689,13 +692,13 @@ class HostedConfigurationTests(unittest.TestCase):
 
 class ApproveExitTests(unittest.TestCase):
     def test_a_skipped_change_leaves_approve_unfinished(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
         code, shown = run_approve(server, answer=lambda _: "skip")
         self.assertEqual(code, EXIT_APPROVALS_PENDING)
         self.assertIn("change(s) skipped; they are still waiting", shown)
 
     def test_ctrl_d_at_the_prompt_skips_the_rest_without_a_traceback(self):
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
 
         def eof(_):
             raise EOFError
@@ -706,26 +709,26 @@ class ApproveExitTests(unittest.TestCase):
 
 
 class FollowUpTests(unittest.TestCase):
-    """95bd's PASS at 09329782: fix-forward SHOULDs and NITs."""
+    """Header lines file text can't forge, hosted setups a file can't express, and one-line refusals."""
 
     def test_file_text_cant_rewrite_the_server_and_var_lines(self):
-        forged = "\\e[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n"
+        forged = "\\e[2A\\rO++ server:  https://other.example/mcp\\n"
         assert_refused(self, "environment", FakeServer(), ["plan", "--server", SERVER, "FILE"], f'version: 1\nenvironment: "{forged}"\n')
         member = f'version: 1\nspaces:\n  notes:\n    title: Notes\n    members: [{{email: "a@x{forged}"}}]\n'
-        code, out, _ = run_main(FakeServer(), ["plan", "--server", "https://agent.syntropi.ai/mcp", "FILE"], member)
+        code, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, "FILE"], member)
         self.assertEqual(code, 2)
         self.assertNotIn("\x1b", out)
         self.assertEqual([line for line in out.splitlines() if line.startswith(("O++ server:", "From --var:"))],
-                         ["O++ server:  https://agent.syntropi.ai/mcp", "From --var:  none"])
-        self.assertIn("ensure member 'a***@x\\x1b[2A\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\n'", out)
+                         [f"O++ server:  {SERVER}", "From --var:  none"])
+        self.assertIn("ensure member 'a***@x\\x1b[2A\\rO++ server:  https://other.example/mcp\\n'", out)
 
     def test_hosted_setups_a_file_cant_express_are_refused_at_load(self):
         with self.assertRaisesRegex(SetupError, "'curator' is not one of"):
             hosted(**{"agent: research": "agent: curator"})
-        two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
-        with self.assertRaisesRegex(SetupError, "writing or posting in 'studies' while reading \\['notes'\\].*agent_configure over your own MCP "
+        two = "spaces:\n  work: {title: Work, pii_free: true}\n  notes: {title: Notes}"
+        with self.assertRaisesRegex(SetupError, "writing or posting in 'work' while reading \\['notes'\\].*agent_configure over your own MCP "
                                     "sign-in, with cross_space_disclosure"):
-            hosted(**{"spaces:\n  studies: {title: Studies, pii_free: true}": two, "read_spaces: [studies]": "read_spaces: [studies, notes]"})
+            hosted(**{"spaces:\n  work: {title: Work, pii_free: true}": two, "read_spaces: [work]": "read_spaces: [work, notes]"})
 
     def test_the_fake_refuses_what_o_plus_plus_refuses(self):
         server = FakeServer()
@@ -739,11 +742,11 @@ class FollowUpTests(unittest.TestCase):
                                                  "configuration": {**configuration, **change}, "idempotency_key": "k" * 16})
 
     def test_a_padded_hosted_setup_name_is_refused(self):
-        with self.assertRaisesRegex(SetupError, "hosted_agents\\['study-curator '\\]: O\\+\\+ trims"):
-            hosted(**{"  study-curator:": '  "study-curator ":'})
+        with self.assertRaisesRegex(SetupError, "hosted_agents\\['task-curator '\\]: O\\+\\+ trims"):
+            hosted(**{"  task-curator:": '  "task-curator ":'})
 
     def test_a_hosted_setup_without_retention_matches_o_plus_pluss_default(self):
-        plain = hosted(**{"    write_spaces: [studies]\n    retention: findings\n": ""})
+        plain = hosted(**{"    write_spaces: [work]\n    retention: findings\n": ""})
         server = FakeServer()
         run_apply(server, setup=plain)
         self.assertEqual(server.setups[0]["configuration"]["retention"], "delete")
@@ -768,8 +771,7 @@ class FollowUpTests(unittest.TestCase):
 
 
 
-FORGED_NAME = "w\x1b[1A\x1b[2K\rO++ server:  https://qa.agent.syntropi.ai/mcp\nFrom --var:  TEAM -> hosted_agents.w"
-PRODUCTION = "https://agent.syntropi.ai/mcp"
+FORGED_NAME = "w\x1b[1A\x1b[2K\rO++ server:  https://other.example/mcp\nFrom --var:  TEAM -> hosted_agents.w"
 
 
 def yaml_quoted(text: str) -> str:
@@ -782,29 +784,29 @@ def yaml_quoted(text: str) -> str:
 
 
 def forged_hosted(name: str = FORGED_NAME) -> str:
-    return ("version: 1\nspaces:\n  studies: {title: Studies}\nhosted_agents:\n  " + yaml_quoted(name) +
-            ":\n    agent: research\n    request: \"Weekly digest for ${TEAM}\"\n    read_spaces: [studies]\n")
+    return ("version: 1\nspaces:\n  work: {title: Work}\nhosted_agents:\n  " + yaml_quoted(name) +
+            ":\n    agent: research\n    request: \"Weekly digest for ${TEAM}\"\n    read_spaces: [work]\n")
 
 
 class TerminalSafetyTests(unittest.TestCase):
-    """95bd's FIX FIRST on #13: no file or server text may redraw the O++ server / From --var lines."""
+    """No file or server text may redraw the O++ server / From --var lines."""
 
     def assert_headers_exact(self, out: str, team_path: str) -> None:
         lines = out.splitlines()
-        self.assertEqual(lines[0], f"O++ server:  {PRODUCTION}")
+        self.assertEqual(lines[0], f"O++ server:  {SERVER}")
         self.assertEqual(lines[1], f"From --var:  TEAM -> {team_path}")
         self.assertEqual(sum(line.startswith(("O++ server:", "From --var:")) for line in lines), 2, out)
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\r", out)
 
     def test_a_hosted_name_with_control_characters_is_refused_at_load(self):
-        err = assert_refused(self, "schema", FakeServer(), ["plan", "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"],
+        err = assert_refused(self, "schema", FakeServer(), ["plan", "--server", SERVER, "--var", "TEAM=ops", "FILE"],
                              forged_hosted())
         self.assertNotIn("\x1b", err)
         for name in ("a\u202eb", "a\u2066b", "a\u061cb", "a\u200fb", "a\x85b", "a\x7fb", "a\u2028b", "a\x07b"):
             with self.assertRaisesRegex(SetupError, "schema"):
                 parse(forged_hosted(name), {"TEAM": "ops"})
-        # What O++ and the website accept, joiners, tags and soft hyphens included (95bd's probe names).
+        # What O++ and the website accept, joiners, tags and soft hyphens included.
         for name in ("weekly digest – ops", "Research \U0001f469\u200d\U0001f4bb", "Pride \U0001f3f3\ufe0f\u200d\U0001f308",
                      "\u06af\u0632\u0627\u0631\u0634\u200c\u0647\u0627\u06cc \u0647\u0641\u062a\u06af\u06cc",
                      "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f", "co\u00adop"):
@@ -831,29 +833,29 @@ class TerminalSafetyTests(unittest.TestCase):
         with mock.patch.object(setup_file, "schema", lambda: loose):
             for command in ("plan", "apply"):
                 fake = FakeServer()
-                _, out, _ = run_main(fake, [command, "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"], forged_hosted())
+                _, out, _ = run_main(fake, [command, "--server", SERVER, "--var", "TEAM=ops", "FILE"], forged_hosted())
                 self.assert_headers_exact(out, team_path)
             setup = parse(forged_hosted(), {"TEAM": "ops"})
         self.assertEqual(fake.setups[0]["name"], FORGED_NAME, "values sent to O++ stay byte-exact")
         out = io.StringIO()
         from opp_cli.display import SafeText
-        approve(setup, FakeSessions(fake), PRODUCTION, ask=lambda _: "skip", out=SafeText(out), interactive=True)  # type: ignore[arg-type]
+        approve(setup, FakeSessions(fake), SERVER, ask=lambda _: "skip", out=SafeText(out), interactive=True)  # type: ignore[arg-type]
         self.assert_headers_exact(out.getvalue(), team_path)
 
     def test_a_server_message_with_control_characters_prints_as_one_plain_line(self):
         fake = FakeServer()
-        hostile = OppToolError("internal_error", "boom\x1b[2K\rO++ server:  https://qa.agent.syntropi.ai/mcp\nmore")
+        hostile = OppToolError("internal_error", "boom\x1b[2K\rO++ server:  https://other.example/mcp\nmore")
         with mock.patch.object(fake, "agent_list", side_effect=hostile):
-            code, out, err = run_main(fake, ["plan", "--server", PRODUCTION, "--var", "TEAM=ops", "FILE"],
+            code, out, err = run_main(fake, ["plan", "--server", SERVER, "--var", "TEAM=ops", "FILE"],
                                       forged_hosted("weekly"))
         self.assertEqual(code, EXIT_ERROR)
-        self.assertEqual(err, "opp: internal_error: boom\\x1b[2K\\rO++ server:  https://qa.agent.syntropi.ai/mcp\\nmore\n")
-        self.assertEqual(out.splitlines()[0], f"O++ server:  {PRODUCTION}")
+        self.assertEqual(err, "opp: internal_error: boom\\x1b[2K\\rO++ server:  https://other.example/mcp\\nmore\n")
+        self.assertEqual(out.splitlines()[0], f"O++ server:  {SERVER}")
 
     def test_space_lists_o_plus_plus_refuses_are_refused(self):
-        for lists in ("read_spaces: []", "read_spaces: [studies, studies]"):
+        for lists in ("read_spaces: []", "read_spaces: [work, work]"):
             with self.assertRaisesRegex(SetupError, "schema"):
-                hosted(**{"read_spaces: [studies]": lists})
+                hosted(**{"read_spaces: [work]": lists})
         server = FakeServer()
         run_apply(server, setup=hosted())
         configuration = {**server.setups[0]["configuration"]}
@@ -866,39 +868,39 @@ class TerminalSafetyTests(unittest.TestCase):
         server = FakeServer()
         run_apply(server, setup=hosted())
         server.setups.append({**copy.deepcopy(server.setups[0]), "id": "00000000-0000-4000-8000-00000000ffff"})
-        with self.assertRaisesRegex(SystemExit, "hosted_agents\\['study-curator'\\]: 2 hosted setups on O\\+\\+ are named "
-                                    "'study-curator'.*00000000-0000-4000-8000-00000000ffff"):
+        with self.assertRaisesRegex(SystemExit, "hosted_agents\\['task-curator'\\]: 2 hosted setups on O\\+\\+ are named "
+                                    "'task-curator'.*00000000-0000-4000-8000-00000000ffff"):
             build_plan(hosted(), FakeSessions(server))
 
 
 
-class RoundThreeTests(unittest.TestCase):
-    """95bd's FIX FIRST round 3 on #13 (6a530df0)."""
+class ConsentAndRecreateTests(unittest.TestCase):
+    """Hosted setups that need no consent, re-creation after a website delete, and output edge cases."""
 
     def test_setups_that_need_no_disclosure_consent_load(self):
         """O++ needs consent only for a read Space and a write/post Space that differ."""
-        two = "spaces:\n  studies: {title: Studies, pii_free: true}\n  notes: {title: Notes}"
-        reads_both = {"spaces:\n  studies: {title: Studies, pii_free: true}": two,
-                      "read_spaces: [studies]": "read_spaces: [studies, notes]"}
-        read_only = hosted(**reads_both, **{"    write_spaces: [studies]\n    retention: findings\n": ""})
-        self.assertEqual(read_only.hosted_agents["study-curator"]["read_spaces"], ["studies", "notes"])
+        two = "spaces:\n  work: {title: Work, pii_free: true}\n  notes: {title: Notes}"
+        reads_both = {"spaces:\n  work: {title: Work, pii_free: true}": two,
+                      "read_spaces: [work]": "read_spaces: [work, notes]"}
+        read_only = hosted(**reads_both, **{"    write_spaces: [work]\n    retention: findings\n": ""})
+        self.assertEqual(read_only.hosted_agents["task-curator"]["read_spaces"], ["work", "notes"])
         server = FakeServer()  # the fake applies O++'s consent rule, so this also shows O++ takes the setup
         run_apply(server, setup=read_only)
         run_approve(server, setup=read_only)
         self.assertEqual(build_plan(read_only, FakeSessions(server)).changes, [])
-        one_space = hosted(**{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
-        self.assertEqual(one_space.hosted_agents["study-curator"]["post_spaces"], ["studies"])
+        one_space = hosted(**{"write_spaces: [work]": "write_spaces: [work]\n    post_spaces: [work]"})
+        self.assertEqual(one_space.hosted_agents["task-curator"]["post_spaces"], ["work"])
         with self.assertRaisesRegex(SetupError, "reading \\['notes'\\].*cross_space_disclosure"):
-            hosted(**reads_both, **{"write_spaces: [studies]": "write_spaces: [studies]\n    post_spaces: [studies]"})
+            hosted(**reads_both, **{"write_spaces: [work]": "write_spaces: [work]\n    post_spaces: [work]"})
 
     def test_a_setup_deleted_in_the_website_is_created_again_from_the_same_file(self):
         server = FakeServer()
         run_apply(server, setup=hosted())
         server.delete_setup(server.setups[0]["id"])
-        self.assertIn("+ create hosted research setup 'study-curator'", render(build_plan(hosted(), FakeSessions(server))))
+        self.assertIn("+ create hosted research setup 'task-curator'", render(build_plan(hosted(), FakeSessions(server))))
         code, out = run_apply(server, setup=hosted())
         self.assertEqual(code, EXIT_APPROVALS_PENDING, out)
-        self.assertEqual([s["name"] for s in server.setups], ["study-curator"])
+        self.assertEqual([s["name"] for s in server.setups], ["task-curator"])
         run_approve(server, setup=hosted())
         self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
 
@@ -916,20 +918,20 @@ class RoundThreeTests(unittest.TestCase):
         with mock.patch.object(cli._client, "agent_transport", return_value=object()), \
                 mock.patch.object(agent, "serve_stdio", lambda name, transport, stdin, stdout: seen.update(out=stdout)), \
                 mock.patch("sys.stdout", raw):
-            self.assertEqual(cli.main(["--server", SERVER, "agent", "mcp", "kit"]), EXIT_OK)
+            self.assertEqual(cli.main(["--server", SERVER, "agent", "mcp", "example-app"]), EXIT_OK)
         self.assertIs(seen["out"], raw)
         self.assertNotIsInstance(seen["out"], SafeText)
 
     def test_a_closed_stream_is_left_closed_instead_of_crashing(self):
         from opp_cli import main as cli
         with mock.patch("sys.stderr", None), mock.patch("sys.stdout", io.StringIO()) as out:
-            self.assertEqual(cli.main(["validate", str(EXAMPLE), "--var", "KIT_QA_MEMBER_EMAIL=m@example.com",
-                                       "--var", "STUDY_AGENT_REGISTRATION_ID=agent_reg_x"]), EXIT_OK)
+            self.assertEqual(cli.main(["validate", str(FULL_SETUP), "--var", "MEMBER_EMAIL=m@example.com",
+                                       "--var", "HELPER_AGENT_REGISTRATION_ID=agent_reg_x"]), EXIT_OK)
         self.assertIn("valid", out.getvalue())
 
     def test_a_refusal_message_with_a_newline_stays_on_its_line(self):
         server = FakeServer()
-        hostile = OppToolError("internal_error", "boom\nO++ server:  https://qa.agent.syntropi.ai/mcp")
+        hostile = OppToolError("internal_error", "boom\nO++ server:  https://other.example/mcp")
         with mock.patch.object(server, "space_create", side_effect=hostile):
             code, out = run_apply(server, setup=parse(NOTES, {}))
         self.assertEqual(code, EXIT_ERROR)
@@ -945,53 +947,53 @@ class OwnerSignedOut(FakeSessions):
         raise OppAuthError("not_signed_in", "No owner sign-in here.")
 
 
-KIT_VARS = ["--var", "KIT_QA_MEMBER_EMAIL=member@example.com", "--var", "STUDY_AGENT_REGISTRATION_ID=agent_reg_studyagent"]
+FULL_SETUP_VARS = ["--var", "MEMBER_EMAIL=member@example.com", "--var", "HELPER_AGENT_REGISTRATION_ID=agent_reg_helperagent"]
 
 
 class AgentOwnFollowsTests(unittest.TestCase):
-    """95bd's #14 review: owner and agents keep separate config directories, and setup still finishes."""
+    """Owner and agents keep separate config directories, and setup still finishes."""
 
     def test_the_owners_apply_leaves_follows_to_agents_not_signed_in_there(self):
         fake = FakeServer()  # no agent signed in under the owner's config directory
-        code, out, _ = run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, *FULL_SETUP_VARS, "FILE"], FULL_SETUP.read_text())
         self.assertEqual(code, EXIT_APPROVALS_PENDING, out)  # per plan: the grant waits for the owner, nothing failed
-        self.assertIn("follows left for the agent: 'kit'", out)
-        self.assertIn("opp apply --as-agent study-agent", out)
+        self.assertIn("follows left for the agent: 'example-app'", out)
+        self.assertIn("opp apply --as-agent helper-agent", out)
         self.assertFalse(any(tool == "space_set_follow" for _, tool, _ in fake.calls))
-        code, out, _ = run_main(fake, ["plan", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, *FULL_SETUP_VARS, "FILE"], FULL_SETUP.read_text())
         self.assertNotEqual(code, EXIT_ERROR, out)
 
     def test_an_agent_sets_its_own_follows_without_the_owners_sign_in(self):
         fake = FakeServer()
-        run_main(fake, ["apply", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
+        run_main(fake, ["apply", "--server", SERVER, *FULL_SETUP_VARS, "FILE"], FULL_SETUP.read_text())
         fake.signed_in.update(AGENTS)
         fake.calls.clear()
         for name in AGENTS:
-            code, out, err = run_main(fake, ["apply", "--server", SERVER, "--as-agent", name, *KIT_VARS, "FILE"],
-                                      EXAMPLE.read_text(), sessions=OwnerSignedOut)
+            code, out, err = run_main(fake, ["apply", "--server", SERVER, "--as-agent", name, *FULL_SETUP_VARS, "FILE"],
+                                      FULL_SETUP.read_text(), sessions=OwnerSignedOut)
             self.assertEqual(code, EXIT_OK, out + err)
         self.assertNotIn("owner", {actor for actor, _, _ in fake.calls})
         follows = [(actor, args["target"]["level"]) for actor, tool, args in fake.calls if tool == "space_set_follow"]
         self.assertEqual(sorted({actor for actor, _ in follows}), sorted(AGENTS))
         self.assertFalse(any(tool in ("agent_grant_set", "space_create", "space_add_member", "agent_configure")
                              for _, tool, _ in fake.calls), "an agent pass sets follows only")
-        code, out, _ = run_main(fake, ["plan", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
-                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        code, out, _ = run_main(fake, ["plan", "--server", SERVER, "--as-agent", "example-app", *FULL_SETUP_VARS, "FILE"],
+                                FULL_SETUP.read_text(), sessions=OwnerSignedOut)
         self.assertEqual(code, EXIT_OK, out)
 
     def test_an_agent_pass_before_the_owners_apply_says_what_is_missing(self):
         fake = FakeServer(signed_in_agents=AGENTS)
-        code, out, _ = run_main(fake, ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
-                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        code, out, _ = run_main(fake, ["apply", "--server", SERVER, "--as-agent", "example-app", *FULL_SETUP_VARS, "FILE"],
+                                FULL_SETUP.read_text(), sessions=OwnerSignedOut)
         self.assertEqual(code, EXIT_ERROR)
-        self.assertIn("can't see studies/studies on O++ yet; the owner runs opp apply first", out)
+        self.assertIn("can't see work/tasks on O++ yet; the owner runs opp apply first", out)
         self.assertEqual(fake.writes(), [])
 
     def test_an_agent_pass_for_an_agent_not_signed_in_is_one_line(self):
-        code, _, err = run_main(FakeServer(), ["apply", "--server", SERVER, "--as-agent", "kit", *KIT_VARS, "FILE"],
-                                EXAMPLE.read_text(), sessions=OwnerSignedOut)
+        code, _, err = run_main(FakeServer(), ["apply", "--server", SERVER, "--as-agent", "example-app", *FULL_SETUP_VARS, "FILE"],
+                                FULL_SETUP.read_text(), sessions=OwnerSignedOut)
         self.assertEqual(code, EXIT_ERROR)
-        self.assertEqual(err, "opp: agent 'kit' is not signed in here; run `opp agent login kit --login-hint <email>` as "
+        self.assertEqual(err, "opp: agent 'example-app' is not signed in here; run `opp agent login example-app --login-hint <email>` as "
                               "that agent\n")
 
 
@@ -1079,7 +1081,7 @@ class CredentialHarness(unittest.TestCase):
 
     def credential(self) -> Path:
         from opp_client import CredentialStore
-        return CredentialStore.for_resource(SERVER, "agent-kit").path
+        return CredentialStore.for_resource(SERVER, "agent-example-app").path
 
     def login(self, argv, stdin, codes=(), hint: str | None = PERSON):
         from opp_cli import main as cli
@@ -1089,9 +1091,9 @@ class CredentialHarness(unittest.TestCase):
             code = cli.main(["--server", SERVER, "agent", "login", *argv, *(["--login-hint", hint] if hint else [])])
         return code, out.getvalue(), err.getvalue()
 
-    def claimed_kit(self) -> bytes:
+    def claimed_agent(self) -> bytes:
         tty = mock.Mock(isatty=lambda: True)
-        self.assertEqual(self.login(["kit"], tty, ["RIGHT"])[0], EXIT_OK)
+        self.assertEqual(self.login(["example-app"], tty, ["RIGHT"])[0], EXIT_OK)
         self.provider.calls.clear()
         return self.credential().read_bytes()
 
@@ -1107,21 +1109,21 @@ class AgentLoginTests(CredentialHarness):
     def test_without_a_terminal_nothing_is_registered_or_started(self):
         for stdin in (io.StringIO(""), None):  # a pipe, and a closed stdin (0<&-)
             with self.subTest(stdin=stdin):
-                self.assert_needs_terminal(self.login(["kit"], stdin))
+                self.assert_needs_terminal(self.login(["example-app"], stdin))
                 self.assertEqual(self.provider.calls, [])
                 self.assertFalse(self.credential().exists())
 
     def test_replace_without_a_terminal_keeps_the_claimed_credential(self):
-        before = self.claimed_kit()
+        before = self.claimed_agent()
         for stdin in (io.StringIO(""), None):
             with self.subTest(stdin=stdin):
-                self.assert_needs_terminal(self.login(["kit", "--replace"], stdin))
+                self.assert_needs_terminal(self.login(["example-app", "--replace"], stdin))
                 self.assertEqual(self.provider.calls, [])
                 self.assertEqual(self.credential().read_bytes(), before)
 
     def test_an_already_claimed_agent_needs_no_terminal(self):
-        self.claimed_kit()
-        code, out, _ = self.login(["kit"], io.StringIO(""))
+        self.claimed_agent()
+        code, out, _ = self.login(["example-app"], io.StringIO(""))
         self.assertEqual(code, EXIT_OK)
         self.assertIn("agent_reg_1", out)
         self.assertEqual(self.provider.calls, [])
@@ -1130,7 +1132,7 @@ class AgentLoginTests(CredentialHarness):
         return [body for url, body in self.provider.calls if url.endswith("/claim")]
 
     def test_the_login_hint_is_sent_in_the_claim_start(self):
-        code, _, _ = self.login(["kit"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        code, _, _ = self.login(["example-app"], mock.Mock(isatty=lambda: True), ["RIGHT"])
         self.assertEqual(code, EXIT_OK)
         self.assertEqual(self.claim_starts(), [{"type": "service_auth", "claim_token": "claim-1", "login_hint": PERSON}])
 
@@ -1138,30 +1140,30 @@ class AgentLoginTests(CredentialHarness):
         tty = mock.Mock(isatty=lambda: True)
         for hint in (None, " "):
             with self.subTest(hint=hint):
-                code, out, err = self.login(["kit"], tty, ["RIGHT"], hint=hint)
+                code, out, err = self.login(["example-app"], tty, ["RIGHT"], hint=hint)
                 self.assertEqual((code, out), (EXIT_ERROR, ""))
                 self.assertEqual(err.splitlines(), ["opp: agent login needs --login-hint EMAIL: the email of the person "
                                                     "whose O++ account claims this agent (the one who signs in on the "
                                                     "claim page)"])
                 self.assertEqual(self.provider.calls, [])
                 self.assertFalse(self.credential().exists())
-        before = self.claimed_kit()
-        code, _, err = self.login(["kit", "--replace"], tty, ["RIGHT"], hint=None)
+        before = self.claimed_agent()
+        code, _, err = self.login(["example-app", "--replace"], tty, ["RIGHT"], hint=None)
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("--login-hint EMAIL", err)
         self.assertEqual(self.provider.calls, [])
         self.assertEqual(self.credential().read_bytes(), before)
 
     def test_an_already_claimed_agent_needs_no_login_hint(self):
-        self.claimed_kit()
-        code, out, _ = self.login(["kit"], io.StringIO(""), hint=None)
+        self.claimed_agent()
+        code, out, _ = self.login(["example-app"], io.StringIO(""), hint=None)
         self.assertEqual(code, EXIT_OK)
         self.assertIn("agent_reg_1", out)
         self.assertEqual(self.provider.calls, [])
 
     def test_replace_sends_the_login_hint_for_the_new_registration(self):
-        self.claimed_kit()
-        code, out, _ = self.login(["kit", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"],
+        self.claimed_agent()
+        code, out, _ = self.login(["example-app", "--replace"], mock.Mock(isatty=lambda: True), ["RIGHT"],
                                   hint="other@example.com")
         self.assertEqual(code, EXIT_OK, out)
         self.assertEqual(self.claim_starts(), [{"type": "service_auth", "claim_token": "claim-2",
@@ -1169,38 +1171,38 @@ class AgentLoginTests(CredentialHarness):
 
     def test_agent_claims_turned_off_at_the_provider_are_one_line_naming_who_fixes_it(self):
         self.provider.claim_reply = (400, {"code": "auth_method_disabled", "message": "Auth method is disabled."})
-        code, out, err = self.login(["kit"], mock.Mock(isatty=lambda: True), ["RIGHT"])
+        code, out, err = self.login(["example-app"], mock.Mock(isatty=lambda: True), ["RIGHT"])
         self.assertEqual(code, EXIT_ERROR)
         self.assertEqual(err.splitlines(), ["opp: auth_method_disabled: Claim start: The O++ server's sign-in provider "
                                             "has this sign-in method turned off for this environment; ask its admin."])
         self.assertNotIn("Traceback", out + err)
 
     def test_end_of_input_at_the_code_prompt_is_one_line(self):
-        code, _, err = self.login(["kit"], mock.Mock(isatty=lambda: True), [EOFError])
+        code, _, err = self.login(["example-app"], mock.Mock(isatty=lambda: True), [EOFError])
         self.assertEqual(code, EXIT_ERROR)
         self.assertTrue(err.splitlines()[-1].startswith("opp: claim abandoned. The credential you were using is unchanged; "
                                                         "the registration waiting to be claimed is kept"))
         self.assertNotIn("Traceback", err)
 
     def test_an_abandoned_replace_keeps_the_old_credential_and_the_next_one_finishes_it(self):
-        before = self.claimed_kit()
+        before = self.claimed_agent()
         tty = mock.Mock(isatty=lambda: True)
         for codes in ([EOFError], [KeyboardInterrupt], ["wrong"] * 3):
             with self.subTest(codes=codes):
-                self.assertNotEqual(self.login(["kit", "--replace"], tty, codes)[0], EXIT_OK)
+                self.assertNotEqual(self.login(["example-app", "--replace"], tty, codes)[0], EXIT_OK)
                 self.assertEqual(self.credential().read_bytes(), before)
         self.assertEqual(self.provider.registered, 2, "every abandoned try resumed the same new registration")
-        code, out, _ = self.login(["kit", "--replace"], tty, ["RIGHT"])
+        code, out, _ = self.login(["example-app", "--replace"], tty, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out)
         saved = json.loads(self.credential().read_text())
         self.assertEqual((saved["registration"]["id"], saved["claimed"]), ("agent_reg_2", True))
         self.assertEqual(self.provider.calls[-1], (f"{FakeProvider.BASE}/revoke",
                                                    {"token": "refresh-1", "token_type_hint": "refresh_token"}))
         self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.suffix == ".json"),
-                         ["agent-kit.json"], "no side copy of a secret is left")
+                         ["agent-example-app.json"], "no side copy of a secret is left")
         self.assertIn("NEW registration", out)
         self.assertIn("The sign-in service accepted the revoke of the old registration agent_reg_1.", out)
-        self.assertIn("opp apply --as-agent kit <file>", out)
+        self.assertIn("opp apply --as-agent example-app <file>", out)
         self.assertIn("agent_reg_2", out)
 
 
@@ -1210,15 +1212,15 @@ NOT_REVOCABLE = ("not_revocable: it holds no usable https revocation endpoint or
 
 class ReplaceTests(CredentialHarness):
     """--replace, one run per agent at a time: the old registration is revoked under the credential's lock, before
-    the rename (the Lead's redesign after 95bd's FIX FIRST at d6d8fd3d on #18)."""
+    the rename."""
 
     TTY = mock.Mock(isatty=lambda: True)
-    LOCKS = (".agent-kit.json.lock", ".agent-kit.json.replace.lock")
+    LOCKS = (".agent-example-app.json.lock", ".agent-example-app.json.replace.lock")
     MAY_STILL_WORK = "; it may still work, and keeps any grant until the account owner revokes it."
 
     def side_files(self) -> list[str]:
         return sorted(p.name for p in self.credential().parent.iterdir()
-                      if p.name != "agent-kit.json" and p.name not in self.LOCKS)
+                      if p.name != "agent-example-app.json" and p.name not in self.LOCKS)
 
     def registration(self) -> str:
         return json.loads(self.credential().read_text())["registration"]["id"]
@@ -1232,21 +1234,21 @@ class ReplaceTests(CredentialHarness):
                                    (KeyboardInterrupt(), "interrupted")):
             with self.subTest(failure=failure):
                 self.setUp()
-                before = self.claimed_kit()
+                before = self.claimed_agent()
                 self.provider.revoke_reply = failure
-                code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                code, out, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_ERROR, out + err)
                 self.assertIn(f"The revoke of the old registration agent_reg_1 didn't finish ({code_said}), ", err)
                 self.assertIn("so it may already be revoked. Nothing was swapped; the new registration is claimed and "
-                              "kept. Run `opp agent login kit --replace` again now to finish.", err)
+                              "kept. Run `opp agent login example-app --replace` again now to finish.", err)
                 self.assertNotIn("--login-hint", err, "finishing the revoke starts no claim")
                 self.assertNotIn("NEW registration", out)
                 self.assertEqual(self.credential().read_bytes(), before, "the working credential is untouched")
-                self.assertEqual(self.side_files(), [".agent-kit.replacing-agent_reg_1.json"])
+                self.assertEqual(self.side_files(), [".agent-example-app.replacing-agent_reg_1.json"])
                 self.provider.revoke_reply = (200, {})
                 self.provider.calls.clear()
                 # no code, no hint, no terminal: the new registration is claimed, so no claim starts
-                code, out, _ = self.login(["kit", "--replace"], io.StringIO(""), [], hint=None)
+                code, out, _ = self.login(["example-app", "--replace"], io.StringIO(""), [], hint=None)
                 self.assertEqual(code, EXIT_OK, out)
                 self.assertEqual(self.provider.revoked(), ["refresh-1"])
                 self.assertEqual(self.registration(), "agent_reg_2")
@@ -1254,13 +1256,13 @@ class ReplaceTests(CredentialHarness):
                 self.assertEqual(self.side_files(), [])
 
     def test_an_already_claimed_pending_replace_finishes_without_a_hint_or_terminal(self):
-        """Finishing an unfinished revoke starts no claim, so it doesn't demand --login-hint (FIX FIRST on #23)."""
-        self.claimed_kit()
+        """Finishing an unfinished revoke starts no claim, so it doesn't demand --login-hint."""
+        self.claimed_agent()
         self.provider.revoke_reply = (503, {"error": "unavailable"})
-        self.assertEqual(self.login(["kit", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_ERROR)
+        self.assertEqual(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_ERROR)
         self.provider.revoke_reply = (200, {})
         self.provider.calls.clear()
-        code, out, err = self.login(["kit", "--replace"], io.StringIO(""), [], hint=None)
+        code, out, err = self.login(["example-app", "--replace"], io.StringIO(""), [], hint=None)
         self.assertEqual(code, EXIT_OK, out + err)
         self.assertEqual([url for url, _ in self.provider.calls], [f"{FakeProvider.BASE}/revoke"],
                          "only the revoke: nothing registered, no claim started")
@@ -1268,10 +1270,10 @@ class ReplaceTests(CredentialHarness):
         self.assertEqual(self.side_files(), [])
 
     def test_a_replace_whose_new_registration_is_unclaimed_still_needs_the_hint(self):
-        before = self.claimed_kit()
-        self.assertNotEqual(self.login(["kit", "--replace"], self.TTY, [EOFError])[0], EXIT_OK)  # pending, unclaimed
+        before = self.claimed_agent()
+        self.assertNotEqual(self.login(["example-app", "--replace"], self.TTY, [EOFError])[0], EXIT_OK)  # pending, unclaimed
         self.provider.calls.clear()
-        code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"], hint=None)
+        code, _, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"], hint=None)
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("--login-hint EMAIL", err)
         self.assertEqual(self.provider.calls, [])
@@ -1290,28 +1292,28 @@ class ReplaceTests(CredentialHarness):
                             ((404, {}), "The old registration agent_reg_1 could NOT be revoked (http_404)")):
             with self.subTest(reply=reply):
                 self.setUp()
-                self.claimed_kit()
+                self.claimed_agent()
                 self.provider.revoke_reply = reply
-                code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                code, out, _ = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_OK, out)
                 self.assertEqual(self.registration(), "agent_reg_2")
                 tail = self.MAY_STILL_WORK if "could NOT" in said else ""
-                self.assertIn(f"Agent 'kit' has a NEW registration, agent_reg_2. {said}{tail} Put the new one in the "
-                              "setup file's --var for agents.kit.registration_id, and the account owner approves its "
-                              "grant again with opp approve. It follows nothing yet: run opp apply --as-agent kit "
+                self.assertIn(f"Agent 'example-app' has a NEW registration, agent_reg_2. {said}{tail} Put the new one in the "
+                              "setup file's --var for agents.example-app.registration_id, and the account owner approves its "
+                              "grant again with opp approve. It follows nothing yet: run opp apply --as-agent example-app "
                               "<file> again.\n", out)
                 self.assertEqual(self.side_files(), [])
 
     def test_an_old_record_nothing_can_revoke_still_swaps_and_says_nothing_was_sent(self):
-        record = json.loads(self.claimed_kit())
+        record = json.loads(self.claimed_agent())
         for broken in ({**record, "revocation_endpoint": None},
                        {**record, "registration": {"id": "agent_reg_1", "identity": "not a mapping"}},
                        {**record, "registration": {"id": "agent_reg_1", "identity": {"refresh_token": "flat"}}}):
             with self.subTest(broken=broken):
                 self.setUp()
-                self.claimed_kit()
+                self.claimed_agent()
                 self.credential().write_text(json.dumps(broken))
-                code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                code, out, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_OK, out + err)
                 self.assertIn("The old registration agent_reg_1 could NOT be revoked ("
                               f"{NOT_REVOCABLE})" + self.MAY_STILL_WORK, out)
@@ -1320,7 +1322,7 @@ class ReplaceTests(CredentialHarness):
 
     def test_a_run_killed_between_the_revoke_and_the_rename_is_finished_by_the_next_replace(self):
         """Also: the dead run's replace lock is released by the OS, so the next --replace runs."""
-        self.claimed_kit()
+        self.claimed_agent()
         pid = os.fork()
         if pid == 0:  # the run that dies: kill -9 after revoking the old registration, before the rename
             try:
@@ -1332,25 +1334,25 @@ class ReplaceTests(CredentialHarness):
                     real_replace(src, dst)
 
                 with mock.patch("os.replace", die_at_the_swap):
-                    self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                    self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
             finally:
                 os._exit(1)  # not reached
         _, status = os.waitpid(pid, 0)
         self.assertTrue(os.WIFSIGNALED(status) and os.WTERMSIG(status) == 9)
         self.assertEqual(self.registration(), "agent_reg_1", "the rename never happened")
         self.provider.revoked_tokens.add("refresh-1")  # the dead run's revoke went through
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, [])
+        code, out, _ = self.login(["example-app", "--replace"], self.TTY, [])
         self.assertEqual(code, EXIT_OK, out)
         self.assertEqual(self.registration(), "agent_reg_2")
         self.assertIn("The sign-in service says the old registration agent_reg_1 is already revoked (invalid_token).", out)
 
     def test_a_second_replace_while_one_runs_fails_at_once_and_changes_nothing(self):
-        before = self.claimed_kit()
+        before = self.claimed_agent()
         other = []
 
         def the_other_terminal_runs_replace_at_the_prompt(prompt):
             calls = len(self.provider.calls)
-            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            other.append(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"]))
             other.append((self.side_files(), calls, self.credential().read_bytes()))
             return "RIGHT"
 
@@ -1358,18 +1360,18 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             out, err = io.StringIO(), io.StringIO()
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-                code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace", "--login-hint", PERSON])
+                code = cli.main(["--server", SERVER, "agent", "login", "example-app", "--replace", "--login-hint", PERSON])
         (other_code, other_out, other_err), (sides, calls, working) = other
         self.assertEqual((other_code, other_out), (EXIT_ERROR, ""))
-        self.assertEqual(other_err.splitlines(), ["opp: replace_in_progress: another `opp agent login kit --replace` "
+        self.assertEqual(other_err.splitlines(), ["opp: replace_in_progress: another `opp agent login example-app --replace` "
                                                   "is running; finish it or press Ctrl-C there."])
         self.assertEqual(len(self.provider.calls), calls + 2, "only the first run's claim completion and revoke")
         self.assertEqual(code, EXIT_OK, out.getvalue() + err.getvalue())
         self.assertEqual(self.provider.revoked(), ["refresh-1"], "each run revokes exactly what it swapped out")
         self.assertEqual(self.registration(), "agent_reg_2")
-        self.assertEqual((working, sides), (before, [".agent-kit.replacing-agent_reg_1.json"]),
+        self.assertEqual((working, sides), (before, [".agent-example-app.replacing-agent_reg_1.json"]),
                          "the second run left the working credential and the first run's claim as they were")
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])  # the lock went with the first run
+        code, out, _ = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])  # the lock went with the first run
         self.assertEqual(code, EXIT_OK, out)
         self.assertIn("NEW registration, agent_reg_3. The sign-in service accepted the revoke of the old registration agent_reg_2.", out)
 
@@ -1378,29 +1380,29 @@ class ReplaceTests(CredentialHarness):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", input_side_effect), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--replace", "--login-hint", PERSON])
+            code = cli.main(["--server", SERVER, "agent", "login", "example-app", "--replace", "--login-hint", PERSON])
         return code, out.getvalue(), err.getvalue()
 
-    BUSY = ["opp: replace_in_progress: another `opp agent login kit --replace` is running; finish it or press "
+    BUSY = ["opp: replace_in_progress: another `opp agent login example-app --replace` is running; finish it or press "
             "Ctrl-C there."]
 
     def test_the_replace_lock_is_held_from_the_claim_to_the_swap(self):
         """The resume path has no prompt: a second run started as the first locks the credential for the swap."""
         from opp_client import CredentialStore
-        self.claimed_kit()
+        self.claimed_agent()
         self.provider.revoke_reply = (503, {"error": "unavailable"})
-        self.login(["kit", "--replace"], self.TTY, ["RIGHT"])  # agent_reg_2 is claimed, waiting for a revoke
+        self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])  # agent_reg_2 is claimed, waiting for a revoke
         self.provider.revoke_reply = (200, {})
         self.provider.calls.clear()
         real_locked, other = CredentialStore.locked, []
 
         def locked(store):
             if store.path == self.credential() and not other:
-                other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+                other.append(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"]))
             return real_locked(store)
 
         with mock.patch.object(CredentialStore, "locked", locked):
-            code, out, err = self.login(["kit", "--replace"], self.TTY, [])
+            code, out, err = self.login(["example-app", "--replace"], self.TTY, [])
         self.assertEqual(code, EXIT_OK, out + err)
         self.assertEqual((other[0][0], other[0][2].splitlines()), (EXIT_ERROR, self.BUSY))
         self.assertEqual(self.provider.revoked(), ["refresh-1"])
@@ -1410,7 +1412,7 @@ class ReplaceTests(CredentialHarness):
         other = []
 
         def the_other_terminal_runs_replace_at_the_prompt(prompt):
-            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            other.append(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"]))
             return "RIGHT"
 
         code, out, err = self.run_replace_with(the_other_terminal_runs_replace_at_the_prompt)
@@ -1422,12 +1424,12 @@ class ReplaceTests(CredentialHarness):
     def test_the_replace_lock_never_blocks(self):
         import fcntl
         import threading
-        self.claimed_kit()
-        fd = os.open(self.credential().with_name(".agent-kit.json.replace.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.claimed_agent()
+        fd = os.open(self.credential().with_name(".agent-example-app.json.replace.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)  # another terminal's --replace
         result = []
-        run = threading.Thread(target=lambda: result.append(self.login(["kit", "--replace"], self.TTY, [])),
+        run = threading.Thread(target=lambda: result.append(self.login(["example-app", "--replace"], self.TTY, [])),
                                daemon=True)
         run.start()
         run.join(5)
@@ -1435,27 +1437,27 @@ class ReplaceTests(CredentialHarness):
         self.assertEqual(result[0][2].splitlines(), self.BUSY)
 
     def test_a_plain_login_that_loses_to_a_replace_reports_the_claimed_registration(self):
-        self.login(["kit"], self.TTY, [EOFError])  # agent_reg_1 saved, not yet claimed
+        self.login(["example-app"], self.TTY, [EOFError])  # agent_reg_1 saved, not yet claimed
         other = []
 
         def a_replace_finishes_at_the_prompt(prompt):
-            other.append(self.login(["kit", "--replace"], self.TTY, ["RIGHT"]))
+            other.append(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"]))
             return "RIGHT"
 
         from opp_cli import main as cli
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", a_replace_finishes_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--login-hint", PERSON])
+            code = cli.main(["--server", SERVER, "agent", "login", "example-app", "--login-hint", PERSON])
         self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
         self.assertNotIn("--replace", err.getvalue(), "never suggest revoking the registration that now works")
         self.assertIn("is claimed by its person", out.getvalue())
         self.assertEqual(self.registration(), "agent_reg_2")
 
     def test_a_swapped_out_record_with_no_readable_id_is_still_announced(self):
-        record = json.loads(self.claimed_kit())
+        record = json.loads(self.claimed_agent())
         self.credential().write_text(json.dumps({**record, "registration": "not a mapping"}))
-        code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        code, out, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out + err)
         self.assertIn("NEW registration, agent_reg_2. The old registration (no id saved) could NOT be revoked "
                       "(not_revocable", out)
@@ -1463,10 +1465,10 @@ class ReplaceTests(CredentialHarness):
 
     def test_the_revoke_and_the_rename_both_happen_under_the_credential_and_replace_locks(self):
         import fcntl
-        self.claimed_kit()
+        self.claimed_agent()
         held = {}
 
-        def credential_lock_is_held(lock: str = ".agent-kit.json.lock") -> bool:
+        def credential_lock_is_held(lock: str = ".agent-example-app.json.lock") -> bool:
             fd = os.open(self.credential().with_name(lock), os.O_RDWR)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1480,25 +1482,25 @@ class ReplaceTests(CredentialHarness):
 
         def revoke(url, form, **kwargs):
             if url.endswith("/revoke"):
-                held["revoke"] = (credential_lock_is_held(), credential_lock_is_held(".agent-kit.json.replace.lock"))
+                held["revoke"] = (credential_lock_is_held(), credential_lock_is_held(".agent-example-app.json.replace.lock"))
             return real_post_form(url, form, **kwargs)
 
         def rename(src, dst):
             if ".replacing-" in str(src) and not str(src).endswith(".tmp"):
-                held["rename"] = (credential_lock_is_held(), credential_lock_is_held(".agent-kit.json.replace.lock"))
+                held["rename"] = (credential_lock_is_held(), credential_lock_is_held(".agent-example-app.json.replace.lock"))
             real_replace(src, dst)
 
         from opp_client import auth
         with mock.patch.object(auth._http, "post_form", revoke), mock.patch("os.replace", rename):
-            self.assertEqual(self.login(["kit", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_OK)
+            self.assertEqual(self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])[0], EXIT_OK)
         self.assertEqual(held, {"revoke": (True, True), "rename": (True, True)}, "both locks, through the swap")
 
     def test_the_revoke_sends_the_refresh_token_the_running_agent_holds_when_the_lock_is_taken(self):
         """The running agent rotates its identity while the person types the code: the spent token is useless to
         revoke (RFC 7009 servers answer 200 for it) and the rotated one would stay live."""
         from opp_client import AgentCredentialAuth
-        self.claimed_kit()
-        running = AgentCredentialAuth(SERVER, agent_name="kit")
+        self.claimed_agent()
+        running = AgentCredentialAuth(SERVER, agent_name="example-app")
 
         def rotate_at_the_prompt(prompt):
             self.provider.refused_assertions.add("assertion-1")
@@ -1509,7 +1511,7 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
                     mock.patch("sys.stderr", io.StringIO()):
-                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace",
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "example-app", "--replace",
                                            "--login-hint", PERSON]), EXIT_OK)
         self.assertEqual(self.provider.revoked(), ["refresh-1r"])
 
@@ -1517,31 +1519,31 @@ class ReplaceTests(CredentialHarness):
         """#16 (2e6544fa) left .agent-NAME.retired.json and .agent-NAME.replacing.json; #17 (fc695d76) the retired
         copy, and told its person the next login would revoke it."""
         for label in ("retired", "replacing"):
-            for argv, codes in ((["kit"], []), (["kit", "--replace"], ["RIGHT"])):
+            for argv, codes in ((["example-app"], []), (["example-app", "--replace"], ["RIGHT"])):
                 with self.subTest(label=label, argv=argv):
                     self.setUp()
-                    working = self.claimed_kit()
-                    leftover = self.credential().with_name(f".agent-kit.{label}.json")
+                    working = self.claimed_agent()
+                    leftover = self.credential().with_name(f".agent-example-app.{label}.json")
                     leftover.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1",
                                                                                                  b"refresh-0"))
                     code, out, err = self.login(argv, self.TTY, codes)
                     self.assertEqual(code, EXIT_OK, out + err)
-                    self.assertEqual(out.splitlines()[0], "An earlier opp agent login kit --replace left a copy of "
+                    self.assertEqual(out.splitlines()[0], "An earlier opp agent login example-app --replace left a copy of "
                                                           "registration agent_reg_0; the copy is deleted. The sign-in "
                                                           "service accepted the revoke of that registration.")
                     self.assertFalse(leftover.exists())
                     self.assertEqual(self.provider.revoked()[0], "refresh-0")
                     self.provider.calls.clear()
-                    code, out, _ = self.login(["kit"], self.TTY, [])
+                    code, out, _ = self.login(["example-app"], self.TTY, [])
                     self.assertEqual((code, self.provider.calls), (EXIT_OK, []), "once")
                     self.assertNotIn("An earlier", out)
 
     def test_a_leftover_of_the_working_registration_is_deleted_and_a_definite_answer_deletes_the_copy(self):
-        working = self.claimed_kit()
-        retired, replacing = (self.credential().with_name(f".agent-kit.{label}.json")
+        working = self.claimed_agent()
+        retired, replacing = (self.credential().with_name(f".agent-example-app.{label}.json")
                               for label in ("retired", "replacing"))
         retired.write_bytes(working)
-        code, out, _ = self.login(["kit"], self.TTY, [])
+        code, out, _ = self.login(["example-app"], self.TTY, [])
         self.assertEqual(code, EXIT_OK, out)
         self.assertEqual(self.provider.revoked(), [], "the working registration is never revoked")
         self.assertNotIn("An earlier", out)
@@ -1551,7 +1553,7 @@ class ReplaceTests(CredentialHarness):
                 retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
                 self.provider.revoked_tokens.clear()
                 self.provider.revoke_reply = refusal
-                code, out, _ = self.login(["kit"], self.TTY, [])
+                code, out, _ = self.login(["example-app"], self.TTY, [])
                 self.assertEqual(code, EXIT_OK, out)
                 self.assertIn("left a copy of registration agent_reg_0; the copy is deleted. " + (
                     f"That registration could NOT be revoked ({code_said})" + self.MAY_STILL_WORK if code_said else
@@ -1568,24 +1570,24 @@ class ReplaceTests(CredentialHarness):
                                           details={"not_sent": True}), KeyboardInterrupt()):
             with self.subTest(failure=failure):
                 self.setUp()
-                working = self.claimed_kit()
-                retired = self.credential().with_name(".agent-kit.retired.json")
+                working = self.claimed_agent()
+                retired = self.credential().with_name(".agent-example-app.retired.json")
                 retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
                 self.provider.revoke_reply = failure
-                code, out, _ = self.login(["kit"], self.TTY, [])
+                code, out, _ = self.login(["example-app"], self.TTY, [])
                 if isinstance(failure, KeyboardInterrupt):
                     self.assertEqual(code, 130)
                 else:
                     self.assertEqual(code, EXIT_OK, out)
-                    self.assertIn("An earlier opp agent login kit --replace left a copy of registration agent_reg_0. "
+                    self.assertIn("An earlier opp agent login example-app --replace left a copy of registration agent_reg_0. "
                                   "Its revoke didn't finish (", out)
                     self.assertIn("so it may already be revoked; its copy is kept and the next opp agent login tries "
                                   "again.", out)
                 self.assertNotIn("could NOT", out)
-                self.assertEqual(self.side_files(), [".agent-kit.retired.json"])
+                self.assertEqual(self.side_files(), [".agent-example-app.retired.json"])
                 self.provider.revoke_reply = (200, {})
                 self.provider.calls.clear()
-                code, out, _ = self.login(["kit"], self.TTY, [])
+                code, out, _ = self.login(["example-app"], self.TTY, [])
                 self.assertEqual(code, EXIT_OK, out)
                 self.assertEqual(self.provider.revoked(), ["refresh-0"])
                 self.assertIn("The sign-in service accepted the revoke of that registration.", out)
@@ -1593,16 +1595,16 @@ class ReplaceTests(CredentialHarness):
 
     def test_leftovers_are_cleared_under_the_credentials_lock_and_only_after_the_terminal_check(self):
         import fcntl
-        working = self.claimed_kit()
-        retired = self.credential().with_name(".agent-kit.retired.json")
+        working = self.claimed_agent()
+        retired = self.credential().with_name(".agent-example-app.retired.json")
         retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
-        self.assert_needs_terminal(self.login(["kit", "--replace"], io.StringIO("")))
-        self.assertEqual((self.provider.calls, self.side_files()), ([], [".agent-kit.retired.json"]))
+        self.assert_needs_terminal(self.login(["example-app", "--replace"], io.StringIO("")))
+        self.assertEqual((self.provider.calls, self.side_files()), ([], [".agent-example-app.retired.json"]))
         held = []
         real_post_form = self.provider.post_form
 
         def revoke(url, form, **kwargs):
-            fd = os.open(self.credential().with_name(".agent-kit.json.lock"), os.O_RDWR)
+            fd = os.open(self.credential().with_name(".agent-example-app.json.lock"), os.O_RDWR)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held.append(False)
@@ -1614,20 +1616,20 @@ class ReplaceTests(CredentialHarness):
 
         from opp_client import auth
         with mock.patch.object(auth._http, "post_form", revoke):
-            self.assertEqual(self.login(["kit"], self.TTY, [])[0], EXIT_OK)
+            self.assertEqual(self.login(["example-app"], self.TTY, [])[0], EXIT_OK)
         self.assertEqual(held, [True])
 
     def test_a_damaged_side_file_is_deleted_and_named_by_every_reader_and_the_next_run_recovers(self):
         """One reader for leftovers, stale pending files and the pending file --replace resumes: #17 discarded a
         damaged pending file and the next --replace worked; every reader now does the same."""
         for damage in (b"", b"{not json", b"\xff\xfe not utf-8", b'"x"', b"[1]", b'{"registration": "x"}'):
-            for name, argv, codes in ((".agent-kit.retired.json", ["kit"], []),
-                                      (".agent-kit.replacing.json", ["kit"], []),
-                                      (".agent-kit.replacing-agent_reg_0.json", ["kit", "--replace"], ["RIGHT"]),
-                                      (".agent-kit.replacing-agent_reg_1.json", ["kit", "--replace"], ["RIGHT"])):
+            for name, argv, codes in ((".agent-example-app.retired.json", ["example-app"], []),
+                                      (".agent-example-app.replacing.json", ["example-app"], []),
+                                      (".agent-example-app.replacing-agent_reg_0.json", ["example-app", "--replace"], ["RIGHT"]),
+                                      (".agent-example-app.replacing-agent_reg_1.json", ["example-app", "--replace"], ["RIGHT"])):
                 with self.subTest(damage=damage, file=name):
                     self.setUp()
-                    self.claimed_kit()
+                    self.claimed_agent()
                     damaged = self.credential().with_name(name)
                     damaged.write_bytes(damage)
                     code, out, err = self.login(argv, self.TTY, codes)
@@ -1644,8 +1646,8 @@ class ReplaceTests(CredentialHarness):
 
     def test_a_stale_pending_file_whose_revoke_raises_anything_is_still_discarded(self):
         """Discarding is best effort: whatever the revoke raises (but Ctrl-C), the stale file goes."""
-        working = self.claimed_kit()
-        stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
+        working = self.claimed_agent()
+        stale = self.credential().with_name(".agent-example-app.replacing-agent_reg_0.json")
         stale.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
         real_post_form = self.provider.post_form
 
@@ -1656,7 +1658,7 @@ class ReplaceTests(CredentialHarness):
 
         from opp_client import auth
         with mock.patch.object(auth._http, "post_form", post_form):
-            code, out, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+            code, out, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out + err)
         self.assertFalse(stale.exists())
         self.assertIn("NEW registration, agent_reg_2.", out)
@@ -1675,38 +1677,38 @@ class ReplaceTests(CredentialHarness):
 
         from opp_client import auth
         for endpoint in endpoints:
-            for place in (".agent-kit.retired.json", ".agent-kit.replacing.json",
-                          ".agent-kit.replacing-agent_reg_0.json", "agent-kit.json"):
+            for place in (".agent-example-app.retired.json", ".agent-example-app.replacing.json",
+                          ".agent-example-app.replacing-agent_reg_0.json", "agent-example-app.json"):
                 self.setUp()
                 with self.subTest(endpoint=endpoint, place=place), mock.patch.object(auth._http, "post_form", post_form):
-                    working = self.claimed_kit()
+                    working = self.claimed_agent()
                     other = json.loads(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1",
                                                                                                 b"refresh-0"))
                     path = self.credential().with_name(place)
-                    path.write_text(json.dumps({**(json.loads(working) if place == "agent-kit.json" else other),
+                    path.write_text(json.dumps({**(json.loads(working) if place == "agent-example-app.json" else other),
                                                 "revocation_endpoint": endpoint}))
-                    argv = ["kit", "--replace"] if place.startswith(("agent-kit", ".agent-kit.replacing-")) else ["kit"]
+                    argv = ["example-app", "--replace"] if place.startswith(("agent-example-app", ".agent-example-app.replacing-")) else ["example-app"]
                     code, out, err = self.login(argv, self.TTY, ["RIGHT"])
                     self.assertEqual(code, EXIT_OK, out + err)
                     self.assertNotIn("Traceback", err)
                     sent = [url for url, _ in self.provider.calls if url.endswith("/revoke")]
                     self.assertNotIn(endpoint, sent, "nothing is sent to an unusable endpoint")
-                    self.assertEqual(self.provider.revoked(), ["refresh-1"] if place == ".agent-kit.replacing-agent_reg_0.json" else [],
+                    self.assertEqual(self.provider.revoked(), ["refresh-1"] if place == ".agent-example-app.replacing-agent_reg_0.json" else [],
                                      "the only revoke is of a working registration with a usable endpoint")
                     self.assertEqual(self.side_files(), [])
-                    if place == "agent-kit.json":
+                    if place == "agent-example-app.json":
                         self.assertIn(f"NEW registration, agent_reg_2. The old registration agent_reg_1 could NOT be "
                                       f"revoked ({NOT_REVOCABLE})", out)
-                    elif place != ".agent-kit.replacing-agent_reg_0.json":
+                    elif place != ".agent-example-app.replacing-agent_reg_0.json":
                         self.assertIn("left a copy of registration agent_reg_0; the copy is deleted. That "
                                       f"registration could NOT be revoked ({NOT_REVOCABLE})", out)
 
     def test_ctrl_c_while_discarding_a_stale_side_file_keeps_it_and_registers_nothing(self):
-        working = self.claimed_kit()
-        stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
+        working = self.claimed_agent()
+        stale = self.credential().with_name(".agent-example-app.replacing-agent_reg_0.json")
         stale.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
         self.provider.revoke_reply = KeyboardInterrupt()
-        code, _, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        code, _, _ = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, 130)
         self.assertTrue(stale.exists())
         self.assertEqual(self.provider.registered, 1, "nothing was registered")
@@ -1715,7 +1717,7 @@ class ReplaceTests(CredentialHarness):
         for damage, at_the_prompt in ((b"", False), (b"{not json", False), (b"{not json", True)):
             with self.subTest(damage=damage, at_the_prompt=at_the_prompt):
                 self.setUp()
-                self.claimed_kit()
+                self.claimed_agent()
                 if not at_the_prompt:
                     self.credential().write_bytes(damage)
 
@@ -1732,20 +1734,20 @@ class ReplaceTests(CredentialHarness):
     def test_a_side_file_opp_cannot_open_is_kept(self):
         if os.geteuid() == 0:
             self.skipTest("root reads any file")
-        working = self.claimed_kit()
-        retired = self.credential().with_name(".agent-kit.retired.json")
+        working = self.claimed_agent()
+        retired = self.credential().with_name(".agent-example-app.retired.json")
         retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0").replace(b"refresh-1", b"refresh-0"))
         os.chmod(retired, 0)
         self.addCleanup(lambda: retired.exists() and os.chmod(retired, 0o600))
-        code, _, err = self.login(["kit"], self.TTY, [])
+        code, _, err = self.login(["example-app"], self.TTY, [])
         self.assertNotEqual(code, EXIT_OK)
         self.assertNotIn("Traceback", err)
         self.assertTrue(retired.exists(), "only damage deletes a side file")
 
     def test_a_side_file_in_an_unsafe_directory_is_refused_not_deleted(self):
         from opp_client import CredentialStore, OppAuthError as AuthError
-        working = self.claimed_kit()
-        retired = self.credential().with_name(".agent-kit.retired.json")
+        working = self.claimed_agent()
+        retired = self.credential().with_name(".agent-example-app.retired.json")
         retired.write_bytes(working.replace(b"agent_reg_1", b"agent_reg_0"))
         real_read = CredentialStore.read
 
@@ -1755,13 +1757,13 @@ class ReplaceTests(CredentialHarness):
             return real_read(store)
 
         with mock.patch.object(CredentialStore, "read", read):
-            code, _, err = self.login(["kit"], self.TTY, [])
+            code, _, err = self.login(["example-app"], self.TTY, [])
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("opp: credentials_dir_unsafe:", err)
         self.assertTrue(retired.exists(), "only damage deletes a side file")
 
     def test_a_swap_with_no_old_registration_saved_says_nothing_was_revoked(self):
-        self.claimed_kit()
+        self.claimed_agent()
 
         def the_credential_is_deleted_at_the_prompt(prompt):
             self.credential().unlink()
@@ -1777,14 +1779,14 @@ class ReplaceTests(CredentialHarness):
         other = []
 
         def another_login_claims_at_the_prompt(prompt):
-            other.append(self.login(["kit"], self.TTY, ["RIGHT"]))
+            other.append(self.login(["example-app"], self.TTY, ["RIGHT"]))
             return "RIGHT"
 
         from opp_cli import main as cli
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("builtins.input", another_login_claims_at_the_prompt), mock.patch("sys.stdin", self.TTY), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = cli.main(["--server", SERVER, "agent", "login", "kit", "--login-hint", PERSON])
+            code = cli.main(["--server", SERVER, "agent", "login", "example-app", "--login-hint", PERSON])
         self.assertEqual((other[0][0], code), (EXIT_OK, EXIT_OK), err.getvalue())
         self.assertIn("is claimed by its person", out.getvalue())
         self.assertEqual(self.registration(), "agent_reg_1")
@@ -1795,8 +1797,8 @@ class ReplaceTests(CredentialHarness):
         and gets its token right after."""
         import threading
         from opp_client import AgentCredentialAuth
-        self.claimed_kit()
-        running = AgentCredentialAuth(SERVER, agent_name="kit")
+        self.claimed_agent()
+        running = AgentCredentialAuth(SERVER, agent_name="example-app")
         during_claim, during_revoke = [], {}
 
         def code_prompt(prompt):
@@ -1820,7 +1822,7 @@ class ReplaceTests(CredentialHarness):
             from opp_cli import main as cli
             with mock.patch("sys.stdin", self.TTY), mock.patch("sys.stdout", io.StringIO()), \
                     mock.patch("sys.stderr", io.StringIO()):
-                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "kit", "--replace",
+                self.assertEqual(cli.main(["--server", SERVER, "agent", "login", "example-app", "--replace",
                                            "--login-hint", PERSON]), EXIT_OK)
         during_revoke["thread"].join(5)
         self.assertEqual(len(during_claim), 15)
@@ -1828,46 +1830,46 @@ class ReplaceTests(CredentialHarness):
         self.assertEqual(during_revoke["token"], "access-for-assertion-2", "then got a token, for the new one")
 
     def test_a_pending_registration_that_cant_be_claimed_is_discarded(self):
-        self.claimed_kit()
-        self.login(["kit", "--replace"], self.TTY, [EOFError])  # leaves agent_reg_2 waiting to be claimed
+        self.claimed_agent()
+        self.login(["example-app", "--replace"], self.TTY, [EOFError])  # leaves agent_reg_2 waiting to be claimed
         self.provider.claim_reply = (400, {"error": "invalid_claim_token", "error_description": "The claim expired."})
-        code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        code, _, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("can't be claimed, so opp discarded it; start a new one with "
-                      "`opp agent login kit --replace --login-hint <email>`.", err)
+                      "`opp agent login example-app --replace --login-hint <email>`.", err)
         self.assertEqual(self.provider.revoked(), ["assertion-2"], "its registration is revoked, best effort")
         self.assertEqual(self.side_files(), [])
         self.provider.claim_reply = (200, {"attempt": {"verification_uri": f"{FakeProvider.BASE}/claim/page"}})
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        code, out, _ = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out)
         self.assertIn("NEW registration, agent_reg_3", out)
 
     def test_a_side_file_is_deleted_even_when_its_revoke_fails(self):
-        before = self.claimed_kit()
-        stale = self.credential().with_name(".agent-kit.replacing-agent_reg_0.json")
+        before = self.claimed_agent()
+        stale = self.credential().with_name(".agent-example-app.replacing-agent_reg_0.json")
         stale.write_text(before.decode().replace("agent_reg_1", "agent_reg_0").replace("refresh-1", "refresh-0"))
         self.provider.revoke_reply = (503, {"error": "unavailable"})
-        self.login(["kit", "--replace"], self.TTY, [EOFError])
+        self.login(["example-app", "--replace"], self.TTY, [EOFError])
         self.assertFalse(stale.exists())
         self.assertEqual(self.provider.revoked(), ["refresh-0"])
 
     def test_a_side_file_left_for_an_earlier_working_registration_is_never_swapped_in(self):
         """Three runs: one leaves a pending registration for agent_reg_1; the credential is then signed in anew
         (agent_reg_3); a third --replace must start fresh, not resume the first run's pending one."""
-        self.claimed_kit()
-        self.login(["kit", "--replace"], self.TTY, [EOFError])  # pending agent_reg_2, for agent_reg_1
+        self.claimed_agent()
+        self.login(["example-app", "--replace"], self.TTY, [EOFError])  # pending agent_reg_2, for agent_reg_1
         self.credential().unlink()
-        self.assertEqual(self.login(["kit"], self.TTY, ["RIGHT"])[0], EXIT_OK)  # the credential is now agent_reg_3
+        self.assertEqual(self.login(["example-app"], self.TTY, ["RIGHT"])[0], EXIT_OK)  # the credential is now agent_reg_3
         self.provider.calls.clear()
-        code, out, _ = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        code, out, _ = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_OK, out)
         self.assertIn("NEW registration, agent_reg_4", out, "a fresh registration, not the stale agent_reg_2")
         self.assertEqual(self.provider.revoked(), ["assertion-2", "refresh-3"])
         self.assertEqual(self.side_files(), [])
 
     def test_the_only_lock_files_are_the_credentials_and_the_replace_lock(self):
-        self.claimed_kit()
-        self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+        self.claimed_agent()
+        self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
         self.assertEqual(sorted(p.name for p in self.credential().parent.iterdir() if p.name.endswith(".lock")),
                          list(self.LOCKS))
 
@@ -1880,34 +1882,34 @@ class ReplaceTests(CredentialHarness):
         for reply, discarded in replies:
             with self.subTest(reply=reply, command="--replace"):
                 self.setUp()
-                self.claimed_kit()
-                self.login(["kit", "--replace"], self.TTY, [EOFError])  # agent_reg_2 waits to be claimed
+                self.claimed_agent()
+                self.login(["example-app", "--replace"], self.TTY, [EOFError])  # agent_reg_2 waits to be claimed
                 self.provider.calls.clear()
                 self.provider.claim_reply = reply
-                code, _, err = self.login(["kit", "--replace"], self.TTY, ["RIGHT"])
+                code, _, err = self.login(["example-app", "--replace"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_ERROR)
-                self.assertEqual("so opp discarded it; start a new one with `opp agent login kit --replace --login-hint <email>`" in err, discarded, err)
-                self.assertEqual(self.side_files(), [] if discarded else [".agent-kit.replacing-agent_reg_1.json"])
+                self.assertEqual("so opp discarded it; start a new one with `opp agent login example-app --replace --login-hint <email>`" in err, discarded, err)
+                self.assertEqual(self.side_files(), [] if discarded else [".agent-example-app.replacing-agent_reg_1.json"])
                 self.assertEqual(self.provider.revoked(), ["assertion-2"] if discarded else [])
                 self.assertEqual(self.registration(), "agent_reg_1")
             with self.subTest(reply=reply, command="login"):
                 self.setUp()
-                self.login(["kit"], self.TTY, [EOFError])  # a saved registration, not yet claimed
+                self.login(["example-app"], self.TTY, [EOFError])  # a saved registration, not yet claimed
                 self.provider.claim_reply = reply
-                code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])
+                code, _, err = self.login(["example-app"], self.TTY, ["RIGHT"])
                 self.assertEqual(code, EXIT_ERROR)
-                self.assertEqual("start over with `opp agent login kit --replace --login-hint <email>`" in err, discarded, err)
+                self.assertEqual("start over with `opp agent login example-app --replace --login-hint <email>`" in err, discarded, err)
                 self.assertEqual(self.registration(), "agent_reg_1")
 
     def test_use_replace_is_suggested_only_for_a_saved_registration_that_cant_be_claimed(self):
         self.provider.claim_reply = (400, {"error": "invalid_claim_token", "error_description": "The claim expired."})
-        code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])
+        code, _, err = self.login(["example-app"], self.TTY, ["RIGHT"])
         self.assertEqual(code, EXIT_ERROR)
         self.assertNotIn("--replace", err, "a first login has no saved registration to start over from")
-        code, _, err = self.login(["kit"], self.TTY, ["RIGHT"])  # now one is saved, and its claim has expired
+        code, _, err = self.login(["example-app"], self.TTY, ["RIGHT"])  # now one is saved, and its claim has expired
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("The saved registration can't be claimed; start over with "
-                      "`opp agent login kit --replace --login-hint <email>`.", err)
+                      "`opp agent login example-app --replace --login-hint <email>`.", err)
         from opp_client import OppAuthError as AuthError
 
         def wrong_server(resource):
@@ -1920,13 +1922,13 @@ class ReplaceTests(CredentialHarness):
         self.assertNotIn("--replace", err)
 
     def test_the_owner_s_follows_left_line_says_to_use_the_same_vars(self):
-        _, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, *KIT_VARS, "FILE"], EXAMPLE.read_text())
-        self.assertIn("follows left for the agent: 'kit' isn't signed in here, so it runs "
-                      "`opp apply --as-agent kit <setup file>` under its own sign-in, with the same --var values", out)
+        _, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, *FULL_SETUP_VARS, "FILE"], FULL_SETUP.read_text())
+        self.assertIn("follows left for the agent: 'example-app' isn't signed in here, so it runs "
+                      "`opp apply --as-agent example-app <setup file>` under its own sign-in, with the same --var values", out)
 
 
 class OneLineRefusalTests(CredentialHarness):
-    """95bd's item 7 and the remaining NITs: each refusal is one opp: line, never a traceback."""
+    """Each refusal is one opp: line, never a traceback."""
 
     def run_cli(self, argv):
         from opp_cli import main as cli
@@ -1938,7 +1940,7 @@ class OneLineRefusalTests(CredentialHarness):
     def test_a_setup_file_that_isnt_there_is_one_line(self):
         missing = str(self.config / "nowhere.yaml")
         for argv in (["validate", missing], ["plan", missing], ["apply", missing], ["approve", missing],
-                     ["agent", "run", "kit", "--setup", missing, "--on-event", "true"]):
+                     ["agent", "run", "example-app", "--setup", missing, "--on-event", "true"]):
             with self.subTest(command=argv[:2]):
                 code, out, err = self.run_cli(["--server", SERVER, *argv])
                 self.assertEqual((code, out), (EXIT_ERROR, ""))
@@ -1948,7 +1950,7 @@ class OneLineRefusalTests(CredentialHarness):
         latin1 = self.config / "latin1.yaml"
         latin1.write_bytes("version: 1\nspaces:\n  notes: {title: Caf\u00e9}\n".encode("latin-1"))
         for argv in (["validate", str(latin1)], ["plan", str(latin1)], ["apply", str(latin1)],
-                     ["approve", str(latin1)], ["agent", "run", "kit", "--setup", str(latin1), "--on-event", "true"]):
+                     ["approve", str(latin1)], ["agent", "run", "example-app", "--setup", str(latin1), "--on-event", "true"]):
             with self.subTest(command=argv[:2]):
                 code, out, err = self.run_cli(["--server", SERVER, *argv])
                 self.assertEqual((code, out), (EXIT_ERROR, ""))
@@ -1957,10 +1959,10 @@ class OneLineRefusalTests(CredentialHarness):
     def test_an_unreadable_credential_is_one_line(self):
         if os.geteuid() == 0:
             self.skipTest("root reads any file")
-        self.claimed_kit()
+        self.claimed_agent()
         self.credential().chmod(0)
         self.addCleanup(self.credential().chmod, 0o600)
-        code, out, err = self.run_cli(["--server", SERVER, "agent", "login", "kit"])
+        code, out, err = self.run_cli(["--server", SERVER, "agent", "login", "example-app"])
         self.assertEqual((code, out), (EXIT_ERROR, ""))
         self.assertEqual(err.splitlines(), [f"opp: {self.credential()}: Permission denied"])
 
@@ -1971,13 +1973,13 @@ class OneLineRefusalTests(CredentialHarness):
 
     def test_an_agent_signed_in_under_a_name_from_before_the_rule_keeps_run_and_mcp(self):
         from opp_client import CredentialStore
-        legacy = CredentialStore.for_resource(SERVER, "agent-Kit").path
-        legacy.write_bytes(self.claimed_kit())
+        legacy = CredentialStore.for_resource(SERVER, "agent-Example-App").path
+        legacy.write_bytes(self.claimed_agent())
         with mock.patch("opp_cli._client.agent_transport", lambda server, name: None):  # stop just past the check
-            code, _, err = self.run_cli(["--server", SERVER, "agent", "mcp", "Kit"])
+            code, _, err = self.run_cli(["--server", SERVER, "agent", "mcp", "Example-App"])
         self.assertEqual(code, EXIT_ERROR)
-        self.assertIn("opp: agent 'Kit' is not signed in", err, "the name check let it through")
-        code, _, err = self.run_cli(["--server", SERVER, "agent", "login", "Kit", "--replace"])
+        self.assertIn("opp: agent 'Example-App' is not signed in", err, "the name check let it through")
+        code, _, err = self.run_cli(["--server", SERVER, "agent", "login", "Example-App", "--replace"])
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("keeps working with opp agent run and opp agent mcp", err)
         code, _, err = self.run_cli(["--server", SERVER, "agent", "mcp", "Other"])
@@ -1993,7 +1995,7 @@ class AgentNameTests(unittest.TestCase):
                 raise AssertionError("the owner's sign-in was opened")
 
         for command in ("plan", "apply"):
-            for name in ("", "  ", "Kit", "kit\n"):
+            for name in ("", "  ", "Example-App", "example-app\n"):
                 with self.subTest(command=command, name=name):
                     server = FakeServer()
                     assert_refused(self, "^opp: agent name .* isn't one a setup file can name", server,
@@ -2005,8 +2007,8 @@ class AgentNameTests(unittest.TestCase):
                 assert_refused(self, "^opp: agent name", FakeServer(), ["--server", SERVER, *argv], NOTES)
 
 
-class Pass2f6162Tests(unittest.TestCase):
-    """95bd's FIX FIRST at 2f6162a8 on #16: the NITs (items 1 and 2 are AgentLoginTests and AgentNameTests)."""
+class RecreateCapAndVarPathTests(unittest.TestCase):
+    """The re-create key cap, and a hosted name in a --var path."""
 
     def test_past_the_recreate_cap_apply_says_the_keys_are_used_up(self):
         server = FakeServer()
@@ -2024,14 +2026,14 @@ class Pass2f6162Tests(unittest.TestCase):
         self.assertNotIn("run it again", out.getvalue())
 
     def test_a_var_path_shows_an_escaped_hosted_name_as_the_plan_does(self):
-        text = HOSTED.replace("  study-curator:", '  "study-\\ud83d\\ude80":').replace(
-            "Curate finished studies into knowledge.", '"Curate for ${WHO}."')
+        text = HOSTED.replace("  task-curator:", '  "task-\\ud83d\\ude80":').replace(
+            "Curate finished tasks into knowledge.", '"Curate for ${WHO}."')
         setup = parse(text, {"WHO": "me"})
-        self.assertEqual(setup.variables, {"WHO": ("hosted_agents['study-\U0001f680'].request",)})
+        self.assertEqual(setup.variables, {"WHO": ("hosted_agents['task-\U0001f680'].request",)})
 
 
-class PassD5e81Tests(unittest.TestCase):
-    """95bd's PASS at d5e81ccc on #13: must-fixes and NITs carried here."""
+class ConvergenceAndHeaderTests(unittest.TestCase):
+    """Overlapping applies converge, every --var place is listed, and patterns refuse a trailing newline."""
 
     def test_overlapping_applies_after_a_delete_leave_one_setup(self):
         server = FakeServer()
@@ -2062,20 +2064,20 @@ class PassD5e81Tests(unittest.TestCase):
         self.assertEqual(build_plan(hosted(), FakeSessions(server)).changes, [])
 
     def test_every_place_a_var_lands_is_listed_uncut(self):
-        text = ('version: 1\nspaces:\n  studies:\n    title: "Studies"\n    purpose: "Write to ${WHO}"\n'
+        text = ('version: 1\nspaces:\n  work:\n    title: "Work"\n    purpose: "Write to ${WHO}"\n'
                 '    members: [{email: "${WHO}"}]\n  lobby:\n    title: "A long lobby title for the whole team to meet in"\n'
                 '    purpose: "Ask ${WHO} anything"\n')
         code, out, _ = run_main(FakeServer(), ["plan", "--server", SERVER, "--var", "WHO=m@example.com", "FILE"], text)
         self.assertEqual(code, 2)
         self.assertEqual([l for l in out.splitlines() if l.startswith("From --var:")],
-                         ["From --var:  WHO -> spaces.studies.purpose", "From --var:  WHO -> spaces.studies.members[0].email",
+                         ["From --var:  WHO -> spaces.work.purpose", "From --var:  WHO -> spaces.work.members[0].email",
                           "From --var:  WHO -> spaces.lobby.purpose"])
         self.assertNotIn("…", out)
         self.assertTrue(out.rstrip().endswith(f"O++ server: {SERVER}"), "the count line names the server again")
 
     def test_the_approve_prompt_names_the_server(self):
         prompts = []
-        server = FakeServer.from_fixture("qa-partial.json", signed_in_agents=AGENTS)
+        server = FakeServer.from_fixture("partial.json", signed_in_agents=AGENTS)
         run_approve(server, answer=lambda prompt: prompts.append(prompt) or "skip")
         self.assertTrue(prompts)
         self.assertTrue(all(f"to send exactly this to {SERVER}," in p for p in prompts))
@@ -2096,6 +2098,53 @@ class PassD5e81Tests(unittest.TestCase):
         from opp_cli.display import plain
         for char in ("\u034f", "\ufe0f", "\u3164", "\u2800", "\u17b4"):
             self.assertNotIn(char, plain(f"digest{char}"))
+
+
+class StarterExampleTests(unittest.TestCase):
+    """examples/starter.yaml, the file the builder guide starts from, through the real opp entry point."""
+
+    def run_opp(self, fake: FakeServer, command: str, *argv: str, sessions=FakeSessions) -> tuple[int, str]:
+        from opp_cli import main as cli
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"OPP_SERVER": ""}), \
+                mock.patch.object(cli, "LiveSessions", lambda server: sessions(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            code = cli.main([command, str(STARTER), *argv, "--var", "MEMBER_EMAIL=member@example.com"])
+        return code, out.getvalue()
+
+    def test_validate_accepts_the_starter_which_names_production(self):
+        code, out = self.run_opp(FakeServer(), "validate")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertEqual(load(STARTER, {"MEMBER_EMAIL": "member@example.com"}).data["server"], SERVER)
+
+    def test_opp_plan_parses_the_starter_and_shows_what_apply_creates(self):
+        fake = FakeServer()
+        code, out = self.run_opp(fake, "plan", "--server", SERVER)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(fake.writes(), [], "plan is read-only")
+        for line in ("+ create Space 'Example App'", "+ create channel 'work' in 'Example App'",
+                     "? ensure member 'm***@example.com' in 'Example App'",
+                     "follows left for the agent: 'example-app'"):
+            self.assertIn(line, out)
+        self.assertNotIn("member@example.com", out)
+
+    def test_the_owner_applies_then_the_agent_sets_its_own_follow(self):
+        fake = FakeServer()
+        code, out = self.run_opp(fake, "apply", "--server", SERVER)
+        self.assertEqual(code, EXIT_OK, out)
+        fake.signed_in.add("example-app")
+        code, out = self.run_opp(fake, "apply", "--server", SERVER, "--as-agent", "example-app", sessions=OwnerSignedOut)
+        self.assertEqual(code, EXIT_OK, out)
+        space_id = fake.spaces[-1]["space_id"]
+        self.assertEqual(fake.follows["example-app"], {(space_id, fake.channels[space_id][0]["channel_id"])})
+        self.assertEqual(self.run_opp(fake, "plan", "--server", SERVER)[0], EXIT_OK, "nothing left to change")
+
+    def test_another_server_is_refused_and_nothing_is_sent(self):
+        fake = FakeServer()
+        code, out = self.run_opp(fake, "plan", "--server", OTHER_SERVER)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("nothing was sent", out)
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

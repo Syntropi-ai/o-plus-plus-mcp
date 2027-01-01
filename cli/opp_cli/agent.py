@@ -134,7 +134,7 @@ def _parse_time(value: str | None) -> float | None:
 
 
 class EventRunner:
-    """Wakes on O++ Events (SYN-300 pull delivery) and runs a command for each changed event name.
+    """Wakes on O++ Events (pull delivery) and runs a command for each changed event name.
 
     Wakes carry names and changed flags, never content, so the command gets
     `{name, changed, subscribed, refresh_before, agent, catch_up}` on stdin and

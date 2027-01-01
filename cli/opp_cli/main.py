@@ -282,7 +282,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="opp", description="O++ from the command line.")
     root.add_argument("--version", action="version", version=f"opp {__version__}")
-    server_help = "O++ MCP endpoint, such as https://qa.agent.syntropi.ai/mcp (or OPP_SERVER)"
+    server_help = "O++ MCP endpoint, such as https://agent.syntropi.ai/mcp (or OPP_SERVER)"
     root.add_argument("--server", help=server_help)
     # Every command also takes --server after its name; SUPPRESS keeps a root --server when it's absent there.
     with_server = argparse.ArgumentParser(add_help=False)

@@ -80,7 +80,7 @@ def _parse_challenge(header: Optional[str]) -> Dict[str, str]:
 
 
 class Transport:
-    """One MCP connection to an O++ endpoint (e.g. ``https://qa.agent.syntropi.ai/mcp``). Thread-safe."""
+    """One MCP connection to an O++ endpoint (e.g. ``https://agent.syntropi.ai/mcp``). Thread-safe."""
 
     def __init__(self, url: str, auth: Optional[AuthProvider] = None, *, client_name: str = "opp-client",
                  client_version: str = "0", timeout: float = 120.0, max_attempts: int = 5,

@@ -91,7 +91,7 @@ interface HttpAnswer {
   text: string;
 }
 
-/** One MCP connection to an O++ endpoint, e.g. `https://qa.agent.syntropi.ai/mcp`. */
+/** One MCP connection to an O++ endpoint, e.g. `https://agent.syntropi.ai/mcp`. */
 export class Transport {
   readonly auth: AuthProvider | null;
   serverInfo: Json | null = null;

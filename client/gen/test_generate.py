@@ -1,4 +1,4 @@
-"""The generator is deterministic, current, and maps schemas per the SYN-299 contract."""
+"""The generator is deterministic, current, and maps schemas per the server's output-schema contract."""
 from __future__ import annotations
 
 import json

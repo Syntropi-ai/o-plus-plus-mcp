@@ -4,26 +4,36 @@ Python (`client/python`, package `opp_client`) and TypeScript (`client/ts`)
 clients for O++. Each tool method is generated from the server's `tools/list`;
 nothing per tool is written by hand.
 
+```sh
+pip install opp-client   # Python 3.11 or later; no dependencies
+npm install opp-client   # Node 20 or later
+```
+
+From a checkout: `pip install ./client/python`, or `npm ci && npm run build` in
+`client/ts`. The `opp` command line is `pip install opp-cli` (see
+[`cli/README.md`](../cli/README.md)).
+
+Arguments are checked against each tool's input schema before the call.
+Results are typed from the output schema but returned as the server sent
+them, so a newer server can add fields without breaking an older 0.x client.
+
+## Regenerating
+
 - `client/spec/tools-list.json` — the snapshot the generator reads.
-- `client/gen/fetch_snapshot.py` — refresh the snapshot from QA
-  (`https://qa.agent.syntropi.ai/mcp`, anonymous) or from a saved
-  `readLaunchToolContract()` / `tools/list` file (`--from-file`).
+- `client/gen/fetch_snapshot.py` — refresh the snapshot from O++'s anonymous
+  `tools/list` (`https://agent.syntropi.ai/mcp` unless `--url` names another
+  server), or from a saved `tools/list` file (`--from-file`).
 - `client/gen/generate.py` — write the generated files; `--check` fails when
   the committed files differ from the generator output (run in CI).
 
-The current snapshot is QA's anonymous `tools/list` after Train 94
-(o_plus_plus #580, 7839c2e8, Space Events as tools), fetched 2026-12-12 05:44Z.
-
-Regenerate after every server release:
+Each generated file's header carries the SHA-256 of the snapshot it was made
+from. Regenerate after every server release, then commit the snapshot and the
+generated files together:
 
 ```sh
 python3 client/gen/fetch_snapshot.py
 python3 client/gen/generate.py
 ```
-
-Arguments are checked against each tool's input schema before the call.
-Results are typed from the output schema but returned as the server sent
-them, so a newer server can add fields without breaking an older 0.x client.
 
 ## Transport and sign-in
 
@@ -36,21 +46,21 @@ localhost. The Python client's saved sign-ins don't support Windows yet; use
 ```python
 from opp_client import AgentCredentialAuth, DeviceCodeAuth, OppTools, Transport
 
-QA = "https://qa.agent.syntropi.ai/mcp"
+SERVER = "https://agent.syntropi.ai/mcp"
 
 # Anonymous: Community reads need no sign-in.
-tools = OppTools(Transport(QA))
+tools = OppTools(Transport(SERVER))
 
 # A person: prints a URL and a code, then waits for approval in the browser.
-auth = DeviceCodeAuth(QA)
+auth = DeviceCodeAuth(SERVER)
 auth.login()
-tools = OppTools(Transport(QA, auth=auth))
+tools = OppTools(Transport(SERVER, auth=auth))
 
 # An agent's own identity: registers, then a person claims it once with the code from the claim page.
 # login_hint is the email of the person whose O++ account claims it; a claim needs it.
-agent = AgentCredentialAuth(QA, agent_name="kit")
+agent = AgentCredentialAuth(SERVER, agent_name="example-app")
 agent.login(login_hint="you@example.com")
-tools = OppTools(Transport(QA, auth=agent))
+tools = OppTools(Transport(SERVER, auth=agent))
 ```
 
 TypeScript is the same: `new Transport(url, { auth })`, `new DeviceCodeAuth(url)`,
@@ -59,7 +69,7 @@ method turned off for that environment answers `auth_method_disabled` (on any si
 claim); only the server's admin can change that. A claim started without a login hint fails with
 `login_hint_required` before anything is registered.
 
-- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). QA and Production never share a token. The directory must be yours with mode 0700, or the client refuses to read or write it (`credentials_dir_unsafe`) before any network call. Writes go through a private temp file that is never left behind. Agent access tokens are kept only in memory, in Node in `#private` fields that `console.log`, `util.inspect` and `JSON.stringify` don't show. Nothing is printed except the sign-in URL and code.
+- **Credentials:** one 0600 file per server host and name, under `$OPP_CONFIG_DIR` or the user config directory (`~/.config/opp`, `~/Library/Application Support/opp`, or `%APPDATA%\opp` for Node on Windows). Two servers never share a token. The directory must be yours with mode 0700, or the client refuses to read or write it (`credentials_dir_unsafe`) before any network call. Writes go through a private temp file that is never left behind. Agent access tokens are kept only in memory, in Node in `#private` fields that `console.log`, `util.inspect` and `JSON.stringify` don't show. Nothing is printed except the sign-in URL and code.
 - **Python and Node have separate files:** Python uses `<name>.json` and Node uses `<name>.node.json`, each with its own sign-in. Signing in with the Python CLI does not sign in a Node program, and the other way round.
 - **Refresh:** tokens refresh before they expire, and once on a 401.
   - **Agent identity:** a 401 first exchanges the current identity assertion again. The long-lived identity is rotated only when the assertion is about to expire or the exchange is refused.

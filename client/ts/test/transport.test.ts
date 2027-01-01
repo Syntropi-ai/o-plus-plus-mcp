@@ -305,7 +305,7 @@ describe("auth", () => {
   });
 
   it("agent login registers, claims with a retried code, and then authenticates", async () => {
-    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "example-app", configDir: dir, clock });
     assert.equal(await auth.hasCredential(), false);
     const codes = ["WRONG", "RIGHT-CODE"];
     const prompts: string[] = [];
@@ -316,7 +316,7 @@ describe("auth", () => {
     assert.equal(fake.identityRequests.find((r) => r.type === "service_auth")?.login_hint, "person@example.com");
     assert.equal(await auth.hasCredential(), true);
     assert.deepEqual(prompts, [`${fake.base}/claim/abc`]);
-    assert.match(auth.store.file, /agent-kit\.node\.json$/u);
+    assert.match(auth.store.file, /agent-example-app\.node\.json$/u);
     assert.equal((await auth.login()).claimed, true);
     assert.equal(fake.identityRequests.filter((r) => r.type === "anonymous").length, 1);
     fake.tools.set("t", () => ok({ ok: true }));
@@ -325,7 +325,7 @@ describe("auth", () => {
   });
 
   it("an agent claim without a login hint is refused before anything is registered", async () => {
-    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "example-app", configDir: dir, clock });
     for (const loginHint of [undefined, "", "  "]) {
       await assert.rejects(auth.login({ loginHint, readCode: async () => "RIGHT-CODE", onPrompt: () => {} }),
         (e: unknown) => e instanceof OppAuthError && e.code === "login_hint_required");
@@ -336,14 +336,14 @@ describe("auth", () => {
 
   it("agent claims turned off at the provider say who can fix it", async () => {
     fake.claimsDisabled = true;
-    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "example-app", configDir: dir, clock });
     await assert.rejects(auth.login({ loginHint: "person@example.com", readCode: async () => "RIGHT-CODE", onPrompt: () => {} }),
       (e: unknown) => e instanceof OppAuthError && e.code === "auth_method_disabled" && !e.retryable &&
         e.message === "Claim start: The O++ server's sign-in provider has this sign-in method turned off for this environment; ask its admin.");
   });
 });
 
-describe("review fixes (S11, S12, NITs)", () => {
+describe("paging, device polling, single-flight refresh and https", () => {
   it("paginate stops on a repeated cursor and retries a 5xx page when idempotent", async () => {
     fake.tools.set("list", (_a, i) => i === 1 ? { raw: [503, {}, ""] } : ok({ rows: [i], next_cursor: "same" }));
     const rows: unknown[] = [];
@@ -386,7 +386,7 @@ describe("review fixes (S11, S12, NITs)", () => {
   });
 
   it("requires https except for localhost, for the server, issuer and endpoints", async () => {
-    assert.throws(() => new Transport("http://qa.agent.example/mcp"), (e: unknown) => e instanceof OppAuthError && e.code === "insecure_url");
+    assert.throws(() => new Transport("http://plain.example/mcp"), (e: unknown) => e instanceof OppAuthError && e.code === "insecure_url");
     new Transport("http://localhost:8080/mcp");
     fake.issuerOverride = "http://auth.example";
     await assert.rejects(discover(fake.url), (e: unknown) => e instanceof OppAuthError && e.code === "insecure_url");
@@ -512,7 +512,7 @@ describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)"
   });
 
   it("an agent adopts an assertion another process rotated instead of failing", async () => {
-    const auth = new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+    const auth = new AgentCredentialAuth(fake.url, { agentName: "example-app", configDir: dir, clock });
     await auth.store.write({
       kind: "agent", resource: fake.url, issuer: fake.base, token_endpoint: `${fake.base}/oauth2/token`,
       identity_endpoint: `${fake.base}/agent/identity`,
@@ -578,14 +578,14 @@ describe("round 4 (no null writes, agent re-read, sign-in lane, forced flights)"
   });
 });
 
-describe("95bd review (agent saves, identity rotation, token privacy, outcomes)", () => {
+describe("agent saves, identity rotation, token privacy, outcomes", () => {
   const agentRecord = (expSeconds: number) => ({
     kind: "agent", resource: fake.url, issuer: fake.base, token_endpoint: `${fake.base}/oauth2/token`,
     identity_endpoint: `${fake.base}/agent/identity`,
     registration: { identity: { assertion: fakeJwt(Date.now() / 1000 + expSeconds), refresh_token: { value: "agent-refresh-0" } } },
     claimed: true,
   });
-  const agent = () => new AgentCredentialAuth(fake.url, { agentName: "kit", configDir: dir, clock });
+  const agent = () => new AgentCredentialAuth(fake.url, { agentName: "example-app", configDir: dir, clock });
   const identityRefreshes = () => fake.identityRequests.filter((r) => r.type === "refresh");
   const failWrites = async (fn: () => Promise<void>) => {
     const write = CredentialStore.prototype.write;
@@ -671,7 +671,7 @@ describe("95bd review (agent saves, identity rotation, token privacy, outcomes)"
   });
 });
 
-describe("95bd review round 2", () => {
+describe("refresh failures and unsafe credential directories", () => {
   it("a write that never left because the token endpoint is down stays a retryable network error", async () => {
     fake.deviceScript.push({ access_token: "access-0", refresh_token: "refresh-0" });
     const auth = new DeviceCodeAuth(fake.url, { configDir: dir, onPrompt: () => undefined, clock });

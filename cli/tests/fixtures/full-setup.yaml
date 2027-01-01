@@ -1,0 +1,42 @@
+# The full test setup: one PII-free Space with a channel and a member, two
+# linked agents that follow the channel, and a spending grant for one of them.
+version: 1
+environment: production
+server: https://agent.syntropi.ai/mcp
+
+spaces:
+  work:
+    title: "Example App — Work (${ENV_LABEL:-Production})"
+    purpose: >-
+      Example App takes requests here and its helper agent works them. One
+      thread per task in the tasks channel, with its request, status and
+      result. No personal data.
+    pii_free: true
+    channels:
+      tasks:
+        title: tasks
+        purpose: One thread per task, with its request, status and result.
+    members:
+      - email: "${MEMBER_EMAIL}"
+
+agents:
+  # The user-facing agent: it reads task threads and launches nothing.
+  example-app:
+    follows:
+      - { space: work, channel: tasks }
+    events:
+      - spaces.private_mention.created
+      - spaces.private_followed_threads.changed
+  # The helper agent: it works each task.
+  helper-agent:
+    follows:
+      - { space: work, channel: tasks }
+    events:
+      - spaces.private_mention.created
+      - spaces.private_followed_threads.changed
+    # Lets it launch O++ agents. Owner-approved, never applied by opp apply.
+    # The grant goes to exactly this registration; `opp agent login helper-agent --login-hint <email>` prints it.
+    registration_id: "${HELPER_AGENT_REGISTRATION_ID}"
+    grant:
+      per_task_max_credits: "100"
+      monthly_commitment_max_credits: "2000"

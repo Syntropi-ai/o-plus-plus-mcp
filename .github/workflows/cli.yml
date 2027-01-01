@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: ["cli/**", "client/python/**", "examples/**", "docs/BUILDER.md", "docs/skills/**", "client/spec/**", "pyrightconfig.json", ".github/workflows/cli.yml"]
+  workflow_call:  # the release workflow runs these checks before it publishes
 
 permissions:
   contents: read
@@ -26,9 +27,8 @@ jobs:
           pyright
       - name: CLI tests
         run: python3 -m unittest discover -s cli/tests -t cli
-      - name: The installed opp validates the example setup
+      - name: The installed opp validates the starter setup
         run: |
           cd "$RUNNER_TEMP"
           opp --version
-          opp validate "$GITHUB_WORKSPACE/examples/kit-setup.qa.yaml" --var KIT_QA_MEMBER_EMAIL=ci@example.com \
-            --var STUDY_AGENT_REGISTRATION_ID=agent_reg_ci
+          opp validate "$GITHUB_WORKSPACE/examples/starter.yaml" --var MEMBER_EMAIL=ci@example.com

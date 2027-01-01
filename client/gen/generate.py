@@ -6,7 +6,7 @@ gets one typed method per language; nothing in the generated files is edited
 by hand. Run with --check in CI to fail when the committed files differ from
 what the generator produces.
 
-Type mapping follows the server's output-schema contract (SYN-299):
+Type mapping follows the server's output-schema contract:
 - an object with properties becomes a closed TypedDict / interface; the
   clients do not reject unknown keys at runtime, so a newer server can add a
   field without breaking an older 0.x client;
